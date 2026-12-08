@@ -1,0 +1,35 @@
+{
+  "family": "qwen4",
+  "name": "Qwen4-35B-A3B (NVFP4)",
+  "folder": "Qwen4-35B-A3B-NVFP4",
+  "repo": "RadixArk/Qwen4-35B-A3B-NVFP4",
+  "license": {
+    "id": "apache-2.0",
+    "name": "Apache License 2.0",
+    "url": "https://www.apache.org/licenses/LICENSE-2.0"
+  },
+  "attribution": [
+    "Qwen4-35B-A3B is a model by Qwen (huggingface.co/Qwen/Qwen4-35B-A3B).",
+    "This copy was quantized to NVFP4 by RadixArk with NVIDIA Model Optimizer (huggingface.co/RadixArk/Qwen4-35B-A3B-NVFP4). RadixArk states that it does not own or develop the model."
+  ],
+  "include": [
+    "config.json",
+    "configuration.json",
+    "generation_config.json",
+    "hf_quant_config.json",
+    "model.safetensors.index.json",
+    "model-*-of-*.safetensors",
+    "preprocessor_config.json",
+    "processor_config.json",
+    "video_preprocessor_config.json",
+    "tiktoken.model",
+    "tokenizer_config.json",
+    "tokenizer.json",
+    "tokenizer-compat/*"
+  ],
+  "notes": [
+    "The engine opens config.json, generation_config.json, tokenizer_config.json, tokenizer.json, a chat_template.jinja (here under tokenizer-compat) and the shards named by model.safetensors.index.json. The other small files are included because they cost nothing.",
+    "The repo has no tokenizer.json at its top level. The engine needs one there, so it is listed under copies and made on the phone from tokenizer-compat/tokenizer.json.",
+    "Left out: Python files, tests, the two README files and .gitattributes."
+  ]
+}

@@ -1,0 +1,9 @@
+TensorFold.xcodeproj/
+vendor/
+.DS_Store
+build/
+
+.build/
+.swiftpm/
+Package.resolved
+__pycache__/

@@ -1,0 +1,42 @@
+name: TensorFold
+options:
+  bundleIdPrefix: com.thinkoff
+  deploymentTarget:
+    iOS: "17.0"
+targets:
+  TensorFold:
+    type: application
+    platform: iOS
+    sources:
+      - path: Sources
+      - path: Resources/tensorfold-logo.png
+        buildPhase: resources
+      - path: Resources/thinkoff-heart.png
+        buildPhase: resources
+      - path: Resources/PrivacyInfo.xcprivacy
+        buildPhase: resources
+      - path: Resources/Models
+        buildPhase: resources
+      - path: Resources/Acknowledgements
+        buildPhase: resources
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.thinkoff.tfqwen4test
+        PRODUCT_NAME: TensorFold
+        INFOPLIST_FILE: Resources/Info.plist
+        CODE_SIGN_ENTITLEMENTS: Resources/TensorFold.entitlements
+        SWIFT_OBJC_BRIDGING_HEADER: Resources/TensorFold-Bridging-Header.h
+        HEADER_SEARCH_PATHS: $(SRCROOT)/vendor/ios
+        LIBRARY_SEARCH_PATHS: $(SRCROOT)/vendor/ios
+        OTHER_LDFLAGS:
+          - -ltfqwen4
+        TARGETED_DEVICE_FAMILY: "1,2"
+        SWIFT_VERSION: "5.0"
+        ENABLE_BITCODE: NO
+        DEAD_CODE_STRIPPING: YES
+    dependencies:
+      - sdk: Metal.framework
+      - sdk: Foundation.framework
+      - sdk: AVFoundation.framework
+      - sdk: Speech.framework
+      - sdk: NaturalLanguage.framework
