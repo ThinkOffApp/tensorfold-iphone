@@ -1,61 +1,146 @@
-# TensorFold for iPhone
+<p align="center">
+  <img src="Resources/tensorfold-logo.png" alt="TensorFold logo" width="112">
+</p>
 
-A voice and text chat app for iPhone that runs **Qwen4-35B-A3B (NVFP4)** on the phone itself, on the TensorFold
-engine. No server: the model, the speech recognition and the spoken answers all run on the device.
+<h1 align="center">TensorFold for iPhone</h1>
 
-This is a preview. It was measured on an iPhone 16 Pro Max only (8 GB of memory); no other phone has been tried.
-The engine it links is the `phone-preview` branch of [ThinkOffApp/TensorFold](https://github.com/ThinkOffApp/TensorFold/blob/phone-preview/docs/ios-phone.md),
-which also has the measured numbers.
+<p align="center">
+  <strong>Offline voice and text chat for iPhone running Qwen4-35B-A3B (NVFP4) completely on device</strong>
+</p>
 
-## What is in it
+<p align="center">
+  <a href="https://x.com/i/status/2130257525756821724">Watch the Offline Demo Video</a> ·
+  <a href="#measured-numbers">Measured Numbers</a> ·
+  <a href="#build-from-source">Build from Source</a> ·
+  <a href="#getting-a-model-without-a-cable">Model Download</a> ·
+  <a href="#licence">Licence</a>
+</p>
 
-- `Sources/Engine/TensorFoldEngine.swift`: the engine interface the app uses (`load`, `EngineConfig` with an explicit
-  `cacheMB`, `generate` with a token callback, `reset`, `close`, `greedyCheck`, memory figures) and `Qwen4Engine`,
-  the adapter for `libtfqwen4.a`.
-- `Sources/App/ChatSession.swift`: one engine at a time, the chat turns, Stop, and the headless hooks used for
-  measuring (`TF_AUTOCHAT`, `TF_QWEN4_AUTOCHAT`).
-- `Sources/UI/`: the chat screen, the expert cache menu, the line with prefill, decode and peak memory, and the sheet
-  for the greedy reference check.
-- `Sources/Voice/`: voice chat. `SpeechCapture` (microphone to `SFSpeechRecognizer`, on-device only),
-  `SentenceChunker` (streamed text to speakable sentences), `SpokenLanguage` (picks the voice per sentence),
-  `VoiceChat` (audio session, `AVSpeechSynthesizer`, interrupting an answer by speaking). No network.
-- `Sources/Models/`: the in-app model download (see below).
-- `ENGINE_PINS.json`: the engine commit this app is built against.
+---
 
-## Build from source
+> [!NOTE]
+> **Preview release.** Measured on an **iPhone 16 Pro Max** only (8 GB RAM); no other iPhone has been tried yet. This app links the `phone-preview` branch of [ThinkOffApp/TensorFold](https://github.com/ThinkOffApp/TensorFold/blob/phone-preview/docs/ios-phone.md) (pinned in [`ENGINE_PINS.json`](ENGINE_PINS.json)). The exact public app + public engine commit pair compiled, signed, and passed all 34 macOS unit tests; the phone numbers below were measured on builds from our working tree before this public cut; this exact pair has not run on a phone yet.
 
-You need a Mac with Xcode and the iOS SDK, Zig 0.17.0, `xcodegen`, and an Apple developer account whose provisioning
-profile grants `com.apple.developer.kernel.increased-memory-limit`.
+## Demo Video
 
-1. Build the engine library. Check out the `phone-preview` branch of ThinkOffApp/TensorFold and follow "Build the iOS
-   Static Library" in its `docs/ios-phone.md`. The result is `zig-out/ios/libtfqwen4.a` in that checkout.
-2. Build and sign the app. The script never installs anything:
+A spoken conversation about quantum gravity and consciousness, fully offline in airplane mode. The video is real time, not sped up; two long answer parts were cut for length.
 
-   ```zsh
-   QWEN_REPO=/path/to/TensorFold BUNDLE_ID=your.bundle.id scripts/build_ios.sh OUT_DIR [PROFILE.mobileprovision]
-   ```
+- **[Watch the offline iPhone demo video on X](https://x.com/i/status/2130257525756821724)**
 
-   The signing team comes from your provisioning profile. Without a profile argument the script looks for an installed
-   development profile that matches the bundle id.
-3. Install `OUT_DIR/TensorFold.app` with Xcode (Devices and Simulators) or `xcrun devicectl`.
-4. Get the model onto the phone: download it inside the app, or copy the `Qwen4-35B-A3B-NVFP4` folder (with its
-   `config.json`) into the app's Documents folder with Finder or the Files app. It needs about 47 GB of free storage.
+---
 
-## Getting a model without a cable
+## How It Works
 
-A model that is not in Documents can be downloaded inside the app (model picker, or Models in the menu). The app shows the size, the free space, the licence and the credits first, then downloads over Wi-Fi in the background, checks every file by sha256 and only then makes the folder visible. A folder copied by cable is used as before.
+![TensorFold for iPhone: On-Device Voice and Chat Pipeline](docs/img/app-overview.png)
 
-- `Resources/Models/<family>.manifest.json`: repo, pinned revision, licence, attribution and every file with size and sha256. Written by `scripts/make_manifest.py` from a local copy of the model (`--spec scripts/manifest_specs/<family>.json --model-dir <folder> --out ...`). A manifest without a full commit hash as revision is never downloaded from.
-- `Sources/Models/Core`: the downloader. Files are fetched in pieces with HTTP Range into `<folder>.partial`; the folder is renamed when every file passed its check.
-- `Sources/Models/ModelDownloadCenter.swift`: the background URLSession and the app delegate hook.
+No server and no cloud calls: the 35B language model, speech recognition, and spoken replies all run locally on your iPhone.
 
-Tests for the downloader run on the Mac, against a local server (`scripts/dev_range_server.py`), with a made-up model:
+- **On-device voice chat (`Sources/Voice/`):** `SpeechCapture` streams microphone input through Apple's on-device `SFSpeechRecognizer` (network disabled). `SentenceChunker` splits streamed tokens into speakable sentences, `SpokenLanguage` picks a natural on-device voice per sentence, and `VoiceChat` speaks answers aloud via `AVSpeechSynthesizer` while the model is still generating. Tap the mic button or Stop to interrupt.
+- **Flash-streamed 35B engine (`Sources/Engine/`):** `Qwen4Engine` adapts the prebuilt `libtfqwen4.a` Metal engine through a clean Swift protocol (`load`, `generate`, `reset`, `close`, `greedyCheck`, memory telemetry). Only the active routed experts are streamed from flash into a bounded expert cache (`1536 MB`), keeping peak memory around `4.3 GiB`.
+- **In-app model management (`Sources/Models/`):** Pinned Hugging Face manifests with SHA-256 verification and resumable Wi-Fi background downloads, or copy the model folder over USB.
+
+---
+
+## Measured Numbers
+
+![Measured Footprint and Throughput on iPhone 16 Pro Max](docs/img/iphone-metrics.png)
+
+Measured on an **iPhone 16 Pro Max** on **8 Dec 2026** (see [docs/ios-phone.md](https://github.com/ThinkOffApp/TensorFold/blob/phone-preview/docs/ios-phone.md) for the full switch list):
+
+| Metric | Measured Result | Notes |
+| --- | --- | --- |
+| **Model** | `RadixArk/Qwen4-35B-A3B-NVFP4` | 46.9 GB (43.7 GiB) on disk, 40 layers, 256 experts/layer |
+| **Short answers (cool phone)** | **5.9 - 6.0 tok/s** | ~110-token replies starting cool |
+| **Long spoken conversation** | **4.2 - 5.8 tok/s** | Sustained spoken chat |
+| **Peak app memory** | **~4.3 GiB** | Inside 8 GB iPhone RAM (`1536 MB` expert cache) |
+| **Reply verification** | **Reference-identical (short benchmarks)** | Short benchmark replies identical to the engine's own reference for this 8-bit profile |
+
+> [!IMPORTANT]
+> **Scope & caveats:**
+> - Tested on **iPhone 16 Pro Max** only.
+> - Large shared matrices are stored at 8-bit (`RESIDENT_Q8`) to fit in 8 GB RAM; no formal quality benchmark of that step has been run yet.
+> - Building and running with the `1536 MB` expert cache (~4.3 GiB peak) requires Apple's `com.apple.developer.kernel.increased-memory-limit` entitlement (paid Apple Developer account).
+
+---
+
+## Repository Structure
+
+| Path | Role |
+| --- | --- |
+| `Sources/Engine/TensorFoldEngine.swift` | Shared engine protocol (`load`, `EngineConfig` with explicit `cacheMB`, `generate`, `reset`, `close`, `greedyCheck`, memory figures) and `Qwen4Engine` adapter for `libtfqwen4.a` |
+| `Sources/App/ChatSession.swift` | Single active engine lifecycle, chat turns, Stop handling, and headless measurement hooks (`TF_AUTOCHAT`, `TF_QWEN4_AUTOCHAT`) |
+| `Sources/UI/` | Chat interface, expert cache menu, live telemetry bar (prefill, decode tok/s, peak memory), voice picker, model download sheet, and greedy reference check |
+| `Sources/Voice/` | On-device `SpeechCapture`, `SentenceChunker`, `SpokenLanguage`, and `VoiceChat` (no network) |
+| `Sources/Models/` | Pinned-manifest resumable HTTP Range downloader (`Sources/Models/Core`) and background `URLSession` coordinator (`ModelDownloadCenter.swift`) |
+| `ENGINE_PINS.json` | Exact engine repository, branch, and commit (`c3e3c54d8`) this app is built against |
+
+---
+
+## Build from Source
+
+### Prerequisites
+
+- **macOS** with **Xcode** and the iOS SDK
+- **Zig 0.17.0** (matching `.zig-version` in the engine repo)
+- **`xcodegen`** (`brew install xcodegen`)
+- **Apple Developer account** with a provisioning profile granting `com.apple.developer.kernel.increased-memory-limit`
+- **iPhone** with 8 GB RAM and about **47 GB** of free storage (measured on iPhone 16 Pro Max)
+
+### Step 1: Build the iOS Engine Static Library (`libtfqwen4.a`)
+
+Clone [ThinkOffApp/TensorFold](https://github.com/ThinkOffApp/TensorFold/tree/phone-preview), check out the `phone-preview` branch, and run the two build steps from its [`docs/ios-phone.md`](https://github.com/ThinkOffApp/TensorFold/blob/phone-preview/docs/ios-phone.md):
+
+```sh
+ZIG=/path/to/zig-0.17.0/zig
+LIB=$("$ZIG" env | sed -n 's/.*\.lib_dir = "\(.*\)".*/\1/p')
+tools/ios/zig_lib_ios.sh "$LIB" /tmp/zig-lib-ios
+
+"$ZIG" build qwen4-app-lib -Dios-zig-lib=/tmp/zig-lib-ios
+# Produces zig-out/ios/libtfqwen4.a and tools/ios/tfqwen4.h
+```
+
+### Step 2: Build and Sign the iPhone App
+
+From this repository, point `QWEN_REPO` at your TensorFold checkout and run the build script (it never installs anything automatically):
+
+```zsh
+QWEN_REPO=/path/to/TensorFold BUNDLE_ID=your.bundle.id scripts/build_ios.sh OUT_DIR [PROFILE]
+```
+
+- The signing team is read from your provisioning profile. Omit `[PROFILE]` to let the script pick an installed development profile matching `BUNDLE_ID` (or a wildcard profile).
+- Output is a signed `OUT_DIR/TensorFold.app`.
+
+### Step 3: Run the macOS Unit Tests
+
+The downloader core and manifest verification tests run locally on macOS against a local HTTP Range test server (`scripts/dev_range_server.py`) with a synthetic test model:
 
 ```zsh
 swift test
 ```
 
-`swift run tfdl --manifest Resources/Models/qwen4.manifest.json --dest <empty dir> --only-up-to-mb 20` runs the same downloader from a terminal against the real host, small files only.
+### Step 4: Install and Load the Model *(described from code, not yet run end-to-end on a phone from this public cut)*
+
+> [!NOTE]
+> The install and in-app download steps below are described from the app code. The downloader has passed all 34 macOS unit tests against a local server and a small-file fetch test against Hugging Face, and has not yet been run end-to-end on an iPhone.
+
+1. Install `OUT_DIR/TensorFold.app` onto your iPhone with Xcode (**Window -> Devices and Simulators**) or `xcrun devicectl`.
+2. Get `Qwen4-35B-A3B-NVFP4` (about **47 GB** free storage required) onto the phone in either of two ways:
+   - **In-app download:** open **Models** in the app menu to download over Wi-Fi with SHA-256 verification.
+   - **Over USB cable:** copy the `Qwen4-35B-A3B-NVFP4` folder (containing `config.json` and the `.safetensors` shards) into the app's **Documents** folder using Finder or the iOS Files app.
+
+---
+
+## Getting a Model Without a Cable
+
+*(Described from the code; macOS unit tests pass, end-to-end iPhone download test pending.)*
+
+A model that is not already in **Documents** can be downloaded inside the app (model picker, or **Models** in the menu). The app displays the download size, available free space, model licence, and attribution first, downloads over Wi-Fi in the background, verifies every file by SHA-256, and only makes the folder visible once every check passes. A folder copied by cable continues to work as before.
+
+- `Resources/Models/qwen4.manifest.json`: pinned Hugging Face repo, full commit revision, licence, attribution, and per-file size and SHA-256 (generated by `scripts/make_manifest.py`). A manifest without a full commit hash is refused.
+- `Sources/Models/Core`: resumable HTTP Range downloader writing into `<folder>.partial` until every file passes verification.
+- `Sources/Models/ModelDownloadCenter.swift`: background `URLSession` manager and app delegate hook.
+
+---
 
 ## Licence
 
@@ -76,7 +161,7 @@ Not covered by that licence:
 
 ### Contributions
 
-ThinkOff also distributes this app through the Apple App Store, which is only possible for code ThinkOff holds the
+ThinkOff plans to distribute this app through the Apple App Store, which is only possible for code ThinkOff holds the
 rights to. Outside contributions can therefore only be merged from people who have signed a contributor agreement.
 That agreement is not set up yet, so pull requests cannot be merged for now. Bug reports and suggestions as issues are
 welcome.
