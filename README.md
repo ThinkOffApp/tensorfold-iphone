@@ -11,7 +11,7 @@
 </p>
 
 <p align="center">
-  <a href="https://x.com/i/status/2130257525756821724">Watch the Offline Demo Video</a> ·
+  <a href="#demo-video">Watch the Offline Demo</a> ·
   <a href="#measured-numbers">Measured Numbers</a> ·
   <a href="#build-from-source">Build from Source</a> ·
   <a href="#getting-a-model-without-a-cable">Model Download</a> ·
@@ -21,13 +21,20 @@
 ---
 
 > [!NOTE]
-> **Preview release.** Measured on an **iPhone 16 Pro Max** only (8 GB RAM); no other iPhone has been tried yet. This app links the `phone-preview` branch of [ThinkOffApp/TensorFold](https://github.com/ThinkOffApp/TensorFold/blob/phone-preview/docs/ios-phone.md) (pinned in [`ENGINE_PINS.json`](ENGINE_PINS.json)). The exact public app + public engine commit pair compiled, signed, passed all 34 macOS unit tests, and ran on the iPhone 16 Pro Max on 8 Dec 2026 (three short spoken turns, 5.2 to 5.8 tok/s, model copied over USB beforehand). The table below was measured on builds from our working tree before this public cut.
+> **Preview release.** Measured on an **iPhone 16 Pro Max** only (8 GB RAM); no other iPhone has been tried yet. This app links the `phone-preview` branch of [ThinkOffApp/TensorFold](https://github.com/ThinkOffApp/TensorFold/blob/phone-preview/docs/ios-phone.md) (pinned in [`ENGINE_PINS.json`](ENGINE_PINS.json)). The public app + public engine commit pair compiles, signs and passes all 34 macOS unit tests, and its previous pin ran on the iPhone 16 Pro Max on 8 Dec 2026 (three short spoken turns, 5.2 to 5.8 tok/s, model copied over USB beforehand). The demo video and the table below come from builds of the same code in our working tree.
 
 ## Demo Video
 
-A spoken conversation about quantum gravity and consciousness, fully offline in airplane mode. The video is real time, not sped up; two long answer parts were cut for length.
+<p align="center">
+  <img src="docs/img/demo.gif" alt="TensorFold answering a spoken question on an iPhone in airplane mode" width="300">
+  &nbsp;&nbsp;
+  <img src="docs/img/demo-still.jpg" alt="TensorFold on an iPhone 16 Pro Max: a spoken conversation with Qwen4-35B-A3B, airplane mode on, 5.7 tok/s and 4.33 GiB peak in the status line" width="300">
+</p>
 
-- **[Watch the offline iPhone demo video on X](https://x.com/i/status/2130257525756821724)**
+A spoken, hands-free conversation with the phone in airplane mode, recorded on an iPhone 16 Pro Max on 8 Dec 2026. The clip on the left has no sound.
+
+- **[Watch the full video with sound](docs/video/demo.mp4)** (1 min 48 s, 7 MB)
+- Earlier demo on X: [a spoken conversation about quantum gravity and consciousness](https://x.com/i/status/2130257525756821724) (real time, not sped up; two long answer parts were cut for length)
 
 ---
 
