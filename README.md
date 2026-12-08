@@ -39,6 +39,7 @@
 A spoken, hands-free conversation with the phone in airplane mode, recorded on an iPhone 16 Pro Max on 8 Dec 2026. The clip on the left has no sound.
 
 - **[Watch the full video with sound](docs/video/demo.mp4)** (1 min 48 s, 7 MB)
+- [The announcement with this video on X](https://x.com/i/status/2130312162014880205)
 - Earlier demo on X: [a spoken conversation about quantum gravity and consciousness](https://x.com/i/status/2130257525756821724) (real time, not sped up; two long answer parts were cut for length)
 
 ---
