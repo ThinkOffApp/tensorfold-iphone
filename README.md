@@ -67,12 +67,16 @@ Measured on an **iPhone 16 Pro Max** on **8 Dec 2026** (see [docs/ios-phone.md](
 | **Model** | `RadixArk/Qwen4-35B-A3B-NVFP4` | 46.9 GB (43.7 GiB) on disk, 40 layers, 256 experts/layer |
 | **Short answers (cool phone)** | **5.9 - 6.0 tok/s** | ~110-token replies starting cool |
 | **Long spoken conversation** | **4.2 - 5.8 tok/s** | Sustained spoken chat |
+| **Reading the prompt (prefill)** | **5.3 - 7.1 tok/s** | 19-token prompt at 5.3 - 5.9 tok/s; 163-token prompt at 7.1 tok/s (23 s). Limited by flash reads: about 200 MB per prompt token |
+| **Time to first token** | **3.0 - 4.1 s** | Short spoken question, from sending it to the first token of the reply |
+| **Model load** | **13 s** | From opening the model to ready |
 | **Peak app memory** | **~4.3 GiB** | Inside 8 GB iPhone RAM (`1536 MB` expert cache) |
 | **Reply verification** | **Reference-identical (short benchmarks)** | Short benchmark replies identical to the engine's own reference for this 8-bit profile |
 
 > [!IMPORTANT]
 > **Scope & caveats:**
 > - Tested on **iPhone 16 Pro Max** only.
+> - Long prompts are slow: the prompt is read 16 tokens at a time and each step re-reads expert weights from flash. A change that reads each layer's experts once for the whole prompt is being tested (on a Mac with the phone's settings: identical output and about 7x fewer flash reads on a 1,162-token prompt). It has not been measured on the phone yet and is not in this build.
 > - Large shared matrices are stored at 8-bit (`RESIDENT_Q8`) to fit in 8 GB RAM; no formal quality benchmark of that step has been run yet.
 > - Building and running with the `1536 MB` expert cache (~4.3 GiB peak) requires Apple's `com.apple.developer.kernel.increased-memory-limit` entitlement (paid Apple Developer account).
 
