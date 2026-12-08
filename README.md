@@ -30,15 +30,15 @@
 
 ## Demo Video
 
+https://github.com/user-attachments/assets/de6771bd-ee98-49c8-a8c2-82c18269571a
+
+A spoken, hands-free conversation with the phone in airplane mode, recorded on an iPhone 16 Pro Max on 8 Dec 2026. It has sound: GitHub's player starts muted, so tap the speaker icon to hear the phone listen and answer aloud (1 min 48 s).
+
 <p align="center">
-  <img src="docs/img/demo.gif" alt="TensorFold answering a spoken question on an iPhone in airplane mode" width="300">
-  &nbsp;&nbsp;
   <img src="docs/img/demo-still.jpg" alt="TensorFold on an iPhone 16 Pro Max: a spoken conversation with Qwen4-35B-A3B, airplane mode on, 5.7 tok/s and 4.33 GiB peak in the status line" width="300">
 </p>
 
-A spoken, hands-free conversation with the phone in airplane mode, recorded on an iPhone 16 Pro Max on 8 Dec 2026. The clip on the left has no sound.
-
-- **[Watch the full video with sound](docs/video/demo.mp4)** (1 min 48 s, 7 MB)
+- If the player does not show: [the same video as a file](docs/video/demo.mp4) (7 MB)
 - [The announcement with this video on X](https://x.com/i/status/2130312162014880205)
 - Earlier demo on X: [a spoken conversation about quantum gravity and consciousness](https://x.com/i/status/2130257525756821724) (real time, not sped up; two long answer parts were cut for length)
 
