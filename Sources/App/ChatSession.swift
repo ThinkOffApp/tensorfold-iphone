@@ -230,6 +230,8 @@ final class ChatSession: ObservableObject {
                 }
                 return flag.isStopped
             }
+            // While the answer is still being read out: what the next turn starts with, whatever is said.
+            if !isAutochat { self.primeLater(eng) }
             DispatchQueue.main.async {
                 let stopped = flag.isStopped
                 self.stopFlag = nil

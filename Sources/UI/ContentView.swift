@@ -362,7 +362,7 @@ struct ContentView: View {
                 .padding(.leading, 14)
 
             VoiceMicButton(voice: voice, canListen: chat.phase == .ready)
-                .padding(.vertical, 4)
+                .padding(.vertical, -1)
                 .padding(.trailing, -6)
 
             if chat.phase == .generating {

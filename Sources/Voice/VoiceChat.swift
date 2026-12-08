@@ -6,6 +6,9 @@ import UIKit
 /// On-device voice chat: tap to talk, transcript is sent as the prompt, and the streamed
 /// answer is spoken sentence by sentence while it is still being generated.
 ///
+/// A spoken question starts a hands-free conversation: once its answer has been read out, the microphone opens
+/// again by itself, until nothing is said for `noSpeechSeconds` or the mic button is tapped with nothing said.
+///
 /// Audio session policy: `.playAndRecord` is activated only while listening or speaking and
 /// deactivated when idle. The microphone is released before the prompt is sent, so it is
 /// never open while the model generates.
@@ -66,6 +69,9 @@ final class VoiceChat: NSObject, ObservableObject {
     private var answerDone = true
     private var bargedIn = false                  // user stopped speech for this answer
     private var pending = Set<ObjectIdentifier>() // utterances queued or being spoken
+    private var sentByVoice = false               // the prompt being sent right now was spoken
+    private var handsFree = false                 // listen again when the current answer has been read out
+    private var resumeScheduled = false           // a listen-again check is already waiting
 
     override init() {
         super.init()
@@ -99,12 +105,13 @@ final class VoiceChat: NSObject, ObservableObject {
         queuedCount = 0
         startedCount = 0
         voiceTurn = true
+        handsFree = sentByVoice   // a typed question does not open the microphone afterwards
     }
 
     /// The single mic button action: stop speech (barge-in), finish listening, or start listening.
     func micTapped() {
         switch mode {
-        case .speaking: EventLog.add("voice: speech stopped by tap"); stopSpeaking()
+        case .speaking: EventLog.add("voice: speech stopped by tap"); stopSpeaking(); listenAgainIfHandsFree()
         case .listening: finishListening(send: true, why: "tap")
         case .idle: Task { await startListening() }
         }
@@ -112,7 +119,7 @@ final class VoiceChat: NSObject, ObservableObject {
 
     // MARK: Listening
 
-    private func startListening() async {
+    private func startListening(auto: Bool = false) async {
         guard !starting, mode == .idle, chat?.phase == .ready else { return }
         starting = true
         defer { starting = false }
@@ -153,7 +160,7 @@ final class VoiceChat: NSObject, ObservableObject {
             EventLog.add("voice: listening failed to start: \(error.localizedDescription)")
             return
         }
-        EventLog.add("voice: listening, recognizer \(recognizer.locale.identifier)")
+        EventLog.add("voice: listening\(auto ? " (auto)" : ""), recognizer \(recognizer.locale.identifier)")
         voice = SpokenLanguage.best(for: SpokenLanguage.base(recognizer.locale.identifier(.bcp47)))
         noteFallback(recognizer.locale)
         transcript = ""
@@ -205,8 +212,27 @@ final class VoiceChat: NSObject, ObservableObject {
 
         let prompt = transcript.trimmingCharacters(in: .whitespacesAndNewlines)
         transcript = ""
-        guard send, !prompt.isEmpty, let chat, chat.phase == .ready else { return }
+        // Nothing sent (silence, an empty tap, an interruption): the hands-free conversation ends here.
+        guard send, !prompt.isEmpty, let chat, chat.phase == .ready else { handsFree = false; return }
+        sentByVoice = true
         chat.send(prompt)   // turnStarted() runs inside when the turn really starts
+        sentByVoice = false
+    }
+
+    /// Hands-free: when the answer to a spoken question is over and has been read out (or cut), listen again.
+    /// The microphone opens only after the voice has fallen silent, so it never hears the answer itself.
+    private func listenAgainIfHandsFree() {
+        guard handsFree, !resumeScheduled, answerDone, pending.isEmpty, mode == .idle, !synthesizer.isSpeaking else { return }
+        resumeScheduled = true
+        let turn = turnID
+        Task { [weak self] in
+            try? await Task.sleep(for: .milliseconds(350))
+            guard let self else { return }
+            self.resumeScheduled = false
+            guard self.handsFree, turn == self.turnID, self.answerDone, self.pending.isEmpty, self.mode == .idle,
+                  !self.synthesizer.isSpeaking else { return }
+            await self.startListening(auto: true)
+        }
     }
 
     // MARK: Speaking
@@ -295,6 +321,7 @@ final class VoiceChat: NSObject, ObservableObject {
     private func finishSpeakingIfDrained() {
         if mode == .speaking, answerDone, pending.isEmpty { mode = .idle }
         deactivateSessionIfIdle()
+        listenAgainIfHandsFree()
     }
 
     // MARK: Audio session
@@ -319,6 +346,7 @@ final class VoiceChat: NSObject, ObservableObject {
         let name = notification.name.rawValue
         Task { @MainActor in
             if self.mode != .idle { EventLog.add("voice: interrupted (\(name)) while \(self.mode)") }
+            self.handsFree = false
             self.finishListening(send: false, why: "interrupted")
             if self.mode == .speaking { self.stopSpeaking() }
         }
@@ -375,9 +403,9 @@ struct VoiceMicButton: View {
         let active = voice.mode != .idle
         Button { voice.micTapped() } label: {
             Image(systemName: icon)
-                .font(.system(size: 15, weight: .semibold))
+                .font(.system(size: 19, weight: .semibold))
                 .foregroundStyle(active ? .white : (canListen ? TFTheme.lavender : TFTheme.textDim))
-                .frame(width: 34, height: 34)
+                .frame(width: 44, height: 44)
                 .background {
                     if voice.mode == .listening {
                         Circle().fill(TFTheme.hotpink)
