@@ -19,7 +19,7 @@
 ---
 
 > [!NOTE]
-> **Preview release.** Measured on an **iPhone 16 Pro Max** only (8 GB RAM); no other iPhone has been tried yet. This app links the `phone-preview` branch of [ThinkOffApp/TensorFold](https://github.com/ThinkOffApp/TensorFold/blob/phone-preview/docs/ios-phone.md) (pinned in [`ENGINE_PINS.json`](ENGINE_PINS.json)). The exact public app + public engine commit pair compiled, signed, and passed all 34 macOS unit tests; the phone numbers below were measured on builds from our working tree before this public cut; this exact pair has not run on a phone yet.
+> **Preview release.** Measured on an **iPhone 16 Pro Max** only (8 GB RAM); no other iPhone has been tried yet. This app links the `phone-preview` branch of [ThinkOffApp/TensorFold](https://github.com/ThinkOffApp/TensorFold/blob/phone-preview/docs/ios-phone.md) (pinned in [`ENGINE_PINS.json`](ENGINE_PINS.json)). The exact public app + public engine commit pair compiled, signed, passed all 34 macOS unit tests, and ran on the iPhone 16 Pro Max on 8 Dec 2026 (three short spoken turns, 5.2 to 5.8 tok/s, model copied over USB beforehand). The table below was measured on builds from our working tree before this public cut.
 
 ## Demo Video
 
@@ -118,15 +118,16 @@ The downloader core and manifest verification tests run locally on macOS against
 swift test
 ```
 
-### Step 4: Install and Load the Model *(described from code, not yet run end-to-end on a phone from this public cut)*
+### Step 4: Install and Load the Model
 
 > [!NOTE]
-> The install and in-app download steps below are described from the app code. The downloader has passed all 34 macOS unit tests against a local server and a small-file fetch test against Hugging Face, and has not yet been run end-to-end on an iPhone.
+> Installing with `xcrun devicectl` and loading a model folder copied over USB is the path we ran on a phone from this public cut. The in-app download is described from the app code: the downloader has passed all 34 macOS unit tests against a local server and a small-file fetch test against Hugging Face, and has not yet been run end-to-end on an iPhone.
 
 1. Install `OUT_DIR/TensorFold.app` onto your iPhone with Xcode (**Window -> Devices and Simulators**) or `xcrun devicectl`.
 2. Get `Qwen4-35B-A3B-NVFP4` (about **47 GB** free storage required) onto the phone in either of two ways:
    - **In-app download:** open **Models** in the app menu to download over Wi-Fi with SHA-256 verification.
    - **Over USB cable:** copy the `Qwen4-35B-A3B-NVFP4` folder (containing `config.json` and the `.safetensors` shards) into the app's **Documents** folder using Finder or the iOS Files app.
+3. Open the app once while the phone is online. iOS has to verify the developer certificate of a freshly installed development build and shows "Unable to Verify App" in airplane mode. After that first launch the app runs fully offline.
 
 ---
 
