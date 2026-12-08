@@ -1,5 +1,7 @@
 <p align="center">
-  <img src="Resources/tensorfold-logo.png" alt="TensorFold logo" width="112">
+  <img src="Resources/tensorfold-logo.png" alt="TensorFold logo" height="104">
+  &nbsp;&nbsp;&nbsp;&nbsp;
+  <img src="Resources/thinkoff-heart.png" alt="ThinkOff logo" height="104">
 </p>
 
 <h1 align="center">TensorFold for iPhone</h1>
@@ -35,7 +37,7 @@ A spoken conversation about quantum gravity and consciousness, fully offline in 
 
 No server and no cloud calls: the 35B language model, speech recognition, and spoken replies all run locally on your iPhone.
 
-- **On-device voice chat (`Sources/Voice/`):** `SpeechCapture` streams microphone input through Apple's on-device `SFSpeechRecognizer` (network disabled). `SentenceChunker` splits streamed tokens into speakable sentences, `SpokenLanguage` picks a natural on-device voice per sentence, and `VoiceChat` speaks answers aloud via `AVSpeechSynthesizer` while the model is still generating. Tap the mic button or Stop to interrupt.
+- **On-device voice chat (`Sources/Voice/`):** `SpeechCapture` streams microphone input through Apple's on-device `SFSpeechRecognizer` (network disabled). `SentenceChunker` splits streamed tokens into speakable sentences, `SpokenLanguage` picks a natural on-device voice per sentence, and `VoiceChat` speaks answers aloud via `AVSpeechSynthesizer` while the model is still generating. A spoken question starts a hands-free conversation: after each answer has been read out the microphone opens again by itself, until nothing is said for 10 seconds. Tap the mic button or Stop to interrupt.
 - **Flash-streamed 35B engine (`Sources/Engine/`):** `Qwen4Engine` adapts the prebuilt `libtfqwen4.a` Metal engine through a clean Swift protocol (`load`, `generate`, `reset`, `close`, `greedyCheck`, memory telemetry). Only the active routed experts are streamed from flash into a bounded expert cache (`1536 MB`), keeping peak memory around `4.3 GiB`.
 - **In-app model management (`Sources/Models/`):** Pinned Hugging Face manifests with SHA-256 verification and resumable Wi-Fi background downloads, or copy the model folder over USB.
 
@@ -72,7 +74,7 @@ Measured on an **iPhone 16 Pro Max** on **8 Dec 2026** (see [docs/ios-phone.md](
 | `Sources/UI/` | Chat interface, expert cache menu, live telemetry bar (prefill, decode tok/s, peak memory), voice picker, model download sheet, and greedy reference check |
 | `Sources/Voice/` | On-device `SpeechCapture`, `SentenceChunker`, `SpokenLanguage`, and `VoiceChat` (no network) |
 | `Sources/Models/` | Pinned-manifest resumable HTTP Range downloader (`Sources/Models/Core`) and background `URLSession` coordinator (`ModelDownloadCenter.swift`) |
-| `ENGINE_PINS.json` | Exact engine repository, branch, and commit (`bb4dc01ab`) this app is built against |
+| `ENGINE_PINS.json` | Exact engine repository, branch, and commit (`b2b997a2f`) this app is built against |
 
 ---
 
