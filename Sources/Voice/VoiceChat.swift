@@ -43,7 +43,7 @@ final class VoiceChat: NSObject, ObservableObject {
         if own != "en" { list += SpokenLanguage.choices(for: "en").prefix(6) }
         return list
     }
-    private static let silenceSeconds = 1.6      // pause after speech that ends the turn
+    private static let silenceSeconds = 1.3      // pause after speech that ends the turn (1.6 until 8 Dec 2026)
     private static let noSpeechSeconds = 10.0    // give up if nothing was said
 
     private weak var chat: ChatSession?
@@ -347,6 +347,7 @@ extension VoiceChat: AVSpeechSynthesizerDelegate {
     nonisolated func speechSynthesizer(_ synthesizer: AVSpeechSynthesizer, didStart utterance: AVSpeechUtterance) {
         Task { @MainActor in
             self.startedCount += 1
+            if self.startedCount == 1 { EventLog.add("voice: speaking started") }
             if ChatSession.voiceTest { print("TF voice started \(self.startedCount)") }
         }
     }

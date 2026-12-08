@@ -209,7 +209,12 @@ final class ChatSession: ObservableObject {
         queue.async {
             let stats = eng.generate(prompt: text, maxTokens: Self.replyTokens, temperature: temperature) { piece in
                 DispatchQueue.main.async {
-                    if index < self.messages.count { self.messages[index].text += piece }
+                    if index < self.messages.count {
+                        if self.messages[index].text.isEmpty {
+                            EventLog.add(String(format: "first token %.2f s after turn start", Date().timeIntervalSince(self.turnStartedAt)))
+                        }
+                        self.messages[index].text += piece
+                    }
                     self.onAssistantPiece?(piece)
                 }
                 return flag.isStopped
@@ -219,7 +224,7 @@ final class ChatSession: ObservableObject {
                 self.stopFlag = nil
                 self.phase = .ready
                 self.onAssistantDone?()
-                EventLog.add("turn end, rc \(stats.rc) \(stats.errorName), prefill \(stats.promptTokens) tok, decode \(stats.generatedTokens) tok, stopped \(stopped)")
+                EventLog.add("turn end, rc \(stats.rc) \(stats.errorName), prefill \(stats.promptTokens) tok" + String(format: " %.2f s, decode ", stats.prefillSeconds) + "\(stats.generatedTokens) tok" + String(format: " %.1f tok/s, stopped ", stats.decodeTokPerSec) + "\(stopped)")
                 // A stopped answer says so: a turn that ends after a word or two must not look like a hang.
                 if stopped, stats.rc == 0 { self.messages.append(ChatMessage(role: .note, text: "Stopped.")) }
                 if stats.rc != 0 {

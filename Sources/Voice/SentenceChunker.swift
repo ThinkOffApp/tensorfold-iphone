@@ -4,8 +4,14 @@ import Foundation
 /// A sentence ends at a newline, or at `.`, `!`, `?` followed by whitespace (so "3.5" and
 /// "v1.2" stay intact, at the cost of waiting for the next token). List markers such as
 /// "1." are not treated as a sentence on their own.
+///
+/// The first piece of an answer may also end at a clause (`,` `;` `:` followed by whitespace) once it has
+/// `earlyClauseWords` words, so that speech starts before the whole first sentence has been generated. Later
+/// pieces are whole sentences: by then the model is ahead of the voice.
 struct SentenceChunker {
+    static let earlyClauseWords = 4
     private var buffer = ""
+    private var first = true
 
     /// Feed a streamed piece; returns the sentences completed by it, already cleaned for speech.
     mutating func push(_ text: String) -> [String] {
@@ -20,10 +26,13 @@ struct SentenceChunker {
                 cut = true
             } else if ch == "." || ch == "!" || ch == "?", next < buffer.endIndex, buffer[next].isWhitespace {
                 cut = buffer[..<next].contains(where: \.isLetter)
+            } else if first, ch == "," || ch == ";" || ch == ":", next < buffer.endIndex, buffer[next].isWhitespace {
+                cut = buffer[..<scan].split(whereSeparator: \.isWhitespace)
+                    .filter { $0.contains(where: \.isLetter) }.count >= Self.earlyClauseWords
             }
             if cut {
                 let sentence = Self.speakable(String(buffer[..<next]))
-                if !sentence.isEmpty { out.append(sentence) }
+                if !sentence.isEmpty { out.append(sentence); first = false }
                 buffer.removeSubrange(..<next)
                 scan = buffer.startIndex
             } else {
@@ -37,10 +46,11 @@ struct SentenceChunker {
     mutating func flush() -> String? {
         let rest = Self.speakable(buffer)
         buffer = ""
+        first = true
         return rest.isEmpty ? nil : rest
     }
 
-    mutating func reset() { buffer = "" }
+    mutating func reset() { buffer = ""; first = true }
 
     /// Strips markdown so the synthesizer does not read symbols aloud.
     /// Returns "" when nothing pronounceable is left (rules, fences, blank lines).
