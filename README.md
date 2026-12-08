@@ -26,7 +26,7 @@
 ---
 
 > [!NOTE]
-> **Preview release.** Measured on an **iPhone 16 Pro Max** only (8 GB RAM); no other iPhone has been tried yet. This app links the `phone-preview` branch of [ThinkOffApp/TensorFold](https://github.com/ThinkOffApp/TensorFold/blob/phone-preview/docs/ios-phone.md) (pinned in [`ENGINE_PINS.json`](ENGINE_PINS.json)). The public app + public engine commit pair compiles, signs and passes all 34 macOS unit tests, and its previous pin ran on the iPhone 16 Pro Max on 8 Dec 2026 (three short spoken turns, 5.2 to 5.8 tok/s, model copied over USB beforehand). The demo video and the table below come from builds of the same code in our working tree.
+> **Preview release.** Measured on an **iPhone 16 Pro Max** only (8 GB RAM); no other iPhone has been tried yet. This app links the `phone-preview` branch of [ThinkOffApp/TensorFold](https://github.com/ThinkOffApp/TensorFold/blob/phone-preview/docs/ios-phone.md) (pinned in [`ENGINE_PINS.json`](ENGINE_PINS.json)). The public app + public engine commit pair compiles, signs and passes all 34 macOS unit tests, and an earlier pin ran on the iPhone 16 Pro Max on 8 Dec 2026 (three short spoken turns, 5.2 to 5.8 tok/s, model copied over USB beforehand). The demo video and the table below come from builds of the same code in our working tree.
 
 ## Demo Video
 
@@ -67,7 +67,8 @@ Measured on an **iPhone 16 Pro Max** on **8 Dec 2026** (see [docs/ios-phone.md](
 | **Model** | `RadixArk/Qwen4-35B-A3B-NVFP4` | 46.9 GB (43.7 GiB) on disk, 40 layers, 256 experts/layer |
 | **Short answers (cool phone)** | **5.9 - 6.0 tok/s** | ~110-token replies starting cool |
 | **Long spoken conversation** | **4.2 - 5.8 tok/s** | Sustained spoken chat |
-| **Reading the prompt (prefill)** | **5.3 - 7.1 tok/s** | 19-token prompt at 5.3 - 5.9 tok/s; 163-token prompt at 7.1 tok/s (23 s). Limited by flash reads: about 200 MB per prompt token |
+| **Reading a long prompt (prefill)** | **11.9 tok/s** | 163-token prompt in 13.7 s. The same build with the whole-prompt pass switched off: 6.7 tok/s (24.3 s). Flash read while reading the prompt: 8.3 GB against 24.1 GB |
+| **Reading a short prompt (prefill)** | **5.8 tok/s** | 19-token prompt; too short for the whole-prompt pass to help |
 | **Time to first token** | **3.0 - 4.1 s** | Short spoken question, from sending it to the first token of the reply |
 | **Model load** | **13 s** | From opening the model to ready |
 | **Peak app memory** | **~4.3 GiB** | Inside 8 GB iPhone RAM (`1536 MB` expert cache) |
@@ -76,7 +77,7 @@ Measured on an **iPhone 16 Pro Max** on **8 Dec 2026** (see [docs/ios-phone.md](
 > [!IMPORTANT]
 > **Scope & caveats:**
 > - Tested on **iPhone 16 Pro Max** only.
-> - Long prompts are slow: the prompt is read 16 tokens at a time and each step re-reads expert weights from flash. A change that reads each layer's experts once for the whole prompt is being tested (on a Mac with the phone's settings: identical output and about 7x fewer flash reads on a 1,162-token prompt). It has not been measured on the phone yet and is not in this build.
+> - Prompt reading: a prompt longer than 16 tokens is now read layer by layer, so each layer's experts come off flash once for the whole prompt instead of once per 16-token step. On the 163-token prompt above that is 1.8x faster with the same reply word for word. The two prompt-reading rows were measured with this engine code in a build of our working tree; the pinned public engine commit was checked on a Mac with the phone's settings (reference replies identical, and about 7x fewer flash reads on a 1,162-token prompt) and compiled for iOS, but this exact public pair has not been run on the phone. Prompts of many hundreds of tokens have not been timed on the phone yet.
 > - Large shared matrices are stored at 8-bit (`RESIDENT_Q8`) to fit in 8 GB RAM; no formal quality benchmark of that step has been run yet.
 > - Building and running with the `1536 MB` expert cache (~4.3 GiB peak) requires Apple's `com.apple.developer.kernel.increased-memory-limit` entitlement (paid Apple Developer account).
 
@@ -91,7 +92,7 @@ Measured on an **iPhone 16 Pro Max** on **8 Dec 2026** (see [docs/ios-phone.md](
 | `Sources/UI/` | Chat interface, expert cache menu, live telemetry bar (prefill, decode tok/s, peak memory), voice picker, model download sheet, and greedy reference check |
 | `Sources/Voice/` | On-device `SpeechCapture`, `SentenceChunker`, `SpokenLanguage`, and `VoiceChat` (no network) |
 | `Sources/Models/` | Pinned-manifest resumable HTTP Range downloader (`Sources/Models/Core`) and background `URLSession` coordinator (`ModelDownloadCenter.swift`) |
-| `ENGINE_PINS.json` | Exact engine repository, branch, and commit (`b2b997a2f`) this app is built against |
+| `ENGINE_PINS.json` | Exact engine repository, branch, and commit (`498b8e12b`) this app is built against |
 
 ---
 

@@ -2,7 +2,7 @@
   "qwen4": {
     "repo": "ThinkOffApp/TensorFold",
     "branch": "phone-preview",
-    "commit": "b2b997a2f",
+    "commit": "498b8e12b",
     "status": "preview branch on top of upstream ashhart/TensorFold; the pin moves to an upstream commit when the engine pull requests land"
   }
 }
