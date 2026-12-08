@@ -166,6 +166,7 @@ final class ChatSession: ObservableObject {
         queue.async {
             do {
                 let stats = try newEngine.load(config: config)
+                self.primeLater(newEngine)
                 DispatchQueue.main.async {
                     self.engine = newEngine
                     self.phase = .ready
@@ -187,6 +188,16 @@ final class ChatSession: ObservableObject {
                     self.phase = .failed(msg)
                 }
             }
+        }
+    }
+
+    /// Queues the system message's processing behind the load or reset that just ran: the app is ready at once, and a
+    /// message sent meanwhile simply waits its turn on the same queue (no longer than it would have without this).
+    private func primeLater(_ eng: TensorFoldEngine) {
+        queue.async {
+            let stats = eng.prime()
+            guard stats.rc != 0 || stats.promptTokens > 0 else { return }
+            EventLog.add("primed, rc \(stats.rc) \(stats.errorName), \(stats.promptTokens) tok" + String(format: " %.2f s", stats.prefillSeconds))
         }
     }
 
@@ -291,6 +302,7 @@ final class ChatSession: ObservableObject {
         queue.async {
             do {
                 try eng.reset()
+                self.primeLater(eng)
             } catch {
                 DispatchQueue.main.async { self.phase = .failed(error.localizedDescription) }
             }

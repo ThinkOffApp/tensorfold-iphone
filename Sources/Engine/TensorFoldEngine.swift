@@ -134,6 +134,13 @@ public protocol TensorFoldEngine: AnyObject, Sendable {
     func reset() throws
     func close()
     func greedyCheck(config: EngineConfig) -> GreedyCheckResult
+    /// Processes the part every conversation starts with (the system message) ahead of the first turn, so that
+    /// turn only has the user's words left to process. Call it on the engine's queue after `load` and `reset`.
+    func prime() -> TurnStats
+}
+
+public extension TensorFoldEngine {
+    func prime() -> TurnStats { TurnStats(rc: 0) }
 }
 
 public enum EngineMemory {
@@ -325,6 +332,20 @@ public final class Qwen4Engine: TensorFoldEngine, @unchecked Sendable {
     public func reset() throws {
         guard let s = session else { throw EngineError.notLoaded }
         if tf_qwen4_reset(s) != 0 { throw EngineError.resetFailed("tf_qwen4_reset") }
+    }
+
+    public func prime() -> TurnStats {
+        guard let s = session else { return TurnStats(rc: -1, errorName: "NotLoaded") }
+        var raw = TFQwen4Stats()
+        let rc = tf_qwen4_prime(s, &raw)
+        return TurnStats(
+            rc: rc,
+            prefillSeconds: raw.prefill_seconds,
+            prefillTokPerSec: raw.prefill_tokens_per_second,
+            promptTokens: Int(raw.prompt_tokens),
+            contextTokens: Int(raw.context_tokens),
+            errorName: cErrorString(raw.error_name)
+        )
     }
 
     public func close() {
