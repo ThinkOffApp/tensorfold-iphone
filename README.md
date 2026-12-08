@@ -72,7 +72,7 @@ Measured on an **iPhone 16 Pro Max** on **8 Dec 2026** (see [docs/ios-phone.md](
 | `Sources/UI/` | Chat interface, expert cache menu, live telemetry bar (prefill, decode tok/s, peak memory), voice picker, model download sheet, and greedy reference check |
 | `Sources/Voice/` | On-device `SpeechCapture`, `SentenceChunker`, `SpokenLanguage`, and `VoiceChat` (no network) |
 | `Sources/Models/` | Pinned-manifest resumable HTTP Range downloader (`Sources/Models/Core`) and background `URLSession` coordinator (`ModelDownloadCenter.swift`) |
-| `ENGINE_PINS.json` | Exact engine repository, branch, and commit (`c3e3c54d8`) this app is built against |
+| `ENGINE_PINS.json` | Exact engine repository, branch, and commit (`bb4dc01ab`) this app is built against |
 
 ---
 
