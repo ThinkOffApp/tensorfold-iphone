@@ -6,10 +6,13 @@ import Foundation
 /// "1." are not treated as a sentence on their own.
 ///
 /// The first piece of an answer may also end at a clause (`,` `;` `:` followed by whitespace) once it has
-/// `earlyClauseWords` words, so that speech starts before the whole first sentence has been generated. Later
-/// pieces are whole sentences: by then the model is ahead of the voice.
+/// `earlyClauseWords` words, so that speech starts before the whole first sentence has been generated. With no
+/// punctuation at all, the first piece ends after `earlyWords` complete words: a first sentence without a comma
+/// otherwise keeps the voice silent for seconds while its text is already on screen. Later pieces are whole
+/// sentences: by then the model is ahead of the voice.
 struct SentenceChunker {
     static let earlyClauseWords = 4
+    static let earlyWords = 6
     private var buffer = ""
     private var first = true
 
@@ -39,7 +42,35 @@ struct SentenceChunker {
                 scan = next
             }
         }
+        if first, let end = Self.earlyWordsEnd(buffer) {
+            let piece = Self.speakable(String(buffer[..<end]))
+            if !piece.isEmpty { out.append(piece); first = false }
+            buffer.removeSubrange(..<end)
+        }
         return out
+    }
+
+    /// Where the `earlyWords`-th complete word ends (a word is complete once whitespace follows it; only words
+    /// with a letter count), or nil while fewer are complete.
+    static func earlyWordsEnd(_ text: String) -> String.Index? {
+        var words = 0
+        var inWord = false
+        var hasLetter = false
+        for index in text.indices {
+            let ch = text[index]
+            if ch.isWhitespace {
+                if inWord, hasLetter {
+                    words += 1
+                    if words == earlyWords { return index }
+                }
+                inWord = false
+                hasLetter = false
+            } else {
+                inWord = true
+                if ch.isLetter { hasLetter = true }
+            }
+        }
+        return nil
     }
 
     /// End of answer: returns whatever is left, cleaned, or nil if nothing speakable remains.

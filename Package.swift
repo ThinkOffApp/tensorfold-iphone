@@ -9,12 +9,15 @@ let package = Package(
     platforms: [.macOS(.v13), .iOS(.v17)],
     products: [
         .library(name: "ModelDownloadCore", targets: ["ModelDownloadCore"]),
+        .library(name: "VoiceCore", targets: ["VoiceCore"]),
         .executable(name: "tfdl", targets: ["tfdl"]),
     ],
     targets: [
         .target(name: "ModelDownloadCore", path: "Sources/Models/Core"),
+        .target(name: "VoiceCore", path: "Sources/Voice/Core"),
         .executableTarget(name: "tfdl", dependencies: ["ModelDownloadCore"], path: "Tools/tfdl"),
         .testTarget(name: "ModelDownloadCoreTests", dependencies: ["ModelDownloadCore", "tfdl"], path: "Tests/ModelDownloadCoreTests"),
+        .testTarget(name: "VoiceCoreTests", dependencies: ["VoiceCore"], path: "Tests/VoiceCoreTests"),
     ],
     swiftLanguageVersions: [.v5]
 )
