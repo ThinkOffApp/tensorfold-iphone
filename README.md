@@ -26,7 +26,7 @@
 ---
 
 > [!NOTE]
-> **Preview release.** Measured on an **iPhone 16 Pro Max** only (8 GB RAM); no other iPhone has been tried yet. This app links the `phone-preview` branch of [ThinkOffApp/TensorFold](https://github.com/ThinkOffApp/TensorFold/blob/phone-preview/docs/ios-phone.md) (pinned in [`ENGINE_PINS.json`](ENGINE_PINS.json)). The public app + public engine commit pair compiles, signs and passes all 34 macOS unit tests, and an earlier pin ran on the iPhone 16 Pro Max on 8 Dec 2026 (three short spoken turns, 5.2 to 5.8 tok/s, model copied over USB beforehand). The demo video and the table below come from builds of the same code in our working tree.
+> **Preview release.** Measured on an **iPhone 16 Pro Max** only (8 GB RAM); no other iPhone has been tried yet. This app links the `phone-preview` branch of [ThinkOffApp/TensorFold](https://github.com/ThinkOffApp/TensorFold/blob/phone-preview/docs/ios-phone.md) (pinned in [`ENGINE_PINS.json`](ENGINE_PINS.json)). The public app + public engine commit pair compiles, signs and passes all 34 macOS unit tests, and this pair ran on the iPhone 16 Pro Max on 9 Dec 2026 (the short benchmark, model already on the phone; see Scope & caveats). An earlier pin ran three short spoken turns there on 8 Dec 2026 at 5.2 to 5.8 tok/s. The demo video and the table below come from builds of the same code in our working tree.
 
 ## Demo Video
 
@@ -60,18 +60,18 @@ No server and no cloud calls: the 35B language model, speech recognition, and sp
 
 ![Measured Footprint and Throughput on iPhone 16 Pro Max](docs/img/iphone-metrics.png)
 
-Measured on an **iPhone 16 Pro Max** on **8 Dec 2026** (see [docs/ios-phone.md](https://github.com/ThinkOffApp/TensorFold/blob/phone-preview/docs/ios-phone.md) for the full switch list):
+Measured on an **iPhone 16 Pro Max** on **8 and 9 Dec 2026** (see [docs/ios-phone.md](https://github.com/ThinkOffApp/TensorFold/blob/phone-preview/docs/ios-phone.md) for the full switch list):
 
 | Metric | Measured Result | Notes |
 | --- | --- | --- |
 | **Model** | `RadixArk/Qwen4-35B-A3B-NVFP4` | 46.9 GB (43.7 GiB) on disk, 40 layers, 256 experts/layer |
-| **Short answers (cool phone)** | **5.9 - 6.0 tok/s** | ~110-token replies starting cool |
+| **Short answers (cool phone)** | **6.0 - 6.1 tok/s** | ~110-token replies starting cool (9 Dec, weights file on; 5.9 - 6.0 on 8 Dec without it) |
 | **Long spoken conversation** | **4.2 - 5.8 tok/s** | Sustained spoken chat |
 | **Reading a long prompt (prefill)** | **11.9 tok/s** | 163-token prompt in 13.7 s. The same build with the whole-prompt pass switched off: 6.7 tok/s (24.3 s). Flash read while reading the prompt: 8.3 GB against 24.1 GB |
 | **Reading a short prompt (prefill)** | **5.8 tok/s** | 19-token prompt; too short for the whole-prompt pass to help |
 | **Time to first token** | **3.0 - 4.1 s** | Short spoken question, from sending it to the first token of the reply |
-| **Model load** | **13 s** | From opening the model to ready |
-| **Peak app memory** | **~4.3 GiB** | Inside 8 GB iPhone RAM (`1536 MB` expert cache) |
+| **Model load** | **4.8 s** | From opening the model to ready, with the 8-bit weights mapped from a file beside the model (`tf-resident-q8.bin`, 2.3 GB). The first load writes that file and took 14.5 s; without the file a load takes 13.1 s |
+| **Peak app memory** | **~2.1 GiB counted, ~4.3 GiB in use** | `1536 MB` expert cache. With the weights file iOS counts 2.05 GiB against the app, because the 2.3 GB of mapped weights are file pages; the phone still needs that memory. Without the file the app's own peak is ~4.3 GiB |
 | **Reply verification** | **Reference-identical (short benchmarks)** | Short benchmark replies identical to the engine's own reference for this 8-bit profile |
 
 > [!IMPORTANT]
@@ -79,6 +79,8 @@ Measured on an **iPhone 16 Pro Max** on **8 Dec 2026** (see [docs/ios-phone.md](
 > - Tested on **iPhone 16 Pro Max** only.
 > - Prompt reading: a prompt longer than 16 tokens is now read layer by layer, so each layer's experts come off flash once for the whole prompt instead of once per 16-token step. On the 163-token prompt above that is 1.8x faster with the same reply word for word. The two prompt-reading rows were measured with this engine code in a build of our working tree; the pinned public engine commit was checked on a Mac with the phone's settings (reference replies identical, and about 7x fewer flash reads on a 1,162-token prompt) and compiled for iOS, but this exact public pair has not been run on the phone. Prompts of many hundreds of tokens have not been timed on the phone yet.
 > - Large shared matrices are stored at 8-bit (`RESIDENT_Q8`) to fit in 8 GB RAM; no formal quality benchmark of that step has been run yet.
+> - Weights file: on its first load the app writes the 8-bit matrices to `tf-resident-q8.bin` in the model folder (2.3 GB more storage; skipped when less than 4 GB is free) and maps them from there afterwards. The reply to the short benchmark is identical with and without the file. This app and engine commit pair ran on the iPhone 16 Pro Max on 9 Dec 2026 with the phone already warm (thermal state serious): load 4.8 s with the file and 13.1 s without, the same reply both ways, and 4.1 and 4.0 tok/s in that heat. The cool-phone rows above come from builds of the same code in our working tree.
+> - Expert cache sizes above `2048 MB` are no longer offered: on this 8 GB phone `3072 MB` ran the whole phone out of memory and `2560 MB` was slower than `1536 MB`, with or without the weights file.
 > - Building and running with the `1536 MB` expert cache (~4.3 GiB peak) requires Apple's `com.apple.developer.kernel.increased-memory-limit` entitlement (paid Apple Developer account).
 
 ---
@@ -92,7 +94,7 @@ Measured on an **iPhone 16 Pro Max** on **8 Dec 2026** (see [docs/ios-phone.md](
 | `Sources/UI/` | Chat interface, expert cache menu, live telemetry bar (prefill, decode tok/s, peak memory), voice picker, model download sheet, and greedy reference check |
 | `Sources/Voice/` | On-device `SpeechCapture`, `SentenceChunker`, `SpokenLanguage`, and `VoiceChat` (no network) |
 | `Sources/Models/` | Pinned-manifest resumable HTTP Range downloader (`Sources/Models/Core`) and background `URLSession` coordinator (`ModelDownloadCenter.swift`) |
-| `ENGINE_PINS.json` | Exact engine repository, branch, and commit (`498b8e12b`) this app is built against |
+| `ENGINE_PINS.json` | Exact engine repository, branch, and commit (`6b52e30ce`) this app is built against |
 
 ---
 

@@ -44,7 +44,9 @@ public enum ModelFamily: String, CaseIterable, Identifiable, Sendable {
 
     public var cacheChoicesMB: [Int] {
         switch self {
-        case .qwen4: return [256, 512, 1024, 1536, 2048, 2560, 3072]
+        // Nothing above 2048: on the 8 GB iPhone 16 Pro Max a 3072 MB cache ran the whole phone out of memory
+        // and 2560 MB was slower than 1536 MB (9 Dec 2026). The limit is the phone's memory, not the app's.
+        case .qwen4: return [256, 512, 1024, 1536, 2048]
         }
     }
 
@@ -258,9 +260,19 @@ public final class Qwen4Engine: TensorFoldEngine, @unchecked Sendable {
         ("TF_QWEN4_MOE_SERIAL_T", "1"),
     ]
 
+    private static func residentFileUsable(in dir: URL) -> Bool {
+        if FileManager.default.fileExists(atPath: dir.appendingPathComponent("tf-resident-q8.bin").path) { return true }
+        let free = (try? dir.resourceValues(forKeys: [.volumeAvailableCapacityForImportantUsageKey]))?.volumeAvailableCapacityForImportantUsage ?? 0
+        return free >= 4 << 30
+    }
+
     private func applyProfile(config: EngineConfig) {
         setenv("TF_QWEN4_ROUTED", "1", 0)
         setenv("TF_QWEN4_RESIDENT_Q8", "1", 0)
+        // The always-loaded 8-bit weights come from a file beside the model (tf-resident-q8.bin, 2.3 GB, written on
+        // the first load): later loads take about 5 s instead of 13 s and the weights are mapped, not copied.
+        // Only when the file is already there or the disk has room to write it.
+        if Self.residentFileUsable(in: config.modelDir) { setenv("TF_QWEN4_RESIDENT_Q8_FILE", "1", 0) }
         // The fastest configuration measured on the iPhone 16 Pro Max (8 Dec 2026: 5.9 tok/s at 1536 MB, the same
         // reply as the reference in every run). The engine's own defaults are unchanged, so the app asks for it.
         // A value in the launch environment wins, so a headless test run can still vary each switch.
