@@ -30,6 +30,9 @@ targets:
         LIBRARY_SEARCH_PATHS: $(SRCROOT)/vendor/ios
         OTHER_LDFLAGS:
           - -ltfqwen4
+        # libtfqwen4.a is built for iPhone hardware only: a Simulator build links stand-ins instead
+        # (Sources/Engine/Simulator, compiled to nothing on a phone).
+        "OTHER_LDFLAGS[sdk=iphonesimulator*]": ""
         TARGETED_DEVICE_FAMILY: "1,2"
         SWIFT_VERSION: "5.0"
         ENABLE_BITCODE: NO
@@ -40,3 +43,4 @@ targets:
       - sdk: AVFoundation.framework
       - sdk: Speech.framework
       - sdk: NaturalLanguage.framework
+      - sdk: PDFKit.framework

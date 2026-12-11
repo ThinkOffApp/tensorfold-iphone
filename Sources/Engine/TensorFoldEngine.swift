@@ -24,21 +24,22 @@ public enum ModelFamily: String, CaseIterable, Identifiable, Sendable {
 
     public var specSubtitle: String {
         switch self {
-        case .qwen4: return "35B MoE · Q8 + NVFP4"
+        case .qwen4: return FastMode.isOn ? "35B MoE · Q4 + NVFP4 · fast mode" : "35B MoE · Q8 + NVFP4"
         }
     }
 
     public var cacheDefaultsKey: String {
         switch self {
         // ".v2": the measured defaults changed on 8 Dec 2026; a size stored under the old key is not carried over.
-        case .qwen4: return "tf.qwen4.expertCacheMB.v2"
+        // Fast mode keeps a size of its own: its weights leave room for a larger cache than the normal mode has.
+        case .qwen4: return FastMode.isOn ? "tf.qwen4.fastCacheMB.v1" : "tf.qwen4.expertCacheMB.v2"
         }
     }
 
     public var defaultCacheMB: Int {
         switch self {
-        // Sizes of the fastest measured runs on the iPhone 16 Pro Max (8 Dec 2026).
-        case .qwen4: return 1536
+        // Sizes of the fastest measured runs on the iPhone 16 Pro Max (8 Dec 2026; fast mode 9 Dec 2026).
+        case .qwen4: return FastMode.isOn ? FastMode.cacheMB : 1536
         }
     }
 
@@ -46,14 +47,16 @@ public enum ModelFamily: String, CaseIterable, Identifiable, Sendable {
         switch self {
         // Nothing above 2048: on the 8 GB iPhone 16 Pro Max a 3072 MB cache ran the whole phone out of memory
         // and 2560 MB was slower than 1536 MB (9 Dec 2026). The limit is the phone's memory, not the app's.
-        case .qwen4: return [256, 512, 1024, 1536, 2048]
+        // Fast mode: its always-loaded weights are 1.1 GB smaller; 1536 MB is what its 2-bit expert numbers were
+        // measured with (11 Dec 2026), 2560 MB what the 9 Dec fast mode with 4-bit experts was.
+        case .qwen4: return FastMode.isOn ? FastMode.cacheChoicesMB : [256, 512, 1024, 1536, 2048]
         }
     }
 
     /// Estimated non-cache engine RAM footprint (MB) at 4K context, used to cap cache safely below jetsam.
     public var engineNeedMB: Int {
         switch self {
-        case .qwen4: return 2900
+        case .qwen4: return FastMode.isOn ? 1800 : 2900
         }
     }
 
@@ -105,6 +108,8 @@ public struct TurnStats: Sendable {
     public var peakFootprintBytes: UInt64 = 0
     public var currentFootprintBytes: UInt64 = 0
     public var errorName: String = ""
+    /// From a load: what the stats line should say about it (fast mode's expert source when it is not the 2-bit file).
+    public var note: String = ""
 }
 
 public struct GreedyCheckResult: Sendable {
@@ -143,6 +148,75 @@ public protocol TensorFoldEngine: AnyObject, Sendable {
 
 public extension TensorFoldEngine {
     func prime() -> TurnStats { TurnStats(rc: 0) }
+}
+
+/// Qwen4 fast mode: the always-loaded weights as 4-bit codes instead of 8-bit ones (1.2 GB instead of 2.3 GB), and
+/// the memory that frees given to the expert cache. Faster (iPhone 16 Pro Max, cool, 9 Dec 2026: a five-sentence
+/// story at 8.3 tok/s against 6.8) and less exact: fed the same 192 tokens on a Mac, it chose the same next token
+/// as the full-precision weights in 87% of the steps, where the normal mode's 8-bit weights do in 97%. Off unless
+/// the user turns it on; the choice is stored, and `-tf.qwen4.fastMode YES` at launch sets it for one run.
+public enum FastMode {
+    public static let defaultsKey = "tf.qwen4.fastMode"
+    public static var isOn: Bool { UserDefaults.standard.bool(forKey: defaultsKey) }
+    /// The cache size every fast-mode number of 11 Dec 2026 was measured with on the iPhone 16 Pro Max (2-bit expert
+    /// file: decode about 10 tok/s forced 400, prompt reading 229 tok/s at 3.3K tokens). A size the user picked stays.
+    public static let cacheMB = 1536
+    public static let cacheChoicesMB = [1024, 1536, 2048, 2560]
+    /// The file the 4-bit weights are mapped from, beside the model like the 8-bit one.
+    public static let residentFile = "tf-resident-q4.bin"
+
+    /// The routed experts at 2 bits, converted once from the model's 4-bit ones into a file beside it
+    /// (TF_QWEN4_EXPERT_Q2_FILE): a cache miss then reads half the bytes and converts nothing. Written by the engine
+    /// at the first fast-mode load (on the iPhone 16 Pro Max: 18.4 s), as NAME.part renamed when complete.
+    public static let q2FileName = "Qwen4-35B-A3B-NVFP4.experts_q2"
+    /// Its size for Qwen4-35B-A3B: a 16 KiB header and 10280 keys of 768 KiB (7.53 GiB).
+    public static let q2FileBytes: Int64 = 16_384 + 10_280 * 786_432
+    /// Free space kept on top of the file, so writing it never fills the phone.
+    public static let q2FreeMarginBytes: Int64 = 2 << 30
+    /// The drafting head's 4-bit experts (TF_QWEN4_MTP with TF_QWEN4_MTP_EXPERTS): drafting is switched on only
+    /// when this file is beside the model, since without it the head would map 1.5 GiB of BF16 experts.
+    public static let mtpExpertsFile = "mtp_experts_nvfp4.safetensors"
+    /// MTP depth 1 in fast mode (one drafted token a forward, the same replies as without it). Measured a gain: iPhone
+    /// 16 Pro Max with the 2-bit file 6.51 -> 7.50 tok/s (11 Dec, before the lanes GEMV); Mac with this release's
+    /// full fast stack 42.4 -> 49.9 and 39.3 -> 50.4 tok/s, the same reply. Off unless the head's file is there.
+    public static let mtp = true
+
+    /// Where fast mode's routed experts come from at the next load.
+    public enum Experts: Equatable {
+        /// 2-bit codes from the file beside the model.
+        case twoBitFile
+        /// The same, after the engine writes the file during this load (first use).
+        case writeTwoBitFile
+        /// The model's 4-bit experts: there is no room for the file. `note` says so in the stats line.
+        case fourBit(note: String)
+    }
+
+    public static func q2URL(in dir: URL) -> URL { dir.appendingPathComponent(q2FileName) }
+    public static func q2PartURL(in dir: URL) -> URL { dir.appendingPathComponent(q2FileName + ".part") }
+
+    /// Free space for writing the file: what the volume offers for important use, plus a leftover NAME.part of an
+    /// interrupted write (the engine truncates it).
+    public static func freeBytesForQ2(in dir: URL) -> Int64 {
+        let free = (try? dir.resourceValues(forKeys: [.volumeAvailableCapacityForImportantUsageKey]))?.volumeAvailableCapacityForImportantUsage ?? 0
+        let part = (try? FileManager.default.attributesOfItem(atPath: q2PartURL(in: dir).path)[.size] as? NSNumber)?.int64Value ?? 0
+        return free + part
+    }
+
+    public static func experts(in dir: URL) -> Experts {
+        if FileManager.default.fileExists(atPath: q2URL(in: dir).path) { return .twoBitFile }
+        let free = freeBytesForQ2(in: dir)
+        let need = q2FileBytes + q2FreeMarginBytes
+        if free >= need { return .writeTwoBitFile }
+        return .fourBit(note: String(format: "4-bit experts: the 2-bit file needs %.1f GB free, %.1f GB is",
+                                     Double(need) / 1e9, Double(max(free, 0)) / 1e9))
+    }
+
+    /// While the engine writes the file: how much of it is written (0...1), else nil.
+    public static func q2WriteProgress(in dir: URL) -> Double? {
+        guard let n = (try? FileManager.default.attributesOfItem(atPath: q2PartURL(in: dir).path)[.size] as? NSNumber)?.int64Value
+        else { return nil }
+        return min(1, Double(n) / Double(q2FileBytes))
+    }
 }
 
 public enum EngineMemory {
@@ -185,6 +259,9 @@ public enum EngineMemory {
 /// Discovers model directories placed in the app's Documents folder by inspecting config.json and folder names.
 public enum ModelDiscovery {
     public static func directory(for family: ModelFamily) -> URL? {
+        #if targetEnvironment(simulator)
+        if SimulatorStandInEngine.isRequested { return SimulatorStandInEngine.modelDirectory }
+        #endif
         let docs = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
         var candidates: [URL] = []
         if FileManager.default.fileExists(atPath: docs.appendingPathComponent("config.json").path) {
@@ -260,19 +337,86 @@ public final class Qwen4Engine: TensorFoldEngine, @unchecked Sendable {
         ("TF_QWEN4_MOE_SERIAL_T", "1"),
     ]
 
-    private static func residentFileUsable(in dir: URL) -> Bool {
-        if FileManager.default.fileExists(atPath: dir.appendingPathComponent("tf-resident-q8.bin").path) { return true }
+    /// 4-bit weights asked for in the launch environment (a headless test run) stay in force at every load.
+    private static let launchFourBit = ProcessInfo.processInfo.environment["TF_QWEN4_RESIDENT_Q4"]
+
+    private static func residentFileUsable(in dir: URL, fourBit: Bool) -> Bool {
+        let name = fourBit ? FastMode.residentFile : "tf-resident-q8.bin"
+        if FileManager.default.fileExists(atPath: dir.appendingPathComponent(name).path) { return true }
         let free = (try? dir.resourceValues(forKeys: [.volumeAvailableCapacityForImportantUsageKey]))?.volumeAvailableCapacityForImportantUsage ?? 0
         return free >= 4 << 30
     }
 
-    private func applyProfile(config: EngineConfig) {
+    /// The launch environment as the process started, before any load set a switch: a switch named there (a headless
+    /// test run) is never changed by the app.
+    private static let launchEnv = ProcessInfo.processInfo.environment
+
+    /// Sets (or with nil clears) a switch the app manages per load, unless the launch environment names it.
+    private static func put(_ key: String, _ value: String?) {
+        if launchEnv[key] != nil { return }
+        if let value { setenv(key, value, 1) } else { unsetenv(key) }
+    }
+
+    /// Fast mode's prompt-reading stack (CoreML ANE projections, the simdgroup_matrix GEMMs, Flash16 attention, one
+    /// pass of up to 4096 tokens with read-ahead): measured on the iPhone 16 Pro Max at 229.4 tok/s for a 3.3K-token
+    /// prompt. MPS stays off until measured on A19/A20.
+    /// Each switch is (key, fast value, exact value): the engine turns most of these on when unset, so exact mode
+    /// names the values that keep its scalar path and 512-token passes, the prompt reading it shipped with.
+    private static let prefillSwitches: [(String, String, String)] = [
+        ("TF_WO_ANE_GEMM", "1", "0"),
+        ("TF_WO_MPS_GEMM", "0", "0"),
+        ("TF_QWEN4_QSA_FLASH16", "1", "0"),
+        ("TF_WO_MLX8_SG", "1", "0"),
+        ("TF_WO_MLX8_SG64", "1", "0"),
+        ("TF_WO_BF16_SG", "1", "0"),
+        ("TF_QWEN4_PREFILL_MOE_SG", "1", "0"),
+        ("TF_QWEN4_PREFILL_P1_WIDE", "1", "0"),
+        ("TF_QWEN4_ROUTER_SG", "1", "0"),
+        ("TF_QWEN4_PREFILL_MACRO", "4096", "512"),
+        ("TF_QWEN4_PREFILL_PREFETCH", "1", "0"),
+    ]
+
+    /// Fast mode's decode switches, cleared in exact mode. Measured on the iPhone 16 Pro Max on 11 Dec 2026 (forced
+    /// 400 tokens, 4-bit resident, 2-bit file): the lane-per-group 4-bit GEMV 9.0 to 10.0 tok/s against 6.9 to 8.2
+    /// without it, the same tokens. The wide 2-bit expert kernel gives the current kernels' values bit for bit.
+    private static let decodeSwitches: [(String, String)] = [
+        ("TF_QWEN4_GEMV4_LANES", "1"),
+        ("TF_QWEN4_Q2_WIDE", "3"),
+    ]
+
+    /// The 2-bit expert switches for `experts` (nil: exact mode, all cleared).
+    private static func applyExperts(_ experts: FastMode.Experts?) {
+        switch experts {
+        case .twoBitFile?, .writeTwoBitFile?:
+            put("TF_QWEN4_EXPERT_Q2", "1")
+            put("TF_QWEN4_EXPERT_Q2_FILE", FastMode.q2FileName)
+            put("TF_QWEN4_EXPERT_Q2_WRITE", experts == .writeTwoBitFile ? "1" : nil)
+        case .fourBit?, nil:
+            put("TF_QWEN4_EXPERT_Q2", nil)
+            put("TF_QWEN4_EXPERT_Q2_FILE", nil)
+            put("TF_QWEN4_EXPERT_Q2_WRITE", nil)
+        }
+    }
+
+    private func applyProfile(config: EngineConfig, experts: FastMode.Experts?) {
         setenv("TF_QWEN4_ROUTED", "1", 0)
         setenv("TF_QWEN4_RESIDENT_Q8", "1", 0)
         // The always-loaded 8-bit weights come from a file beside the model (tf-resident-q8.bin, 2.3 GB, written on
         // the first load): later loads take about 5 s instead of 13 s and the weights are mapped, not copied.
         // Only when the file is already there or the disk has room to write it.
-        if Self.residentFileUsable(in: config.modelDir) { setenv("TF_QWEN4_RESIDENT_Q8_FILE", "1", 0) }
+        // Fast mode: the same matrices as 4-bit codes, in a file of their own. Set and cleared at every load, so
+        // turning the mode off takes effect at the next one.
+        if Self.launchFourBit == nil {
+            if FastMode.isOn { setenv("TF_QWEN4_RESIDENT_Q4", "1", 1) } else { unsetenv("TF_QWEN4_RESIDENT_Q4") }
+        }
+        let fourBit = Self.launchFourBit == "1" || (Self.launchFourBit == nil && FastMode.isOn)
+        if Self.residentFileUsable(in: config.modelDir, fourBit: fourBit) { setenv("TF_QWEN4_RESIDENT_Q8_FILE", "1", 0) }
+        // Fast mode's prompt reading and decode switches; exact mode's values are the ones it shipped with.
+        for (key, fastValue, exactValue) in Self.prefillSwitches { Self.put(key, fourBit ? fastValue : exactValue) }
+        for (key, value) in Self.decodeSwitches { Self.put(key, fourBit ? value : nil) }
+        Self.applyExperts(fourBit ? experts : nil)
+        let mtpFile = config.modelDir.appendingPathComponent(FastMode.mtpExpertsFile).path
+        Self.put("TF_QWEN4_MTP", fourBit && FastMode.mtp && FileManager.default.fileExists(atPath: mtpFile) ? "1" : nil)
         // The fastest configuration measured on the iPhone 16 Pro Max (8 Dec 2026: 5.9 tok/s at 1536 MB, the same
         // reply as the reference in every run). The engine's own defaults are unchanged, so the app asks for it.
         // A value in the launch environment wins, so a headless test run can still vary each switch.
@@ -285,22 +429,56 @@ public final class Qwen4Engine: TensorFoldEngine, @unchecked Sendable {
         setenv("TF_QWEN4_EXPERT_CACHE_MB", String(config.cacheMB), 1)
     }
 
-    public func load(config: EngineConfig) throws -> TurnStats {
-        close()
-        applyProfile(config: config)
+    /// Fast mode's expert source for this load (nil in exact mode, or when the launch environment sets the 2-bit
+    /// switches itself).
+    private static func plannedExperts(config: EngineConfig) -> FastMode.Experts? {
+        let fourBit = launchFourBit == "1" || (launchFourBit == nil && FastMode.isOn)
+        guard fourBit, launchEnv["TF_QWEN4_EXPERT_Q2"] == nil else { return nil }
+        return FastMode.experts(in: config.modelDir)
+    }
+
+    private func open(config: EngineConfig, experts: FastMode.Experts?) -> (OpaquePointer?, TFQwen4Stats) {
+        applyProfile(config: config, experts: experts)
         var raw = TFQwen4Stats()
         let s = config.modelDir.path.withCString { tf_qwen4_open($0, config.contextTokens, &raw) }
+        // TF_QWEN4_EXPERT_Q2_WRITE writes at every open that has it: only this one.
+        if experts == .writeTwoBitFile { Self.put("TF_QWEN4_EXPERT_Q2_WRITE", nil) }
+        return (s, raw)
+    }
+
+    public func load(config: EngineConfig) throws -> TurnStats {
+        close()
+        var experts = Self.plannedExperts(config: config)
+        if experts == .writeTwoBitFile { try? FileManager.default.removeItem(at: FastMode.q2PartURL(in: config.modelDir)) }
+        var (s, raw) = open(config: config, experts: experts)
+        var note = ""
+        if case .fourBit(let why)? = experts { note = why }
+        // Fast mode never fails over its 2-bit file: a file that could not be written (or read) is set aside and the
+        // model opens with its 4-bit experts, and the stats line says so.
+        if s == nil, experts == .twoBitFile || experts == .writeTwoBitFile {
+            let err = cErrorString(raw.error_name)
+            print("TF 2-bit expert file failed (\(err.isEmpty ? "unknown" : err)), opening with 4-bit experts")
+            try? FileManager.default.removeItem(at: FastMode.q2PartURL(in: config.modelDir))
+            if experts == .writeTwoBitFile || err == "Qwen4ExpertQ2FileMismatch" {
+                try? FileManager.default.removeItem(at: FastMode.q2URL(in: config.modelDir))
+            }
+            note = "4-bit experts: the 2-bit file " + (experts == .writeTwoBitFile ? "could not be written" : "could not be read") + (err.isEmpty ? "" : " (\(err))")
+            experts = .fourBit(note: note)
+            (s, raw) = open(config: config, experts: experts)
+        }
         let fp = EngineMemory.footprint()
         let err = cErrorString(raw.error_name)
         guard let s else {
             throw EngineError.loadFailed(err.isEmpty ? "unknown" : err)
         }
         self.session = s
+        if experts == .twoBitFile || experts == .writeTwoBitFile { note = "2-bit experts" }
         return TurnStats(
             rc: 0,
             loadSeconds: raw.load_seconds,
             peakFootprintBytes: fp.peak,
-            currentFootprintBytes: fp.now
+            currentFootprintBytes: fp.now,
+            note: note
         )
     }
 
@@ -369,7 +547,9 @@ public final class Qwen4Engine: TensorFoldEngine, @unchecked Sendable {
 
     public func greedyCheck(config: EngineConfig) -> GreedyCheckResult {
         close()
-        applyProfile(config: config)
+        // The greedy check runs the mode in use, with the 2-bit file only when it is already there (no first write here).
+        let planned = Self.plannedExperts(config: config)
+        applyProfile(config: config, experts: planned == .writeTwoBitFile ? .fourBit(note: "") : planned)
         var raw = TFQwen4Stats()
         let prompt = family.greedyPromptTokens
         let count = family.greedyNewTokens
@@ -397,6 +577,9 @@ public final class Qwen4Engine: TensorFoldEngine, @unchecked Sendable {
 
 public enum EngineFactory {
     public static func make(_ family: ModelFamily) -> TensorFoldEngine {
+        #if targetEnvironment(simulator)
+        if SimulatorStandInEngine.isRequested { return SimulatorStandInEngine() }
+        #endif
         switch family {
         case .qwen4: return Qwen4Engine()
         }

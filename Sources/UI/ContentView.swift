@@ -1,5 +1,6 @@
 import SwiftUI
 import UIKit
+import UniformTypeIdentifiers
 
 struct Bubble: View {
     let message: ChatMessage
@@ -81,6 +82,8 @@ struct ContentView: View {
     @State var downloadFamily: ModelFamily?
     @State var showModels = false
     @State var showAcknowledgements = false
+    @State var showFileImporter = false
+    @State var readingDocument = false
     @FocusState var focused: Bool
 
     private let starterPrompts = [
@@ -121,6 +124,7 @@ struct ContentView: View {
                     }
 
                     telemetryBar
+                    attachedDocumentChip
                     composerBar
                 }
             }
@@ -195,6 +199,14 @@ struct ContentView: View {
                                           systemImage: voice.voiceIdentifier == v.identifier ? "checkmark" : "")
                                 }
                             }
+                        }
+                        if chat.selectedModel == .qwen4 {
+                            Button {
+                                chat.setFastMode(!chat.fastMode)
+                            } label: {
+                                Label("Fast mode (4-bit weights, 2-bit experts, less exact)", systemImage: chat.fastMode ? "checkmark" : "hare")
+                            }
+                            .disabled(chat.phase == .generating || chat.phase == .loading)
                         }
                         Menu("Expert cache (\(EngineMemory.formatMB(chat.cacheMB)))") {
                             ForEach(chat.selectedModel.cacheChoicesMB, id: \.self) { mb in
@@ -291,6 +303,9 @@ struct ContentView: View {
             }
             .sheet(isPresented: $showModels) { ModelsSheet(chat: chat, downloads: downloads) }
             .sheet(isPresented: $showAcknowledgements) { AcknowledgementsView(downloads: downloads) }
+            .fileImporter(isPresented: $showFileImporter, allowedContentTypes: [.pdf, .plainText], allowsMultipleSelection: false) { result in
+                attachDocument(result)
+            }
             .onChange(of: downloads.changes) { _, _ in modelsChanged() }
         }
         .preferredColorScheme(.dark)
@@ -299,6 +314,24 @@ struct ContentView: View {
             chat.load()
         }
         .onChange(of: voice.transcript) { _, heard in input = heard }
+    }
+
+    private func attachDocument(_ result: Result<[URL], Error>) {
+        guard case .success(let urls) = result, let url = urls.first else {
+            if case .failure(let error) = result {
+                chat.messages.append(ChatMessage(role: .note, text: "⚠️ \(error.localizedDescription)"))
+            }
+            return
+        }
+        readingDocument = true
+        Task {
+            let loaded = await Task.detached(priority: .userInitiated) { Result { try AttachedDocument.load(from: url) } }.value
+            readingDocument = false
+            switch loaded {
+            case .success(let doc): chat.attachedDocument = doc
+            case .failure(let error): chat.messages.append(ChatMessage(role: .note, text: "⚠️ \(error.localizedDescription)"))
+            }
+        }
     }
 
     private var backgroundBackdrop: some View {
@@ -348,9 +381,89 @@ struct ContentView: View {
         }
     }
 
+    @ViewBuilder private var attachedDocumentChip: some View {
+        if let doc = chat.attachedDocument, let fit = chat.attachedDocumentFit {
+            HStack(spacing: 10) {
+                Image(systemName: "doc.text.fill")
+                    .font(.system(size: 20))
+                    .foregroundStyle(TFTheme.hotpink)
+                    .frame(width: 34, height: 40)
+                    .background(TFTheme.surfaceRaised, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(doc.name)
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(.white)
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                    Text(documentDetail(doc, fit))
+                        .font(.caption2)
+                        .foregroundStyle(fit.truncated ? TFTheme.hotpink : TFTheme.textMuted)
+                        .lineLimit(2)
+                }
+                Spacer(minLength: 4)
+                Button {
+                    chat.attachedDocument = nil
+                } label: {
+                    Image(systemName: "xmark.circle.fill")
+                        .font(.system(size: 18))
+                        .foregroundStyle(TFTheme.textMuted, TFTheme.surfaceRaised)
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("Remove document")
+            }
+            .padding(.horizontal, 12).padding(.vertical, 8)
+            .background(TFTheme.surface, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+            .overlay(RoundedRectangle(cornerRadius: 14, style: .continuous).stroke(TFTheme.hotpink.opacity(0.4), lineWidth: 1))
+            .padding(.horizontal, 12)
+            .padding(.top, 8)
+            .background(TFTheme.bg.opacity(0.95))
+        } else if readingDocument {
+            HStack(spacing: 8) {
+                ProgressView().controlSize(.small).tint(TFTheme.hotpink)
+                Text("Reading document...")
+                    .font(.caption)
+                    .foregroundStyle(TFTheme.textMuted)
+                Spacer()
+            }
+            .padding(.horizontal, 24).padding(.top, 8)
+            .background(TFTheme.bg.opacity(0.95))
+        }
+    }
+
+    /// "12 pages · about 2.9K tokens", or what part is read when the document is longer than the chat has room for.
+    private func documentDetail(_ doc: AttachedDocument, _ fit: AttachedDocument.Fit) -> String {
+        let tokens = "about " + Self.compactCount(fit.approxTokens) + " tokens"
+        if fit.text.isEmpty { return "No room left in this chat: start a new chat" }
+        let pages = doc.pageCount == 1 ? "1 page" : "\(doc.pageCount) pages"
+        if !fit.truncated { return doc.isPDF ? "\(pages) · \(tokens)" : tokens }
+        if !doc.isPDF { return "first part only · \(tokens)" }
+        if fit.pages == 0 { return "part of page 1 of \(doc.pageCount) only · \(tokens)" }
+        return "first \(fit.pages) of \(pages) only (context \(ChatSession.contextTokens) tokens) · \(tokens)"
+    }
+
+    private static func compactCount(_ n: Int) -> String {
+        n < 1000 ? "\(n)" : String(format: "%.1fK", Double(n) / 1000)
+    }
+
+    private var composerPlaceholder: String {
+        chat.attachedDocument != nil ? "Ask about it, or send to summarize..." : "Message \(chat.selectedModel.shortName)..."
+    }
+
     private var composerBar: some View {
         HStack(alignment: .bottom, spacing: 10) {
-            TextField("Message \(chat.selectedModel.shortName)...", text: $input, axis: .vertical)
+            Button { showFileImporter = true } label: {
+                Image(systemName: "paperclip")
+                    .font(.system(size: 16, weight: .semibold))
+                    .foregroundStyle(chat.attachedDocument != nil ? TFTheme.hotpink : TFTheme.lavender)
+                    .frame(width: 30, height: 34)
+            }
+            .disabled(chat.phase == .generating || readingDocument)
+            .padding(.vertical, 4)
+            .padding(.leading, 6)
+            .padding(.trailing, -10)
+            .accessibilityLabel("Attach PDF")
+
+            TextField(composerPlaceholder, text: $input, axis: .vertical)
                 .lineLimit(1...5)
                 .font(.body)
                 .foregroundStyle(.white)
@@ -377,7 +490,7 @@ struct ContentView: View {
                 .padding(4)
                 .accessibilityLabel("Stop generating")
             } else {
-                let canSend = chat.phase == .ready && !input.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                let canSend = chat.phase == .ready && (!input.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || chat.attachedDocument != nil)
                 Button(action: send) {
                     Image(systemName: "arrow.up")
                         .font(.system(size: 15, weight: .bold))

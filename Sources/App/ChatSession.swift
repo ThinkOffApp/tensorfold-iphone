@@ -60,9 +60,17 @@ final class ChatSession: ObservableObject {
     @Published var selectedModel: ModelFamily
     @Published var availableModels: [ModelFamily] = []
     @Published var cacheMB: Int
+    /// Qwen4 fast mode (4-bit always-loaded weights, 2-bit experts; faster and less exact). See `FastMode`.
+    @Published var fastMode = FastMode.isOn
+    @Published var attachedDocument: AttachedDocument? = nil
+    /// Tokens the engine's stream holds now (system message and the chat so far), as the last turn or priming
+    /// reported them; 0 before the first report. Sets how much of an attached document fits.
+    @Published private(set) var contextUsed = 0
     @Published var messages: [ChatMessage] = []
     @Published var phase: Phase = .idle
     @Published var status = ""
+    /// The last load's note for the stats line (fast mode's expert source; empty in exact mode).
+    private var engineNote = ""
     @Published var sampling = false
     @Published var checkLines: [String] = []
     @Published var checkMatched = false
@@ -120,9 +128,22 @@ final class ChatSession: ObservableObject {
         selectedModel = family
         cacheMB = EngineMemory.effectiveCacheMB(for: family)
         messages = []
+        contextUsed = 0
         checkLines = []
         checkMatched = false
         reload()
+    }
+
+    /// Turns Qwen4 fast mode on or off and loads the model again with it. The cache size is the mode's own.
+    func setFastMode(_ on: Bool) {
+        guard on != fastMode, phase != .generating, phase != .loading else { return }
+        UserDefaults.standard.set(on, forKey: FastMode.defaultsKey)
+        fastMode = on
+        cacheMB = EngineMemory.effectiveCacheMB(for: selectedModel)
+        EventLog.add("fast mode \(on ? "on" : "off"), cache \(cacheMB) MB")
+        if phase == .ready || phase.isFailure {
+            reload()
+        }
     }
 
     func updateCacheMB(_ newMB: Int) {
@@ -138,6 +159,7 @@ final class ChatSession: ObservableObject {
         let old = engine
         engine = nil
         phase = .idle
+        contextUsed = 0
         queue.async {
             old?.close()
             DispatchQueue.main.async { self.load() }
@@ -162,21 +184,40 @@ final class ChatSession: ObservableObject {
 
         let config = EngineConfig(modelDir: dir, contextTokens: Self.contextTokens, cacheMB: effectiveCache)
         let newEngine = EngineFactory.make(family)
+        engineNote = ""
+        // Fast mode's first load writes the 2-bit expert file (about 8 GB, 18 s on an iPhone 16 Pro Max): a progress
+        // line from the size of the file being written, until the load ends.
+        var progressTimer: Timer?
+        if fastMode, family == .qwen4, ProcessInfo.processInfo.environment["TF_QWEN4_EXPERT_Q2"] == nil,
+           FastMode.experts(in: dir) == .writeTwoBitFile {
+            let total = Double(FastMode.q2FileBytes) / 1e9
+            status = String(format: "Fast Mode, first use: preparing the 2-bit experts (%.1f GB, once)...", total)
+            progressTimer = Timer.scheduledTimer(withTimeInterval: 0.5, repeats: true) { [weak self] _ in
+                MainActor.assumeIsolated {
+                    guard let self, self.phase == .loading, let f = FastMode.q2WriteProgress(in: dir) else { return }
+                    self.status = String(format: "Fast Mode, first use: preparing the 2-bit experts %.1f of %.1f GB (%d%%), once",
+                                         f * total, total, Int(f * 100))
+                }
+            }
+        }
 
         queue.async {
             do {
                 let stats = try newEngine.load(config: config)
                 self.primeLater(newEngine)
                 DispatchQueue.main.async {
+                    progressTimer?.invalidate()
                     self.engine = newEngine
+                    self.contextUsed = 0
                     self.phase = .ready
+                    self.engineNote = stats.note
                     self.status = String(
                         format: "loaded %@ in %.1f s · cache %@ · peak %@",
                         dir.lastPathComponent,
                         stats.loadSeconds,
                         EngineMemory.formatMB(effectiveCache),
                         EngineMemory.formatGiB(stats.peakFootprintBytes)
-                    )
+                    ) + (stats.note.isEmpty ? "" : " · " + stats.note)
                     print("TF " + self.status)
                     if let q = self.autochatPrompt() { self.send(q) }
                 }
@@ -185,6 +226,7 @@ final class ChatSession: ObservableObject {
                 let msg = error.localizedDescription
                 print("TF load failed [\(family.rawValue)]: \(msg), peak \(EngineMemory.formatGiB(fp.peak)), now \(EngineMemory.formatGiB(fp.now)), available \(EngineMemory.formatGiB(EngineMemory.availableBytes())), cache \(effectiveCache) MB")
                 DispatchQueue.main.async {
+                    progressTimer?.invalidate()
                     self.phase = .failed(msg)
                 }
             }
@@ -197,14 +239,78 @@ final class ChatSession: ObservableObject {
         queue.async {
             let stats = eng.prime()
             guard stats.rc != 0 || stats.promptTokens > 0 else { return }
+            if stats.rc == 0 {
+                let held = stats.contextTokens
+                DispatchQueue.main.async { self.contextUsed = held }
+            }
             EventLog.add("primed, rc \(stats.rc) \(stats.errorName), \(stats.promptTokens) tok" + String(format: " %.2f s", stats.prefillSeconds))
         }
     }
 
     func send(_ rawText: String) {
         let text = rawText.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard phase == .ready, !text.isEmpty, let eng = engine else { return }
-        messages.append(ChatMessage(role: .user, text: text))
+        if attachedDocument != nil {
+            sendDocument(question: text)
+            return
+        }
+        guard phase == .ready, !text.isEmpty, engine != nil else { return }
+        runTurn(prompt: text)
+    }
+
+    // MARK: Attached document
+
+    /// Characters per token the cap assumes. The shown estimate uses 4 (English prose is about that); 3.5 leaves
+    /// room for text that splits into more tokens, so a document cut to the cap still fits.
+    nonisolated static let capCharsPerToken = 3.5
+    /// Room kept for the system message before the engine has reported what it holds.
+    nonisolated static let systemReserveTokens = 256
+    /// Room kept for the chat template and the line that names the document.
+    nonisolated static let documentFramingTokens = 32
+
+    /// How many characters of a document fit this chat now, next to a question of `questionChars` characters and a
+    /// full-length reply. The engine refuses a turn whose prompt plus `replyTokens` would pass `contextTokens`.
+    func documentBudgetChars(questionChars: Int = 0) -> Int {
+        let held = contextUsed > 0 ? contextUsed : Self.systemReserveTokens
+        let question = max(64, Int((Double(questionChars) / 3.0).rounded(.up)))
+        let tokens = Self.contextTokens - held - Self.replyTokens - 1 - Self.documentFramingTokens - question
+        return max(0, Int(Double(tokens) * Self.capCharsPerToken))
+    }
+
+    /// The fit the chip shows: what would be sent with a short question.
+    var attachedDocumentFit: AttachedDocument.Fit? {
+        attachedDocument.map { $0.fitted(maxChars: documentBudgetChars()) }
+    }
+
+    /// "report.pdf (12 pages)", or "(first 5 of 12 pages)" when the rest did not fit.
+    static func documentLabel(_ doc: AttachedDocument, _ fit: AttachedDocument.Fit) -> String {
+        guard doc.isPDF else { return fit.truncated ? "\(doc.name) (first part)" : doc.name }
+        let total = doc.pageCount == 1 ? "1 page" : "\(doc.pageCount) pages"
+        if !fit.truncated { return "\(doc.name) (\(total))" }
+        if fit.pages == 0 { return "\(doc.name) (part of page 1 of \(doc.pageCount))" }
+        return "\(doc.name) (first \(fit.pages) of \(total))"
+    }
+
+    private func sendDocument(question rawQuestion: String) {
+        guard phase == .ready, engine != nil, let doc = attachedDocument else { return }
+        let question = rawQuestion.isEmpty ? AttachedDocument.defaultQuestion : rawQuestion
+        let fit = doc.fitted(maxChars: documentBudgetChars(questionChars: question.count))
+        guard !fit.text.isEmpty else {
+            messages.append(ChatMessage(role: .note, text: "No room left in this chat for \(doc.name): start a new chat."))
+            return
+        }
+        attachedDocument = nil
+        var prompt = "Document: \(doc.name)\n\n" + fit.text + "\n\n"
+        if fit.truncated { prompt += "(The document continues; only this first part is included.)\n\n" }
+        prompt += question
+        let shown = "📄 " + Self.documentLabel(doc, fit) + "\n" + question
+        EventLog.add("document turn, \(doc.pageCount) pages, \(fit.text.count) of \(doc.pages.reduce(0) { $0 + $1.count }) chars sent")
+        runTurn(prompt: prompt, shownText: shown)
+        status = "reading \(doc.name), about \(fit.approxTokens) tok..."
+    }
+
+    private func runTurn(prompt text: String, shownText: String? = nil) {
+        guard let eng = engine else { return }
+        messages.append(ChatMessage(role: .user, text: shownText ?? text))
         messages.append(ChatMessage(role: .assistant, text: ""))
         let index = messages.count - 1
         phase = .generating
@@ -240,6 +346,7 @@ final class ChatSession: ObservableObject {
                 EventLog.add("turn end, rc \(stats.rc) \(stats.errorName), prefill \(stats.promptTokens) tok" + String(format: " %.2f s, decode ", stats.prefillSeconds) + "\(stats.generatedTokens) tok" + String(format: " %.1f tok/s, stopped ", stats.decodeTokPerSec) + "\(stopped)")
                 // A stopped answer says so: a turn that ends after a word or two must not look like a hang.
                 if stopped, stats.rc == 0 { self.messages.append(ChatMessage(role: .note, text: "Stopped.")) }
+                if stats.rc == 0 { self.contextUsed = stats.contextTokens }
                 if stats.rc != 0 {
                     if index < self.messages.count, self.messages[index].text.isEmpty {
                         self.messages.remove(at: index)
@@ -254,7 +361,7 @@ final class ChatSession: ObservableObject {
                     stats.promptTokens, stats.prefillTokPerSec,
                     stats.generatedTokens, stats.decodeTokPerSec,
                     stats.contextTokens, EngineMemory.formatGiB(stats.peakFootprintBytes)
-                ) + (stopped ? " · stopped" : "")
+                ) + (stopped ? " · stopped" : "") + (self.engineNote.hasPrefix("4-bit") ? " · 4-bit experts (no 2-bit file)" : "")
                 if isAutochat {
                     print("TF reply: " + (index < self.messages.count ? self.messages[index].text : ""))
                     print("TF rc \(stats.rc) " + self.status + " · thermal \(ProcessInfo.processInfo.thermalState.rawValue)")
@@ -301,6 +408,7 @@ final class ChatSession: ObservableObject {
     func newChat() {
         guard phase == .ready, let eng = engine else { return }
         messages = []
+        contextUsed = 0
         queue.async {
             do {
                 try eng.reset()
