@@ -1,6 +1,6 @@
 name: TensorFold
 options:
-  bundleIdPrefix: com.thinkoff
+  bundleIdPrefix: org.example
   deploymentTarget:
     iOS: "17.0"
 targets:
@@ -21,7 +21,7 @@ targets:
         buildPhase: resources
     settings:
       base:
-        PRODUCT_BUNDLE_IDENTIFIER: com.thinkoff.tfqwen4test
+        PRODUCT_BUNDLE_IDENTIFIER: org.example.tensorfold
         PRODUCT_NAME: TensorFold
         INFOPLIST_FILE: Resources/Info.plist
         CODE_SIGN_ENTITLEMENTS: Resources/TensorFold.entitlements

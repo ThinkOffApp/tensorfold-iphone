@@ -7,7 +7,7 @@
 set -eu
 repo=${0:A:h:h}
 out=${1:?OUT_DIR}; profile=${2:-}
-bundle_id=${BUNDLE_ID:-com.thinkoff.tfqwen4test}
+bundle_id=${BUNDLE_ID:-org.example.tensorfold}
 qwen_repo=${QWEN_REPO:?set QWEN_REPO to a TensorFold checkout that has zig-out/ios/libtfqwen4.a}
 mkdir -p "$out" "$repo/vendor/ios"
 
