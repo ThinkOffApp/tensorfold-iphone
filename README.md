@@ -174,7 +174,7 @@ Two different licences apply to what ends up on the phone. GitHub's sidebar only
 | **The app** (UI, voice, model download, build scripts) | **AGPL-3.0-only** | This repository, [`LICENSE`](LICENSE) |
 | **The TensorFold engine** (runs the model) | **Apache License 2.0** | [ThinkOffApp/TensorFold, `phone-preview` branch](https://github.com/ThinkOffApp/TensorFold/tree/phone-preview), a fork of [ashhart/TensorFold](https://github.com/ashhart/TensorFold). Its licence and notices are copied in [`Resources/Acknowledgements/`](Resources/Acknowledgements) and shown in the app |
 | **The model** (`Qwen4-35B-A3B-NVFP4`) | Apache License 2.0, by its authors | [Hugging Face](https://huggingface.co/RadixArk/Qwen4-35B-A3B-NVFP4), downloaded separately, never stored here |
-| **Names and logos** | Not licensed | See below |
+| **Names and logos** | Not licensed | [`TRADEMARKS.md`](TRADEMARKS.md) |
 
 The app code in this repository (everything under `Sources/` and `scripts/`, and the project files) is licensed under the
 GNU Affero General Public License, version 3 only (AGPL-3.0-only). See `LICENSE`.
@@ -187,9 +187,10 @@ Not covered by that licence:
   repository). The engine is licensed under the Apache License 2.0 by its authors, the TensorFold contributors. We do
   not relicense it: its licence and notices are shipped with the app unchanged.
 - **The models.** Each model has its own licence, shown in the app before it is downloaded.
-- **Names and logos.** The ThinkOff name and heart logo are not licensed under the AGPL. The TensorFold name and logo
-  belong to the TensorFold project. The image files are in the repository so that the app builds. A redistributed or
-  modified version must use its own name and artwork.
+- **Names and logos.** The LocalFrontier name and icon and the ThinkOff name and heart logo are not licensed under
+  the AGPL. The TensorFold name and logo belong to the TensorFold project. The image files are in the repository so
+  that the app builds. A redistributed or modified version must use its own name and artwork. See
+  [`TRADEMARKS.md`](TRADEMARKS.md).
 
 ### Contributions
 
