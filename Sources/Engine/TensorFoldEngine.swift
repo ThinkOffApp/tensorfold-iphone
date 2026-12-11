@@ -32,7 +32,8 @@ public enum ModelFamily: String, CaseIterable, Identifiable, Sendable {
         switch self {
         // ".v2": the measured defaults changed on 8 Dec 2026; a size stored under the old key is not carried over.
         // Fast mode keeps a size of its own: its weights leave room for a larger cache than the normal mode has.
-        case .qwen4: return FastMode.isOn ? "tf.qwen4.fastCacheMB.v1" : "tf.qwen4.expertCacheMB.v2"
+        // Fast ".v2": its measured default moved from 1536 to 2560 MB on 11 Dec 2026.
+        case .qwen4: return FastMode.isOn ? "tf.qwen4.fastCacheMB.v2" : "tf.qwen4.expertCacheMB.v2"
         }
     }
 
@@ -47,8 +48,9 @@ public enum ModelFamily: String, CaseIterable, Identifiable, Sendable {
         switch self {
         // Nothing above 2048: on the 8 GB iPhone 16 Pro Max a 3072 MB cache ran the whole phone out of memory
         // and 2560 MB was slower than 1536 MB (9 Dec 2026). The limit is the phone's memory, not the app's.
-        // Fast mode: its always-loaded weights are 1.1 GB smaller; 1536 MB is what its 2-bit expert numbers were
-        // measured with (11 Dec 2026), 2560 MB what the 9 Dec fast mode with 4-bit experts was.
+        // Fast mode: its always-loaded weights are 1.1 GB smaller. With the 2-bit expert file (iPhone 16 Pro Max,
+        // 11 Dec 2026, forced 400): 1536 MB 9.2-9.9 tok/s, 2560 MB 11.1 tok/s (peak 4.21 GiB), 3008 MB 11.6 tok/s
+        // (peak 4.65 GiB). 3008 is offered to try in the app; the default stays 2560.
         case .qwen4: return FastMode.isOn ? FastMode.cacheChoicesMB : [256, 512, 1024, 1536, 2048]
         }
     }
@@ -158,10 +160,13 @@ public extension TensorFoldEngine {
 public enum FastMode {
     public static let defaultsKey = "tf.qwen4.fastMode"
     public static var isOn: Bool { UserDefaults.standard.bool(forKey: defaultsKey) }
-    /// The cache size every fast-mode number of 11 Dec 2026 was measured with on the iPhone 16 Pro Max (2-bit expert
-    /// file: decode about 10 tok/s forced 400, prompt reading 229 tok/s at 3.3K tokens). A size the user picked stays.
-    public static let cacheMB = 1536
-    public static let cacheChoicesMB = [1024, 1536, 2048, 2560]
+    /// iPhone 16 Pro Max, 2-bit expert file, forced 400 (11 Dec 2026): 2560 MB with 4 experts read ahead 11.11 and
+    /// 11.12 tok/s, peak 4.21 GiB, against 9.20 and 9.91 at 1536 MB with 2. A size the user picked stays; on a phone
+    /// with less free memory EngineMemory.effectiveCacheMB caps it as before.
+    public static let cacheMB = 2560
+    public static let cacheChoicesMB = [1024, 1536, 2048, 2560, 3008]
+    /// Experts read ahead per layer (TF_QWEN4_EXPERT_FORECAST) in fast mode; exact mode keeps EngineConfig's 2.
+    public static let forecastExperts = 4
     /// The file the 4-bit weights are mapped from, beside the model like the 8-bit one.
     public static let residentFile = "tf-resident-q4.bin"
 
@@ -176,10 +181,10 @@ public enum FastMode {
     /// The drafting head's 4-bit experts (TF_QWEN4_MTP with TF_QWEN4_MTP_EXPERTS): drafting is switched on only
     /// when this file is beside the model, since without it the head would map 1.5 GiB of BF16 experts.
     public static let mtpExpertsFile = "mtp_experts_nvfp4.safetensors"
-    /// MTP depth 1 in fast mode (one drafted token a forward, the same replies as without it). Measured a gain: iPhone
-    /// 16 Pro Max with the 2-bit file 6.51 -> 7.50 tok/s (11 Dec, before the lanes GEMV); Mac with this release's
-    /// full fast stack 42.4 -> 49.9 and 39.3 -> 50.4 tok/s, the same reply. Off unless the head's file is there.
-    public static let mtp = true
+    /// MTP depth 1 in fast mode (one drafted token a forward, the same replies as without it). Off: on the iPhone 16
+    /// Pro Max with the lanes GEMV it measured 9.7 tok/s against 10.1 without (11 Dec 2026), although it gained
+    /// before the lanes GEMV (6.51 -> 7.50) and on the Mac. Even when on, it needs the head's file beside the model.
+    public static let mtp = false
 
     /// Where fast mode's routed experts come from at the next load.
     public enum Experts: Equatable {
@@ -360,8 +365,9 @@ public final class Qwen4Engine: TensorFoldEngine, @unchecked Sendable {
     /// Fast mode's prompt-reading stack (CoreML ANE projections, the simdgroup_matrix GEMMs, Flash16 attention, one
     /// pass of up to 4096 tokens with read-ahead): measured on the iPhone 16 Pro Max at 229.4 tok/s for a 3.3K-token
     /// prompt. MPS stays off until measured on A19/A20.
-    /// Each switch is (key, fast value, exact value): the engine turns most of these on when unset, so exact mode
-    /// names the values that keep its scalar path and 512-token passes, the prompt reading it shipped with.
+    /// Each switch is (key, fast value, exact value). The engine leaves them all off when unset (512-token passes, the
+    /// scalar path: the reference replies); the app still names every value at each load, so a switch from fast to
+    /// exact mode within one run clears what fast mode set.
     private static let prefillSwitches: [(String, String, String)] = [
         ("TF_WO_ANE_GEMM", "1", "0"),
         ("TF_WO_MPS_GEMM", "0", "0"),
@@ -425,7 +431,8 @@ public final class Qwen4Engine: TensorFoldEngine, @unchecked Sendable {
         // Headless benchmark turns stay without it, so their replies remain comparable with the engine's references.
         let env = ProcessInfo.processInfo.environment
         if env["TF_QWEN4_AUTOCHAT"] == nil, env["TF_AUTOCHAT"] == nil { setenv("TF_QWEN4_SYSTEM", Self.systemMessage, 0) }
-        setenv("TF_QWEN4_EXPERT_FORECAST", String(config.forecastExperts), 0)
+        // Set at every load (a launch value still wins), so switching modes changes it at the next load.
+        Self.put("TF_QWEN4_EXPERT_FORECAST", String(fourBit ? FastMode.forecastExperts : config.forecastExperts))
         setenv("TF_QWEN4_EXPERT_CACHE_MB", String(config.cacheMB), 1)
     }
 
