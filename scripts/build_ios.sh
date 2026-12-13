@@ -1,7 +1,9 @@
 #!/bin/zsh
 # Build and sign the TensorFold iPhone app (Qwen4-35B-A3B).
 # Never installs anything. Stages the engine library from a TensorFold checkout (see ENGINE_PINS.json):
-#   QWEN_REPO  a TensorFold checkout in which `zig build qwen4-app-lib` has produced zig-out/ios/libtfqwen4.a
+#   QWEN_REPO  a TensorFold checkout in which `zig build qwen4-app-lib` has produced zig-out/ios/libtfqwen4.a.
+#              It has to be at the commit ENGINE_PINS.json names, with no changed files;
+#              ALLOW_UNPINNED_ENGINE=1 builds with another engine anyway (engine development).
 #   BUNDLE_ID  your own bundle identifier
 # usage: scripts/build_ios.sh OUT_DIR [PROFILE.mobileprovision]
 set -eu
@@ -9,6 +11,14 @@ repo=${0:A:h:h}
 out=${1:?OUT_DIR}; profile=${2:-}
 bundle_id=${BUNDLE_ID:-org.example.tensorfold}
 qwen_repo=${QWEN_REPO:?set QWEN_REPO to a TensorFold checkout that has zig-out/ios/libtfqwen4.a}
+pin=$(plutil -extract qwen4.commit raw -o - "$repo/ENGINE_PINS.json")
+engine=$(git -C "$qwen_repo" rev-parse HEAD 2>/dev/null || true)
+if [ -n "${ALLOW_UNPINNED_ENGINE:-}" ]; then
+  echo "WARNING: building with engine ${engine:-(not a git checkout)}; ENGINE_PINS.json pins $pin" >&2
+else
+  [ "$engine" = "$pin" ] || { echo "QWEN_REPO is at ${engine:-(not a git checkout)}, ENGINE_PINS.json pins $pin: check that commit out and build the library again, or set ALLOW_UNPINNED_ENGINE=1" >&2; exit 1; }
+  [ -z "$(git -C "$qwen_repo" status --porcelain --untracked-files=no)" ] || { echo "QWEN_REPO has changed files: commit or stash them, or set ALLOW_UNPINNED_ENGINE=1" >&2; exit 1; }
+fi
 mkdir -p "$out" "$repo/vendor/ios"
 
 for f in libtfqwen4.a tfqwen4.h; do

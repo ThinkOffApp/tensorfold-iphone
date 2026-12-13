@@ -94,7 +94,7 @@ Measured on an **iPhone 16 Pro Max** on **8 and 9 Dec 2026** (see [docs/ios-phon
 | `Sources/UI/` | Chat interface, expert cache menu, live telemetry bar (prefill, decode tok/s, peak memory), voice picker, model download sheet, and greedy reference check |
 | `Sources/Voice/` | On-device `SpeechCapture`, `SentenceChunker`, `SpokenLanguage`, and `VoiceChat` (no network) |
 | `Sources/Models/` | Pinned-manifest resumable HTTP Range downloader (`Sources/Models/Core`) and background `URLSession` coordinator (`ModelDownloadCenter.swift`) |
-| `ENGINE_PINS.json` | Exact engine repository, branch, and commit (`6b52e30ce`) this app is built against |
+| `ENGINE_PINS.json` | Exact engine repository, branch, and commit (the full hash; `scripts/build_ios.sh` checks it) this app is built against |
 
 ---
 
@@ -110,9 +110,10 @@ Measured on an **iPhone 16 Pro Max** on **8 and 9 Dec 2026** (see [docs/ios-phon
 
 ### Step 1: Build the iOS Engine Static Library (`libtfqwen4.a`)
 
-Clone [ThinkOffApp/TensorFold](https://github.com/ThinkOffApp/TensorFold/tree/phone-preview), check out the `phone-preview` branch, and run the two build steps from its [`docs/ios-phone.md`](https://github.com/ThinkOffApp/TensorFold/blob/phone-preview/docs/ios-phone.md):
+Clone [ThinkOffApp/TensorFold](https://github.com/ThinkOffApp/TensorFold/tree/phone-preview), check out the commit that [`ENGINE_PINS.json`](ENGINE_PINS.json) names (it is on the `phone-preview` branch), and run the two build steps from its [`docs/ios-phone.md`](https://github.com/ThinkOffApp/TensorFold/blob/phone-preview/docs/ios-phone.md):
 
 ```sh
+git checkout dfc9e456ce80a58ead9449ee56116dc331431ce5
 ZIG=/path/to/zig-0.17.0/zig
 LIB=$("$ZIG" env | sed -n 's/.*\.lib_dir = "\(.*\)".*/\1/p')
 tools/ios/zig_lib_ios.sh "$LIB" /tmp/zig-lib-ios
@@ -129,6 +130,7 @@ From this repository, point `QWEN_REPO` at your TensorFold checkout and run the 
 QWEN_REPO=/path/to/TensorFold BUNDLE_ID=your.bundle.id scripts/build_ios.sh OUT_DIR [PROFILE]
 ```
 
+- The script refuses a TensorFold checkout that is not at the pinned commit or has changed files. `ALLOW_UNPINNED_ENGINE=1` builds with it anyway.
 - The signing team is read from your provisioning profile. Omit `[PROFILE]` to let the script pick an installed development profile matching `BUNDLE_ID` (or a wildcard profile).
 - Output is a signed `OUT_DIR/TensorFold.app`.
 
