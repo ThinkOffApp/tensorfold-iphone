@@ -7,8 +7,12 @@ import UniformTypeIdentifiers
 struct AttachedDocument: Equatable {
     let name: String
     let isPDF: Bool
-    /// The text of each page; a plain text file is one page.
+    /// The text of each page that was read; a plain text file is one page.
     let pages: [String]
+    /// Pages in the file. More than `pages` holds when reading stopped at `maxReadChars`.
+    let pageCount: Int
+    /// False when the file goes on after what `pages` holds.
+    let complete: Bool
 
     static let pageSeparator = "\n\n"
     static let defaultQuestion = "Summarize this document in 5 bullet points."
@@ -16,7 +20,10 @@ struct AttachedDocument: Equatable {
     /// The shown estimate of a text's length in tokens ("about").
     static func approxTokens(_ chars: Int) -> Int { (chars + 3) / 4 }
 
-    var pageCount: Int { pages.count }
+    /// Where reading a file stops. Far more than a chat holds (4096 tokens are about 14,000 characters), and little
+    /// enough that a file of any size is read in a moment and cannot use up the app's memory.
+    static let maxReadChars = 400_000
+    static let maxReadBytes = 2 << 20
 
     struct Fit: Equatable {
         let text: String
@@ -38,7 +45,7 @@ struct AttachedDocument: Equatable {
             parts.append(page)
             used += add
         }
-        if parts.count == pages.count {
+        if parts.count == pages.count, complete {
             return Fit(text: parts.joined(separator: Self.pageSeparator), pages: parts.count, truncated: false)
         }
         if !parts.isEmpty, isPDF {
@@ -75,23 +82,34 @@ struct AttachedDocument: Equatable {
         let isPDF = type?.conforms(to: .pdf) ?? (url.pathExtension.lowercased() == "pdf")
 
         var pages: [String] = []
+        var pageCount = 1
+        var complete = true
         if isPDF {
             guard let pdf = PDFDocument(url: url) else { throw LoadError.unreadable(name) }
-            for i in 0..<pdf.pageCount {
-                pages.append(clean(pdf.page(at: i)?.string ?? ""))
+            pageCount = pdf.pageCount
+            var chars = 0
+            for i in 0..<pageCount where chars < maxReadChars {
+                let page = clean(pdf.page(at: i)?.string ?? "")
+                chars += page.count
+                pages.append(page)
             }
+            complete = pages.count == pageCount
         } else {
-            guard let data = try? Data(contentsOf: url) else { throw LoadError.unreadable(name) }
-            let text = String(data: data, encoding: .utf8) ?? String(decoding: data, as: UTF8.self)
-            pages = [clean(text)]
+            guard let handle = try? FileHandle(forReadingFrom: url) else { throw LoadError.unreadable(name) }
+            defer { try? handle.close() }
+            guard let data = try? handle.read(upToCount: maxReadBytes + 1) else { throw LoadError.unreadable(name) }
+            complete = data.count <= maxReadBytes
+            pages = [clean(String(decoding: data.prefix(maxReadBytes), as: UTF8.self))]
         }
         guard pages.contains(where: { !$0.isEmpty }) else { throw LoadError.noText(name) }
-        return AttachedDocument(name: name, isPDF: isPDF, pages: pages)
+        return AttachedDocument(name: name, isPDF: isPDF, pages: pages, pageCount: pageCount, complete: complete)
     }
 
     /// Spaces and empty lines that only cost tokens: runs of spaces become one, three or more line breaks two.
+    /// Control characters other than tab and line break are taken out: they are not text.
     static func clean(_ raw: String) -> String {
         var s = raw.replacingOccurrences(of: "\r\n", with: "\n").replacingOccurrences(of: "\r", with: "\n")
+        s = s.replacingOccurrences(of: "[\\u0000-\\u0008\\u000B\\u000C\\u000E-\\u001F\\u007F]", with: "", options: .regularExpression)
         s = s.replacingOccurrences(of: "[ \\t\\u{00A0}]+", with: " ", options: .regularExpression)
         s = s.replacingOccurrences(of: " *\\n *", with: "\n", options: .regularExpression)
         s = s.replacingOccurrences(of: "\\n{3,}", with: "\n\n", options: .regularExpression)
