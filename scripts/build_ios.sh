@@ -4,6 +4,8 @@
 #   QWEN_REPO     a TensorFold checkout in which `zig build qwen4-app-lib` has produced zig-out/ios/libtfqwen4.a
 #   INKLING_REPO  optional: a checkout in which `zig build inkling2-app-lib` has produced zig-out/ios/libtfinkling2.a
 #                 (unset: the copy already in vendor/ios is used)
+#   Each checkout passed must be at the commit ENGINE_PINS.json names, with no changed files;
+#   ALLOW_UNPINNED_ENGINE=1 builds with another engine anyway (engine development).
 #   BUNDLE_ID  your own bundle identifier
 # usage: scripts/build_ios.sh OUT_DIR [PROFILE.mobileprovision]
 set -eu
@@ -11,6 +13,24 @@ repo=${0:A:h:h}
 out=${1:?OUT_DIR}; profile=${2:-}
 bundle_id=${BUNDLE_ID:-com.thinkoff.tfqwen4test}
 qwen_repo=${QWEN_REPO:?set QWEN_REPO to a TensorFold checkout that has zig-out/ios/libtfqwen4.a}
+
+check_engine_pin() {
+  local name=$1 key=$2 dir=$3
+  local pin engine
+  pin=$(plutil -extract "${key}.commit" raw -o - "$repo/ENGINE_PINS.json")
+  engine=$(git -C "$dir" rev-parse HEAD 2>/dev/null || true)
+  if [ -n "${ALLOW_UNPINNED_ENGINE:-}" ]; then
+    echo "WARNING: building $name with engine ${engine:-(not a git checkout)}; ENGINE_PINS.json pins $pin" >&2
+  else
+    [ "$engine" = "$pin" ] || { echo "$name is at ${engine:-(not a git checkout)}, ENGINE_PINS.json pins $pin: check that commit out and build the library again, or set ALLOW_UNPINNED_ENGINE=1" >&2; exit 1; }
+    [ -z "$(git -C "$dir" status --porcelain --untracked-files=no)" ] || { echo "$name has changed files: commit or stash them, or set ALLOW_UNPINNED_ENGINE=1" >&2; exit 1; }
+  fi
+}
+
+check_engine_pin QWEN_REPO qwen4 "$qwen_repo"
+if [ -n "${INKLING_REPO:-}" ]; then
+  check_engine_pin INKLING_REPO inkling2Exl3 "$INKLING_REPO"
+fi
 mkdir -p "$out" "$repo/vendor/ios"
 
 for f in libtfqwen4.a tfqwen4.h; do

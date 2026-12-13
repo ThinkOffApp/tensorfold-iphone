@@ -140,7 +140,7 @@ Measured on an **iPhone 16 Pro Max** on **8 and 9 Dec 2026** (see [docs/ios-phon
 | `Sources/UI/` | Chat interface, expert cache menu, live telemetry bar (prefill, decode tok/s, peak memory), voice picker, model download sheet, and greedy reference check |
 | `Sources/Voice/` | On-device `SpeechCapture`, `SentenceChunker`, `SpokenLanguage`, and `VoiceChat` (no network) |
 | `Sources/Models/` | Pinned-manifest resumable HTTP Range downloader (`Sources/Models/Core`) and background `URLSession` coordinator (`ModelDownloadCenter.swift`) |
-| `ENGINE_PINS.json` | Exact engine repositories, branches and commits this app is built against, one per model |
+| `ENGINE_PINS.json` | Exact engine repositories, branches, and commits (full hashes; `scripts/build_ios.sh` checks them) this app is built against, one per engine |
 
 ---
 
@@ -156,9 +156,10 @@ Measured on an **iPhone 16 Pro Max** on **8 and 9 Dec 2026** (see [docs/ios-phon
 
 ### Step 1: Build the iOS Engine Libraries
 
-Clone [ThinkOffApp/TensorFold](https://github.com/ThinkOffApp/TensorFold/tree/phone-0.6), check out the `phone-0.6` branch, and run the two build steps from its [`docs/ios-phone.md`](https://github.com/ThinkOffApp/TensorFold/blob/phone-0.6/docs/ios-phone.md):
+Clone [ThinkOffApp/TensorFold](https://github.com/ThinkOffApp/TensorFold/tree/phone-0.6), check out the commit that [`ENGINE_PINS.json`](ENGINE_PINS.json) names (on the `phone-0.6` branch), and run the two build steps from its [`docs/ios-phone.md`](https://github.com/ThinkOffApp/TensorFold/blob/phone-0.6/docs/ios-phone.md):
 
 ```sh
+git checkout 015447abb6b42da6673aaf75f6d85aed617039b6
 ZIG=/path/to/zig-0.17.0/zig
 LIB=$("$ZIG" env | sed -n 's/.*\.lib_dir = "\(.*\)".*/\1/p')
 tools/ios/zig_lib_ios.sh "$LIB" /tmp/zig-lib-ios
@@ -167,9 +168,10 @@ tools/ios/zig_lib_ios.sh "$LIB" /tmp/zig-lib-ios
 # Produces zig-out/ios/libtfqwen4.a (Qwen4, LFM3 and both MiniCPM5 models) and tools/ios/tfqwen4.h
 ```
 
-Then build the Inkling library from a second checkout, on the `phone-inkling2` branch:
+Then build the Inkling library from a second checkout at the `inkling2Exl3` commit in [`ENGINE_PINS.json`](ENGINE_PINS.json) (on the `phone-inkling2` branch):
 
 ```sh
+git checkout 660b7355ebb3f4a3bae7ad85f5d95dbabd4692c9
 "$ZIG" build inkling2-app-lib -Dinkling2-ios-zig-lib=/tmp/zig-lib-ios
 # Produces zig-out/ios/libtfinkling2.a and zig-out/ios/tfinkling2.h
 ```
@@ -182,6 +184,7 @@ From this repository, point `QWEN_REPO` and `INKLING_REPO` at your two TensorFol
 QWEN_REPO=/path/to/TensorFold INKLING_REPO=/path/to/TensorFold-inkling BUNDLE_ID=your.bundle.id scripts/build_ios.sh OUT_DIR [PROFILE]
 ```
 
+- The script refuses a TensorFold checkout that is not at the pinned commit or has changed files. `ALLOW_UNPINNED_ENGINE=1` builds with it anyway.
 - The signing team is read from your provisioning profile. Omit `[PROFILE]` to let the script pick an installed development profile matching `BUNDLE_ID` (or a wildcard profile).
 - Output is a signed `OUT_DIR/TensorFold.app`.
 - This standard build speaks with Apple's voices. The Caramel 2 voice needs the project made from `project-caramel.yml`, whose first lines say what it needs.

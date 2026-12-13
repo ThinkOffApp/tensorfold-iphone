@@ -2,7 +2,7 @@
   "qwen4": {
     "repo": "ThinkOffApp/TensorFold",
     "branch": "phone-0.6",
-    "commit": "015447abb",
+    "commit": "015447abb6b42da6673aaf75f6d85aed617039b6",
     "library": "zig-out/ios/libtfqwen4.a from `zig build qwen4-app-lib`",
     "sha256": "e887aed27428f714eb12f9a49e7e23af5c333c97780fb2a1b1858e85a7bde082",
     "status": "public since 17 Dec 2026: Qwen4, LFM3-1.7B, MiniCPM5-2B and MiniCPM5-15B. A build elsewhere has another sha256, because the file names the folders it was built in; its machine code is the same (checked with a fresh clone)."
@@ -10,7 +10,7 @@
   "inkling2Exl3": {
     "repo": "ThinkOffApp/TensorFold",
     "branch": "phone-inkling2",
-    "commit": "660b7355e",
+    "commit": "660b7355ebb3f4a3bae7ad85f5d95dbabd4692c9",
     "library": "zig-out/ios/libtfinkling2.a from `zig build inkling2-app-lib`",
     "sha256": "710bf357a9bc88e2d89902f73f97f54bc4a6cbbdd7b2bd16cf742b04af3f4cd8",
     "status": "public: Metal EXL3 engine for Inkling 2 Mini (iPhone Duo test app 13.0 to 15.2 tok/s decode, 14 Dec 2026)"
