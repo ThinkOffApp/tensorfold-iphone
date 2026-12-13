@@ -184,6 +184,7 @@ final class ChatSession: ObservableObject {
 
         let config = EngineConfig(modelDir: dir, contextTokens: Self.contextTokens, cacheMB: effectiveCache)
         let newEngine = EngineFactory.make(family)
+        let manifest = ModelDiscovery.bundledManifest(family)
         engineNote = ""
         // Fast mode's first load writes the 2-bit expert file (about 8 GB, 18 s on an iPhone 16 Pro Max): a progress
         // line from the size of the file being written, until the load ends.
@@ -203,6 +204,9 @@ final class ChatSession: ObservableObject {
 
         queue.async {
             do {
+                // Before the engine reads the folder: the files it parses are the ones that were downloaded.
+                let installed = manifest.map { InstalledModel.check(manifest: $0, dir: dir) } ?? .sideLoaded
+                if case .changed(let path) = installed { throw EngineError.modelChanged(path) }
                 let stats = try newEngine.load(config: config)
                 self.primeLater(newEngine)
                 DispatchQueue.main.async {
@@ -217,7 +221,7 @@ final class ChatSession: ObservableObject {
                         stats.loadSeconds,
                         EngineMemory.formatMB(effectiveCache),
                         EngineMemory.formatGiB(stats.peakFootprintBytes)
-                    ) + (stats.note.isEmpty ? "" : " · " + stats.note)
+                    ) + (stats.note.isEmpty ? "" : " · " + stats.note) + (installed == .sideLoaded ? " · copied in, not verified" : "")
                     print("TF " + self.status)
                     if let q = self.autochatPrompt() { self.send(q) }
                 }
@@ -433,10 +437,16 @@ final class ChatSession: ObservableObject {
         let effectiveCache = EngineMemory.effectiveCacheMB(for: family, requestedMB: cacheMB)
         let config = EngineConfig(modelDir: dir, contextTokens: Self.contextTokens, cacheMB: effectiveCache)
 
+        let manifest = ModelDiscovery.bundledManifest(family)
         queue.async {
             old?.close()
             let checker = EngineFactory.make(family)
-            let result = checker.greedyCheck(config: config)
+            let result: GreedyCheckResult
+            if let manifest, case .changed(let path) = InstalledModel.check(manifest: manifest, dir: dir) {
+                result = GreedyCheckResult(lines: [EngineError.modelChanged(path).localizedDescription], matched: false)
+            } else {
+                result = checker.greedyCheck(config: config)
+            }
             print(result.lines.joined(separator: "\n"))
             DispatchQueue.main.async {
                 self.checkLines = result.lines

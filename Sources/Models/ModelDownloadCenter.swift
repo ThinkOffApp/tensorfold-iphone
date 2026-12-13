@@ -35,8 +35,7 @@ final class ModelDownloadCenter: ObservableObject {
         let env = ProcessInfo.processInfo.environment
         let headless = ["TF_AUTOCHAT", "TF_QWEN4_AUTOCHAT"].contains { env[$0] != nil }
         for family in ModelFamily.offered {
-            guard let url = Bundle.main.url(forResource: family.rawValue + ".manifest", withExtension: "json"),
-                  let manifest = try? ModelManifest.load(from: url), manifest.family == family.rawValue else { continue }
+            guard let manifest = ModelDiscovery.bundledManifest(family) else { continue }
             var options = ModelDownloader.Options()
             options.baseURL = Self.baseURL
             options.continueOnRestore = !headless
