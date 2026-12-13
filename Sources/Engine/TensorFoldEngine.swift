@@ -250,9 +250,12 @@ public enum EngineError: Error, LocalizedError {
     case loadFailed(String)
     case resetFailed(String)
     case notLoaded
+    /// A file of a model the app downloaded is no longer the file that was downloaded.
+    case modelChanged(String)
 
     public var errorDescription: String? {
         switch self {
+        case .modelChanged(let path): return "\(path) in the model folder has changed since it was downloaded. Delete the model and download it again."
         case .loadFailed(let msg): return "load failed: \(msg)"
         case .resetFailed(let msg): return "reset failed: \(msg)"
         case .notLoaded: return "engine not loaded"
@@ -463,10 +466,14 @@ public enum ModelDiscovery {
         if SimulatorStandInEngine.isRequested { return SimulatorStandInEngine.modelDirectory }
         #endif
         let candidates = candidates()
-        // Prefer an exact family match via config.json model_type / architectures or folder name. With this build's
-        // manifest in use (bundled, or from the model list), a folder missing a file or with a file of the wrong size
-        // is not a model (see incomplete).
+        // Prefer the folder the app's own download makes, then an exact family match via config.json model_type /
+        // architectures or folder name. With this build's manifest in use (bundled, or from the model list), a folder
+        // missing a file or with a file of the wrong size is not a model (see incomplete).
         let manifest = ActiveManifests.manifest(family)
+        if let folder = manifest?.folder,
+           let own = candidates.first(where: { $0.lastPathComponent == folder && isComplete($0, manifest) }) {
+            return own
+        }
         if let exact = candidates.first(where: { matches(url: $0, family: family) && isComplete($0, manifest) }) {
             return exact
         }
@@ -481,7 +488,9 @@ public enum ModelDiscovery {
         if FileManager.default.fileExists(atPath: docs.appendingPathComponent("config.json").path) {
             out.append(docs)
         }
-        let kids = (try? FileManager.default.contentsOfDirectory(at: docs, includingPropertiesForKeys: nil)) ?? []
+        // By name: which folder is found first must not depend on the order the system lists them in.
+        let kids = ((try? FileManager.default.contentsOfDirectory(at: docs, includingPropertiesForKeys: nil)) ?? [])
+            .sorted { $0.lastPathComponent < $1.lastPathComponent }
         // A folder ending in .partial is a model download that is not complete and verified yet: never a model.
         for kid in kids where !kid.lastPathComponent.hasSuffix(".partial")
             && FileManager.default.fileExists(atPath: kid.appendingPathComponent("config.json").path) {

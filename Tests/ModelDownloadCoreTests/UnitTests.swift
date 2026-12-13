@@ -318,6 +318,33 @@ final class UnitTests: XCTestCase {
         XCTAssertEqual(try Data(contentsOf: store.finalDir.appendingPathComponent("sub/big.bin")), b)
         let names = try FileManager.default.subpathsOfDirectory(atPath: store.finalDir.path).sorted()
         XCTAssertEqual(names, [".tf-model.json", "alias.json", "config.json", "sub", "sub/big.bin"])
+
+        // At load: the folder is the app's download, and a file changed afterwards is named, also one of the same size.
+        let folder = store.finalDir
+        XCTAssertEqual(InstalledModel.check(manifest: m, dir: folder), .verified)
+        try Data("{\"a\":2}".utf8).write(to: folder.appendingPathComponent("config.json"))
+        XCTAssertEqual(InstalledModel.check(manifest: m, dir: folder), .changed("config.json"))
+        try a.write(to: folder.appendingPathComponent("config.json"))
+        try Data("{\"a\":3}".utf8).write(to: folder.appendingPathComponent("alias.json"))
+        XCTAssertEqual(InstalledModel.check(manifest: m, dir: folder), .changed("alias.json"), "a copy is checked as its source is")
+        try a.write(to: folder.appendingPathComponent("alias.json"))
+        // A file over the limit is not read again: only its size is looked at.
+        try Data(repeating: 8, count: 20).write(to: folder.appendingPathComponent("sub/big.bin"))
+        XCTAssertEqual(InstalledModel.check(manifest: m, dir: folder, rehashLimit: 19), .verified)
+        XCTAssertEqual(InstalledModel.check(manifest: m, dir: folder), .changed("sub/big.bin"))
+        try Data(repeating: 7, count: 19).write(to: folder.appendingPathComponent("sub/big.bin"))
+        XCTAssertEqual(InstalledModel.check(manifest: m, dir: folder, rehashLimit: 19), .changed("sub/big.bin"))
+        try b.write(to: folder.appendingPathComponent("sub/big.bin"))
+        // An engine cache beside the model is not one of the manifest's files.
+        try Data("cache".utf8).write(to: folder.appendingPathComponent("tf-resident-q8.bin"))
+        XCTAssertEqual(InstalledModel.check(manifest: m, dir: folder), .verified)
+        // Without the receipt of this revision's download the folder counts as copied in.
+        let receipt = folder.appendingPathComponent(".tf-model.json")
+        try Data(#"{"repo":"owner/name","revision":"\#(String(repeating: "2", count: 40))"}"#.utf8).write(to: receipt)
+        XCTAssertEqual(InstalledModel.check(manifest: m, dir: folder), .sideLoaded)
+        try FileManager.default.removeItem(at: receipt)
+        XCTAssertEqual(InstalledModel.check(manifest: m, dir: folder), .sideLoaded)
+
         try store.deleteFinal()
         XCTAssertFalse(store.finalExists)
     }

@@ -558,6 +558,7 @@ final class ChatSession: ObservableObject {
         let config = EngineConfig(modelDir: dir, contextTokens: Self.contextTokens, cacheMB: effectiveCache,
                                   draftHead: head?.ready ?? true)
         let newEngine = EngineFactory.make(family)
+        let manifest = ActiveManifests.manifest(family)
         engineNote = ""
         // Fast mode's first load writes the 2-bit expert file (about 8 GB, 18 s on an iPhone 16 Pro Max): a progress
         // line from the size of the file being written, until the load ends.
@@ -577,6 +578,9 @@ final class ChatSession: ObservableObject {
 
         queue.async {
             do {
+                // Before the engine reads the folder: the files it parses are the ones that were downloaded.
+                let installed = manifest.map { InstalledModel.check(manifest: $0, dir: dir) } ?? .sideLoaded
+                if case .changed(let path) = installed { throw EngineError.modelChanged(path) }
                 let stats = try newEngine.load(config: config)
                 self.primeLater(newEngine)
                 DispatchQueue.main.async {
@@ -592,7 +596,7 @@ final class ChatSession: ObservableObject {
                         stats.loadSeconds,
                         family.isSmall ? "" : " · cache " + EngineMemory.formatMB(effectiveCache),
                         EngineMemory.formatGiB(stats.peakFootprintBytes)
-                    ) + (stats.note.isEmpty ? "" : " · " + stats.note)
+                    ) + (stats.note.isEmpty ? "" : " · " + stats.note) + (installed == .sideLoaded ? " · copied in, not verified" : "")
                     print("TF " + self.status)
                     if let free = ModelStore.freeBytes(at: dir) { print("TF storage free: \(free / 1_000_000) MB") }
                     if let q = self.autochatPrompt() {
@@ -1372,6 +1376,7 @@ final class ChatSession: ObservableObject {
         phase = .loading
         let wanted = EngineMemory.wantedCacheMB(for: family)
 
+        let manifest = ActiveManifests.manifest(family)
         queue.async {
             old?.close()
             // Fitted to free memory only now that the old engine is closed.
@@ -1379,7 +1384,12 @@ final class ChatSession: ObservableObject {
                                       cacheMB: EngineMemory.effectiveCacheMB(for: family, requestedMB: wanted))
             EngineMemory.willLoad(family, cacheMB: config.cacheMB)
             let checker = EngineFactory.make(family)
-            let result = checker.greedyCheck(config: config)
+            let result: GreedyCheckResult
+            if let manifest, case .changed(let path) = InstalledModel.check(manifest: manifest, dir: dir) {
+                result = GreedyCheckResult(lines: [EngineError.modelChanged(path).localizedDescription], matched: false)
+            } else {
+                result = checker.greedyCheck(config: config)
+            }
             print(result.lines.joined(separator: "\n"))
             DispatchQueue.main.async {
                 self.checkLines = result.lines
