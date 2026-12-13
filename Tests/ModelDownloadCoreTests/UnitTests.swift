@@ -277,6 +277,11 @@ final class UnitTests: XCTestCase {
         try bytes.prefix(100).write(to: cut)
         XCTAssertEqual(store.segmentsOnDisk()[0] ?? [], [])
         XCTAssertFalse(FileManager.default.fileExists(atPath: cut.path))
+        // A name whose offset and length do not fit the file (here their sum does not even fit Int64) is dropped too.
+        let wild = store.segmentsDir.appendingPathComponent("0_\(Int64.max)_5.seg")
+        try Data(repeating: 1, count: 5).write(to: wild)
+        XCTAssertEqual(store.segmentsOnDisk()[0] ?? [], [])
+        XCTAssertFalse(FileManager.default.fileExists(atPath: wild.path))
     }
 
     func testTheFolderGetsItsNameOnlyWhenEveryFileIsVerified() throws {

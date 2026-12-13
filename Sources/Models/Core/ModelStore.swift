@@ -149,13 +149,15 @@ public struct ModelStore: Sendable {
         for name in names where name.hasSuffix(".seg") {
             let parts = name.dropLast(4).split(separator: "_")
             guard parts.count == 3, let index = Int(parts[0]), let offset = Int64(parts[1]), let length = Int64(parts[2]),
-                  manifest.files.indices.contains(index), offset >= 0, length > 0 else {
+                  manifest.files.indices.contains(index), offset >= 0, length > 0,
+                  // Inside the file, asked without adding: a name can hold an offset and a length whose sum overflows.
+                  length <= manifest.files[index].size, offset <= manifest.files[index].size - length else {
                 try? fm.removeItem(at: segmentsDir.appendingPathComponent(name))
                 continue
             }
             let range = ByteRange(offset: offset, length: length)
             // A piece whose size is not what its name says was cut off while it was written: drop it.
-            if Self.size(of: segmentURL(index, range)) == length, range.end <= manifest.files[index].size {
+            if Self.size(of: segmentURL(index, range)) == length {
                 out[index, default: []].append(range)
             } else {
                 try? fm.removeItem(at: segmentURL(index, range))
