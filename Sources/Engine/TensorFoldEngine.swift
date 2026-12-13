@@ -505,8 +505,13 @@ public final class Qwen4Engine: TensorFoldEngine, @unchecked Sendable {
             }
             return shouldStop ? 1 : 0
         }
-        let rc = prompt.withCString {
-            tf_qwen4_chat(s, $0, strlen($0), maxTokens, temperature, piece, user, &raw)
+        // The prompt goes over with its length in bytes: a C string would end at the first NUL in it, and the rest
+        // of the message would never reach the model.
+        var text = prompt
+        let rc = text.withUTF8 { utf8 in
+            utf8.withMemoryRebound(to: CChar.self) {
+                tf_qwen4_chat(s, $0.baseAddress, $0.count, maxTokens, temperature, piece, user, &raw)
+            }
         }
         Unmanaged<StreamCallbackBox>.fromOpaque(user).release()
         let fp = EngineMemory.footprint()
