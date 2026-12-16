@@ -1,7 +1,9 @@
 #!/bin/zsh
-# Build and sign the TensorFold iPhone app (Qwen4-35B-A3B).
-# Never installs anything. Stages the engine library from a TensorFold checkout (see ENGINE_PINS.json):
-#   QWEN_REPO  a TensorFold checkout in which `zig build qwen4-app-lib` has produced zig-out/ios/libtfqwen4.a
+# Build and sign the TensorFold iPhone app (Qwen4-35B-A3B and Inkling 2 Mini EXL3).
+# Never installs anything. Stages the engine libraries from TensorFold checkouts (see ENGINE_PINS.json):
+#   QWEN_REPO     a TensorFold checkout in which `zig build qwen4-app-lib` has produced zig-out/ios/libtfqwen4.a
+#   INKLING_REPO  optional: a checkout in which `zig build inkling2-app-lib` has produced zig-out/ios/libtfinkling2.a
+#                 (unset: the copy already in vendor/ios is used)
 #   BUNDLE_ID  your own bundle identifier
 # usage: scripts/build_ios.sh OUT_DIR [PROFILE.mobileprovision]
 set -eu
@@ -14,6 +16,15 @@ mkdir -p "$out" "$repo/vendor/ios"
 for f in libtfqwen4.a tfqwen4.h; do
   [ -f "$qwen_repo/zig-out/ios/$f" ] || { echo "missing $qwen_repo/zig-out/ios/$f (build qwen4-app-lib first)" >&2; exit 1; }
   cp "$qwen_repo/zig-out/ios/$f" "$repo/vendor/ios/$f"
+done
+if [ -n "${INKLING_REPO:-}" ]; then
+  for f in libtfinkling2.a tfinkling2.h; do
+    [ -f "$INKLING_REPO/zig-out/ios/$f" ] || { echo "missing $INKLING_REPO/zig-out/ios/$f (build inkling2-app-lib first)" >&2; exit 1; }
+    cp "$INKLING_REPO/zig-out/ios/$f" "$repo/vendor/ios/$f"
+  done
+fi
+for f in libtfinkling2.a tfinkling2.h; do
+  [ -f "$repo/vendor/ios/$f" ] || { echo "missing vendor/ios/$f: set INKLING_REPO" >&2; exit 1; }
 done
 
 (cd "$repo" && xcodegen generate --quiet)

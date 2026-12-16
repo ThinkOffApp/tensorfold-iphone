@@ -419,7 +419,7 @@ public final class ModelDownloader: NSObject, URLSessionDownloadDelegate, @unche
         guard let parts = description?.split(separator: "|"), parts.count == 5, parts[0] == "tfdl1",
               parts[1] == manifest.revision.prefix(12), let file = Int(parts[2]), let offset = Int64(parts[3]),
               let length = Int64(parts[4]), manifest.files.indices.contains(file), offset >= 0, length > 0,
-              offset + length <= manifest.files[file].size else { return nil }
+              length <= manifest.files[file].size, offset <= manifest.files[file].size - length else { return nil }
         return (file, ByteRange(offset: offset, length: length))
     }
 

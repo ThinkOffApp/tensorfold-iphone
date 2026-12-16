@@ -2,7 +2,7 @@ name: TensorFold
 options:
   bundleIdPrefix: org.example
   deploymentTarget:
-    iOS: "17.0"
+    iOS: "26.0"
 targets:
   TensorFold:
     type: application
@@ -30,7 +30,8 @@ targets:
         LIBRARY_SEARCH_PATHS: $(SRCROOT)/vendor/ios
         OTHER_LDFLAGS:
           - -ltfqwen4
-        # libtfqwen4.a is built for iPhone hardware only: a Simulator build links stand-ins instead
+          - -ltfinkling2
+        # libtfqwen4.a and libtfinkling2.a are built for iPhone hardware only: a Simulator build links stand-ins instead
         # (Sources/Engine/Simulator, compiled to nothing on a phone).
         "OTHER_LDFLAGS[sdk=iphonesimulator*]": ""
         TARGETED_DEVICE_FAMILY: "1,2"

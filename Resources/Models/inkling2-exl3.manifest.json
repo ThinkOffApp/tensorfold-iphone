@@ -1,0 +1,87 @@
+{
+  "schema": 1,
+  "family": "inkling2-exl3",
+  "name": "Inkling 2 Mini (EXL3 3.1 bpw)",
+  "folder": "Inkling-2-Mini-exl3-sc_3.10bpw",
+  "repo": "turboderp/Inkling-2-Mini-exl3",
+  "branch": "sc_3.10bpw",
+  "revision": "2af67b34f142f9bbea330dd506acedf23d475803",
+  "revisionSource": "Hugging Face download metadata in the local folder (13 Dec 2026)",
+  "license": {
+    "id": "apache-2.0",
+    "name": "Apache License 2.0",
+    "url": "https://www.apache.org/licenses/LICENSE-2.0"
+  },
+  "attribution": [
+    "Inkling 2 Mini is a model by Thinking Machines Lab.",
+    "This copy was quantized to EXL3 (3.1 bits per weight, sc_3.10bpw) by turboderp with ExLlamaV3."
+  ],
+  "totalBytes": 11103634036,
+  "files": [
+    {
+      "path": "config.json",
+      "size": 3595,
+      "sha256": "600809d48716806881d8eda982934f626280afded7243234d886512838da0e73"
+    },
+    {
+      "path": "generation_config.json",
+      "size": 98,
+      "sha256": "a08737c07a65a8fdf69f7cf086576210e5aad4b241437090b26d7b0c4f7905f7"
+    },
+    {
+      "path": "tokenizer.json",
+      "size": 26178678,
+      "sha256": "7f332727f9a3f093dd452a39cc978e6757627e5dad1b0673aa4e75174f236dd6"
+    },
+    {
+      "path": "tokenizer_config.json",
+      "size": 13235,
+      "sha256": "bf09342d285139fd37ce10c70878af1d52cb390e9901e10248654293a80ee636"
+    },
+    {
+      "path": "special_tokens_map.json",
+      "size": 529,
+      "sha256": "c16f44b3594563d82743ddb0417a2be1bfe3e2000dfad2da4b8f32554593e1a0"
+    },
+    {
+      "path": "chat_template.jinja",
+      "size": 6868,
+      "sha256": "53a9035f3255945704b5857657cfb00c1165090c0641c4f782a0cbf268cc16dc"
+    },
+    {
+      "path": "processor_config.json",
+      "size": 461,
+      "sha256": "d7350adce18c8be4b607f261c8f0f7eabbf720bb7aaf648a43d4f8372bbacc2d"
+    },
+    {
+      "path": "quantization_config.json",
+      "size": 11782551,
+      "sha256": "ec51679f13997377b239ce105f6a0fb0e8be90e7157b143afc47e446753da6a3"
+    },
+    {
+      "path": "hf_quant_config.json",
+      "size": 67924,
+      "sha256": "7c656207d3ce37879c7be209a036b0dde43bf01f78159bff06880b868ed57143"
+    },
+    {
+      "path": "model.safetensors.index.json",
+      "size": 3735148,
+      "sha256": "32574998a07912b6e11b34ff3ef29c61b7ece88f9b9c1774091497f5af703329"
+    },
+    {
+      "path": "model-00001-of-00002.safetensors",
+      "size": 8186925906,
+      "sha256": "ba8302ca66735e1cbe6759e49f46d2c8dcd10138626d2abb71c1425ffe0326de"
+    },
+    {
+      "path": "model-00002-of-00002.safetensors",
+      "size": 2874919043,
+      "sha256": "845d5825108e75c4aed404a99e5e0cb4bb3c1052ee1b853bebed6189b458739e"
+    }
+  ],
+  "copies": [],
+  "notes": [
+    "Sizes and SHA-256 computed on the Mac from the download whose two model files matched Hugging Face (13 Dec 2026).",
+    "Left out: README.md, .gitattributes and the calibration and benchmark files (cal_trace.*, qbench_prompts.*), which the engine does not read."
+  ]
+}

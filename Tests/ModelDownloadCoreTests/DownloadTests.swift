@@ -483,6 +483,17 @@ final class DownloadTests: XCTestCase {
         XCTAssertEqual(relaunched.snapshot.phase, .failed("The download stopped: the file was not found on the server."))
     }
 
+    /// A piece name whose offset + length would overflow (GitHub iPhone #10) is dropped, not trapped on.
+    func testACraftedPieceNameIsDroppedWithoutACrash() throws {
+        let store = ModelStore(manifest: Self.manifest, documents: documents)
+        try store.preparePartial()
+        try FileManager.default.createDirectory(at: store.segmentsDir, withIntermediateDirectories: true)
+        let bad = store.segmentsDir.appendingPathComponent("0_9223372036854775807_5.seg")
+        try Data("12345".utf8).write(to: bad)
+        XCTAssertTrue(store.segmentsOnDisk().isEmpty)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: bad.path))
+    }
+
     func testServerGoneThenBackOnResume() throws {
         let first = try server(["--rate", "30000000"])
         let port = first.port

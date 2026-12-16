@@ -149,7 +149,9 @@ public struct ModelStore: Sendable {
         for name in names where name.hasSuffix(".seg") {
             let parts = name.dropLast(4).split(separator: "_")
             guard parts.count == 3, let index = Int(parts[0]), let offset = Int64(parts[1]), let length = Int64(parts[2]),
-                  manifest.files.indices.contains(index), offset >= 0, length > 0 else {
+                  manifest.files.indices.contains(index), offset >= 0, length > 0,
+                  // Checked without adding, so a crafted name cannot overflow offset + length (GitHub iPhone #10).
+                  length <= manifest.files[index].size, offset <= manifest.files[index].size - length else {
                 try? fm.removeItem(at: segmentsDir.appendingPathComponent(name))
                 continue
             }

@@ -4,27 +4,48 @@ import Foundation
 /// Supported on-device TensorFold MoE models.
 public enum ModelFamily: String, CaseIterable, Identifiable, Sendable {
     case qwen4
+    /// Inkling 2 Mini in EXL3 3.1 bits (turboderp's sc_3.10bpw, 11.1 GB), on the Metal EXL3 engine (libtfinkling2.a).
+    case inkling2Exl3 = "inkling2-exl3"
 
     public var id: String { rawValue }
 
+    /// Whether this build's engine runs the model.
+    public var engineReady: Bool {
+        switch self {
+        case .qwen4: return true
+        case .inkling2Exl3: return true
+        }
+    }
+
+    /// Test switch: list models whose engine is not in the build yet, to try the picker and the download.
+    /// `-tf.showUnreadyModels YES` at launch, or TF_ALL_MODELS in the environment.
+    public static let showUnreadyKey = "tf.showUnreadyModels"
+
     /// The models this build shows and offers for download.
-    public static let offered: [ModelFamily] = Array(allCases)
+    public static var offered: [ModelFamily] {
+        let all = ProcessInfo.processInfo.environment["TF_ALL_MODELS"] != nil
+            || UserDefaults.standard.bool(forKey: showUnreadyKey)
+        return allCases.filter { $0.engineReady || all }
+    }
 
     public var displayName: String {
         switch self {
         case .qwen4: return "Qwen4-35B-A3B"
+        case .inkling2Exl3: return "Inkling 2 Mini (EXL3)"
         }
     }
 
     public var shortName: String {
         switch self {
         case .qwen4: return "Qwen4"
+        case .inkling2Exl3: return "Inkling 2"
         }
     }
 
     public var specSubtitle: String {
         switch self {
         case .qwen4: return FastMode.isOn ? "35B MoE · Q4 + NVFP4 · fast mode" : "35B MoE · Q8 + NVFP4"
+        case .inkling2Exl3: return "Looped MoE · EXL3 3.1 bits"
         }
     }
 
@@ -34,6 +55,7 @@ public enum ModelFamily: String, CaseIterable, Identifiable, Sendable {
         // Fast mode keeps a size of its own: its weights leave room for a larger cache than the normal mode has.
         // Fast ".v2": its measured default moved from 1536 to 2560 MB on 11 Dec 2026.
         case .qwen4: return FastMode.isOn ? "tf.qwen4.fastCacheMB.v2" : "tf.qwen4.expertCacheMB.v2"
+        case .inkling2Exl3: return "tf.inkling2exl3.expertCacheMB"
         }
     }
 
@@ -41,6 +63,9 @@ public enum ModelFamily: String, CaseIterable, Identifiable, Sendable {
         switch self {
         // Sizes of the fastest measured runs on the iPhone 16 Pro Max (8 Dec 2026; fast mode 9 Dec 2026).
         case .qwen4: return FastMode.isOn ? FastMode.cacheMB : 1536
+        // iPhone Duo (14 Dec 2026, test app): 3840 MB 15.2 tok/s (peak 5.65 GiB), 3584 MB 14.2, 1024 MB 13.9.
+        // EngineMemory.effectiveCacheMB caps it on a phone with less free memory.
+        case .inkling2Exl3: return 3840
         }
     }
 
@@ -52,6 +77,7 @@ public enum ModelFamily: String, CaseIterable, Identifiable, Sendable {
         // 11 Dec 2026, forced 400): 1536 MB 9.2-9.9 tok/s, 2560 MB 11.1 tok/s (peak 4.21 GiB), 3008 MB 11.6 tok/s
         // (peak 4.65 GiB). 3008 is offered to try in the app; the default stays 2560.
         case .qwen4: return FastMode.isOn ? FastMode.cacheChoicesMB : [256, 512, 1024, 1536, 2048]
+        case .inkling2Exl3: return [1024, 1536, 2048, 2560, 3072, 3584, 3840]
         }
     }
 
@@ -59,6 +85,8 @@ public enum ModelFamily: String, CaseIterable, Identifiable, Sendable {
     public var engineNeedMB: Int {
         switch self {
         case .qwen4: return FastMode.isOn ? 1800 : 2900
+        // iPhone Duo (14 Dec 2026): a 3840 MB cache peaked at 5.65 to 5.75 GiB, so about 1.9 GB besides the cache.
+        case .inkling2Exl3: return 1900
         }
     }
 
@@ -70,6 +98,8 @@ public enum ModelFamily: String, CaseIterable, Identifiable, Sendable {
         case .qwen4:
             return [11, 353, 2688, 4313, 310, 1236, 264, 4145, 1746, 1332, 488, 599, 310, 4066, 383, 264,
                     3037, 310, 1236, 264, 3542, 7538, 13, 353, 599, 279, 1970, 364, 279, 3542, 28055, 11]
+        case .inkling2Exl3:
+            return []   // set from the Mac Metal EXL3 reference once the phone engine runs
         }
     }
 
@@ -77,6 +107,8 @@ public enum ModelFamily: String, CaseIterable, Identifiable, Sendable {
         switch self {
         case .qwen4:
             return "No Qwen4 model found. Copy the Qwen4-35B-A3B-NVFP4 folder (with config.json) into the app's Documents."
+        case .inkling2Exl3:
+            return "No Inkling 2 Mini EXL3 model found. Download it from the model list."
         }
     }
 }
@@ -251,6 +283,13 @@ public enum EngineMemory {
     }
 
     /// Computes effective cache size in MB: reads user preference (or env override), capped to fit process memory.
+    /// The cache the user's setting (or the mode's default) asks for, before fitting it to free memory. Measure the
+    /// fit only once the old engine is closed: while it is loaded, its own memory makes the free space look tiny.
+    public static func wantedCacheMB(for family: ModelFamily) -> Int {
+        let stored = UserDefaults.standard.integer(forKey: family.cacheDefaultsKey)
+        return stored > 0 ? stored : family.defaultCacheMB
+    }
+
     public static func effectiveCacheMB(for family: ModelFamily, requestedMB: Int? = nil) -> Int {
         let stored = UserDefaults.standard.integer(forKey: family.cacheDefaultsKey)
         let want = requestedMB ?? (stored > 0 ? stored : family.defaultCacheMB)
@@ -304,6 +343,10 @@ public enum ModelDiscovery {
         switch family {
         case .qwen4:
             return modelType.contains("qwen") || name.contains("qwen")
+        case .inkling2Exl3:
+            // EXL3 copies carry quantization_config.json; the older NVFP4 Inkling folder does not.
+            let exl3 = FileManager.default.fileExists(atPath: url.appendingPathComponent("quantization_config.json").path)
+            return (modelType.contains("inkling") || name.contains("inkling")) && exl3
         }
     }
 }
@@ -321,6 +364,11 @@ private func cErrorString<T>(_ tuple: T) -> String {
 // MARK: - Qwen4 Backend (libtfqwen4.a)
 
 public final class Qwen4Engine: TensorFoldEngine, @unchecked Sendable {
+    /// The prompt as the engine's C call reads it: up to the first NUL, so none may be inside.
+    static func withoutNUL(_ text: String) -> String {
+        text.contains("\u{0}") ? text.replacingOccurrences(of: "\u{0}", with: "") : text
+    }
+
     public let family: ModelFamily = .qwen4
     private var session: OpaquePointer?
 
@@ -505,7 +553,9 @@ public final class Qwen4Engine: TensorFoldEngine, @unchecked Sendable {
             }
             return shouldStop ? 1 : 0
         }
-        let rc = prompt.withCString {
+        // A NUL inside the text (from an attached file) would end the C string there and silently drop the rest,
+        // the user's question included (GitHub iPhone #11).
+        let rc = Self.withoutNUL(prompt).withCString {
             tf_qwen4_chat(s, $0, strlen($0), maxTokens, temperature, piece, user, &raw)
         }
         Unmanaged<StreamCallbackBox>.fromOpaque(user).release()
@@ -582,6 +632,115 @@ public final class Qwen4Engine: TensorFoldEngine, @unchecked Sendable {
     }
 }
 
+// MARK: - Inkling 2 Mini EXL3 Backend (libtfinkling2.a)
+
+/// Inkling 2 Mini in EXL3 on Metal. The session keeps the conversation itself and applies the chat template; the
+/// expert cache size goes in through TF_INKLING2_EXPERT_CACHE_MB before the session opens.
+public final class Inkling2Engine: TensorFoldEngine, @unchecked Sendable {
+    public let family: ModelFamily = .inkling2Exl3
+    private var session: OpaquePointer?
+    public var isLoaded: Bool { session != nil }
+
+    public init() {}
+
+    /// A switch named in the launch environment (a headless test run) is left as it is.
+    private static let launchEnv = ProcessInfo.processInfo.environment
+
+    private func applyProfile(config: EngineConfig) {
+        setenv("TF_INKLING2_RESIDENT_Q8", "1", 0)
+        if Self.launchEnv["TF_INKLING2_EXPERT_CACHE_MB"] == nil {
+            setenv("TF_INKLING2_EXPERT_CACHE_MB", String(config.cacheMB), 1)
+        }
+    }
+
+    public func load(config: EngineConfig) throws -> TurnStats {
+        close()
+        applyProfile(config: config)
+        var raw = TFInkling2Stats()
+        let s = config.modelDir.path.withCString { tf_inkling2_open($0, config.contextTokens, &raw) }
+        guard let s else {
+            let name = cErrorString(raw.error_name)
+            throw EngineError.loadFailed(name.isEmpty ? "tf_inkling2_open" : name)
+        }
+        session = s
+        let fp = EngineMemory.footprint()
+        return TurnStats(rc: 0, loadSeconds: raw.load_seconds, peakFootprintBytes: fp.peak, currentFootprintBytes: fp.now)
+    }
+
+    public func generate(prompt: String, maxTokens: Int, temperature: Float, onToken: @escaping (String) -> Bool) -> TurnStats {
+        guard let s = session else { return TurnStats(rc: -1, errorName: "NotLoaded") }
+        let box = StreamCallbackBox(onToken: onToken)
+        let user = Unmanaged.passRetained(box).toOpaque()
+        var raw = TFInkling2Stats()
+        let piece: TFInkling2Piece = { user, bytes, len in
+            let b = Unmanaged<StreamCallbackBox>.fromOpaque(user!).takeUnretainedValue()
+            var shouldStop = false
+            if let bytes, len > 0 {
+                let data = UnsafeRawBufferPointer(start: bytes, count: len)
+                shouldStop = b.onToken(String(decoding: data, as: UTF8.self))
+            }
+            return shouldStop ? 1 : 0
+        }
+        let rc = Qwen4Engine.withoutNUL(prompt).withCString { tf_inkling2_chat(s, $0, strlen($0), maxTokens, temperature, piece, user, &raw) }
+        Unmanaged<StreamCallbackBox>.fromOpaque(user).release()
+        let fp = EngineMemory.footprint()
+        return TurnStats(
+            rc: rc,
+            loadSeconds: raw.load_seconds,
+            prefillSeconds: raw.prefill_seconds,
+            decodeSeconds: raw.decode_seconds,
+            prefillTokPerSec: raw.prefill_tokens_per_second,
+            decodeTokPerSec: raw.decode_tokens_per_second,
+            promptTokens: Int(raw.prompt_tokens),
+            generatedTokens: Int(raw.generated),
+            contextTokens: Int(raw.context_tokens),
+            peakFootprintBytes: fp.peak,
+            currentFootprintBytes: fp.now,
+            errorName: cErrorString(raw.error_name)
+        )
+    }
+
+    public func reset() throws {
+        guard let s = session else { throw EngineError.notLoaded }
+        if tf_inkling2_reset(s) != 0 { throw EngineError.resetFailed("tf_inkling2_reset") }
+    }
+
+    public func close() {
+        if let s = session {
+            session = nil
+            tf_inkling2_close(s)
+        }
+    }
+
+    /// Runs the fixed greedy prompt and shows the ids; there is no phone reference for Inkling yet, so it never
+    /// reports a match.
+    public func greedyCheck(config: EngineConfig) -> GreedyCheckResult {
+        close()
+        applyProfile(config: config)
+        var raw = TFInkling2Stats()
+        let prompt = family.greedyPromptTokens
+        let count = family.greedyNewTokens
+        var out = [UInt32](repeating: 0, count: count)
+        let rc = config.modelDir.path.withCString { p in
+            tf_inkling2_greedy(p, prompt, prompt.count, &out, count, config.contextTokens, &raw)
+        }
+        let fp = EngineMemory.footprint()
+        var lines: [String] = [
+            "model: \(config.modelDir.lastPathComponent)",
+            "cache: \(EngineMemory.formatMB(config.cacheMB))",
+            "limit: \(EngineMemory.formatGiB(EngineMemory.availableBytes())) available"
+        ]
+        if rc != 0 { lines.append("error: \(cErrorString(raw.error_name))") }
+        lines.append(String(format: "load %.1f s, prefill %.2f s", raw.load_seconds, raw.prefill_seconds))
+        lines.append(String(format: "decode %.2f tok/s (%u tokens)", raw.decode_tokens_per_second, raw.generated))
+        lines.append("peak footprint \(EngineMemory.formatGiB(fp.peak)), now \(EngineMemory.formatGiB(fp.now))")
+        let ids = Array(out.prefix(Int(raw.generated)))
+        lines.append("no phone reference for Inkling yet")
+        lines.append("ids: " + ids.map(String.init).joined(separator: " "))
+        return GreedyCheckResult(lines: lines, matched: false)
+    }
+}
+
 public enum EngineFactory {
     public static func make(_ family: ModelFamily) -> TensorFoldEngine {
         #if targetEnvironment(simulator)
@@ -589,6 +748,31 @@ public enum EngineFactory {
         #endif
         switch family {
         case .qwen4: return Qwen4Engine()
+        case .inkling2Exl3: return Inkling2Engine()
         }
+    }
+}
+
+/// Stands in for an engine that is not in this build yet: the model can be listed, downloaded and selected for
+/// testing, and loading it says so plainly instead of failing somewhere deeper.
+public final class PendingEngine: TensorFoldEngine, @unchecked Sendable {
+    public let family: ModelFamily
+    public var isLoaded: Bool { false }
+
+    public init(family: ModelFamily) { self.family = family }
+
+    public func load(config: EngineConfig) throws -> TurnStats {
+        throw EngineError.loadFailed("\(family.displayName) is downloaded, but its engine is not in this build yet")
+    }
+
+    public func generate(prompt: String, maxTokens: Int, temperature: Float, onToken: @escaping (String) -> Bool) -> TurnStats {
+        TurnStats(rc: -1, errorName: "EngineNotInBuild")
+    }
+
+    public func reset() throws { throw EngineError.notLoaded }
+    public func close() {}
+
+    public func greedyCheck(config: EngineConfig) -> GreedyCheckResult {
+        GreedyCheckResult(lines: ["\(family.displayName): engine not in this build yet"], matched: false)
     }
 }

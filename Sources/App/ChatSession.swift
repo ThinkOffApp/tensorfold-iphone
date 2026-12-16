@@ -126,7 +126,7 @@ final class ChatSession: ObservableObject {
         guard family != selectedModel, phase != .generating, phase != .loading else { return }
         UserDefaults.standard.set(family.rawValue, forKey: "tf.selectedModel")
         selectedModel = family
-        cacheMB = EngineMemory.effectiveCacheMB(for: family)
+        cacheMB = EngineMemory.wantedCacheMB(for: family)   // fitted to free memory by load, after the old engine closed
         messages = []
         contextUsed = 0
         checkLines = []
@@ -139,8 +139,10 @@ final class ChatSession: ObservableObject {
         guard on != fastMode, phase != .generating, phase != .loading else { return }
         UserDefaults.standard.set(on, forKey: FastMode.defaultsKey)
         fastMode = on
-        cacheMB = EngineMemory.effectiveCacheMB(for: selectedModel)
-        EventLog.add("fast mode \(on ? "on" : "off"), cache \(cacheMB) MB")
+        // The mode's own cache, fitted to free memory by load once the old engine has closed (measured now, with the
+        // old engine still loaded, it came out at the 128 MB floor: Exact wrote at 2 tok/s).
+        cacheMB = EngineMemory.wantedCacheMB(for: selectedModel)
+        EventLog.add("fast mode \(on ? "on" : "off"), cache wanted \(cacheMB) MB")
         if phase == .ready || phase.isFailure {
             reload()
         }
@@ -148,7 +150,9 @@ final class ChatSession: ObservableObject {
 
     func updateCacheMB(_ newMB: Int) {
         UserDefaults.standard.set(newMB, forKey: selectedModel.cacheDefaultsKey)
-        cacheMB = EngineMemory.effectiveCacheMB(for: selectedModel, requestedMB: newMB)
+        let wanted = newMB > 0 ? newMB : EngineMemory.wantedCacheMB(for: selectedModel)
+        guard wanted != cacheMB || phase.isFailure else { return }   // the same cache: nothing to reload
+        cacheMB = wanted   // fitted to free memory by load, after the old engine closed
         if phase == .ready || phase.isFailure {
             reload()
         }
@@ -162,8 +166,25 @@ final class ChatSession: ObservableObject {
         contextUsed = 0
         queue.async {
             old?.close()
+            if old != nil { Self.waitForRelease() }
             DispatchQueue.main.async { self.load() }
         }
+    }
+
+    /// A closed engine's memory can leave the app's footprint after close returns (iPhone Duo, 14 Dec 2026: Qwen4
+    /// still showed 4.31 GiB when the next load measured, so Inkling got a 1.8 GB cache instead of 3.8 and wrote at
+    /// 12.7 tok/s instead of 14.6). The next load sizes its cache from the memory left, so wait until the footprint
+    /// is down near the app's own (at most 5 s).
+    private static func waitForRelease() {
+        let start = Date()
+        let floor: UInt64 = 600 << 20
+        while EngineMemory.footprint().now > floor, Date().timeIntervalSince(start) < 5 {
+            Thread.sleep(forTimeInterval: 0.1)
+        }
+        let waited = Date().timeIntervalSince(start)
+        EventLog.add(String(format: "engine release waited %.1f s, footprint %@", waited,
+                            EngineMemory.formatGiB(EngineMemory.footprint().now)))
+        print(String(format: "TF released after %.1f s, footprint %@", waited, EngineMemory.formatGiB(EngineMemory.footprint().now)))
     }
 
     func load() {
@@ -176,7 +197,10 @@ final class ChatSession: ObservableObject {
             return
         }
 
-        let effectiveCache = EngineMemory.effectiveCacheMB(for: family, requestedMB: cacheMB)
+        // Ask for the setting's size every load (cacheMB holds the last fitted size, which only ever shrinks).
+        let wanted = EngineMemory.wantedCacheMB(for: family)
+        let effectiveCache = EngineMemory.effectiveCacheMB(for: family, requestedMB: wanted)
+        EventLog.add("load, cache \(effectiveCache) MB of \(wanted) MB wanted")
         cacheMB = effectiveCache
         phase = .loading
         status = "loading \(family.shortName) · cache \(EngineMemory.formatMB(effectiveCache)) · limit \(EngineMemory.formatGiB(EngineMemory.availableBytes()))"
@@ -430,11 +454,13 @@ final class ChatSession: ObservableObject {
         let old = engine
         engine = nil
         phase = .loading
-        let effectiveCache = EngineMemory.effectiveCacheMB(for: family, requestedMB: cacheMB)
-        let config = EngineConfig(modelDir: dir, contextTokens: Self.contextTokens, cacheMB: effectiveCache)
+        let wanted = EngineMemory.wantedCacheMB(for: family)
 
         queue.async {
             old?.close()
+            // Fitted to free memory only now that the old engine is closed.
+            let config = EngineConfig(modelDir: dir, contextTokens: Self.contextTokens,
+                                      cacheMB: EngineMemory.effectiveCacheMB(for: family, requestedMB: wanted))
             let checker = EngineFactory.make(family)
             let result = checker.greedyCheck(config: config)
             print(result.lines.joined(separator: "\n"))

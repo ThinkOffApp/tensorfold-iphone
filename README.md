@@ -26,7 +26,7 @@
 ---
 
 > [!NOTE]
-> **Preview release.** Measured on an **iPhone 16 Pro Max** only (8 GB RAM); no other iPhone has been tried yet. This app links the `phone-preview` branch of [ThinkOffApp/TensorFold](https://github.com/ThinkOffApp/TensorFold/blob/phone-preview/docs/ios-phone.md) (pinned in [`ENGINE_PINS.json`](ENGINE_PINS.json)). The public app + public engine commit pair compiles, signs and passes all 34 macOS unit tests, and this pair ran on the iPhone 16 Pro Max on 9 Dec 2026 (the short benchmark, model already on the phone; see Scope & caveats). An earlier pin ran three short spoken turns there on 8 Dec 2026 at 5.2 to 5.8 tok/s. The demo video and the table below come from builds of the same code in our working tree.
+> **Preview release.** The Qwen4 numbers below were measured on an **iPhone 16 Pro Max** only (8 GB RAM); Inkling 2 Mini was measured on an iPhone Duo only. This app links the `phone-preview` branch of [ThinkOffApp/TensorFold](https://github.com/ThinkOffApp/TensorFold/blob/phone-preview/docs/ios-phone.md) (pinned in [`ENGINE_PINS.json`](ENGINE_PINS.json)). The public app + public engine commit pair compiles, signs and passes all 34 macOS unit tests, and this pair ran on the iPhone 16 Pro Max on 9 Dec 2026 (the short benchmark, model already on the phone; see Scope & caveats). An earlier pin ran three short spoken turns there on 8 Dec 2026 at 5.2 to 5.8 tok/s. The demo video and the table below come from builds of the same code in our working tree.
 
 ## Demo Video
 
@@ -85,16 +85,26 @@ Measured on an **iPhone 16 Pro Max** on **8 and 9 Dec 2026** (see [docs/ios-phon
 
 ---
 
+## Inkling 2 Mini
+
+The app can also run **Inkling 2 Mini** (Thinking Machines) in turboderp's EXL3 `sc_3.10bpw` version: an 11.1 GB download, against 46.9 GB for Qwen4. Pick it in the model menu or under **Models**; switching closes one model and loads the other.
+
+- **Engine:** Metal EXL3, in its own library (`libtfinkling2.a`) from the [`phone-inkling2`](https://github.com/ThinkOffApp/TensorFold/tree/phone-inkling2) engine branch.
+- **Speed:** 13.0 to 15.2 tokens per second writing on an **iPhone Duo** (14 Dec 2026, the engine's test app; 15.2 with a 3840 MB expert cache, 5.65 GiB peak).
+- **Not measured yet:** any other iPhone. On a phone with less free memory the app picks a smaller cache by itself. The public app and engine pair below compiles, signs and passes the macOS unit tests, but has not been run on a phone.
+
+---
+
 ## Repository Structure
 
 | Path | Role |
 | --- | --- |
-| `Sources/Engine/TensorFoldEngine.swift` | Shared engine protocol (`load`, `EngineConfig` with explicit `cacheMB`, `generate`, `reset`, `close`, `greedyCheck`, memory figures) and `Qwen4Engine` adapter for `libtfqwen4.a` |
+| `Sources/Engine/TensorFoldEngine.swift` | Shared engine protocol (`load`, `EngineConfig` with explicit `cacheMB`, `generate`, `reset`, `close`, `greedyCheck`, memory figures), the `Qwen4Engine` adapter for `libtfqwen4.a` and the `Inkling2Engine` adapter for `libtfinkling2.a` |
 | `Sources/App/ChatSession.swift` | Single active engine lifecycle, chat turns, Stop handling, and headless measurement hooks (`TF_AUTOCHAT`, `TF_QWEN4_AUTOCHAT`) |
 | `Sources/UI/` | Chat interface, expert cache menu, live telemetry bar (prefill, decode tok/s, peak memory), voice picker, model download sheet, and greedy reference check |
 | `Sources/Voice/` | On-device `SpeechCapture`, `SentenceChunker`, `SpokenLanguage`, and `VoiceChat` (no network) |
 | `Sources/Models/` | Pinned-manifest resumable HTTP Range downloader (`Sources/Models/Core`) and background `URLSession` coordinator (`ModelDownloadCenter.swift`) |
-| `ENGINE_PINS.json` | Exact engine repository, branch, and commit (`6b52e30ce`) this app is built against |
+| `ENGINE_PINS.json` | Exact engine repositories, branches and commits this app is built against, one per model |
 
 ---
 
@@ -102,7 +112,7 @@ Measured on an **iPhone 16 Pro Max** on **8 and 9 Dec 2026** (see [docs/ios-phon
 
 ### Prerequisites
 
-- **macOS** with **Xcode** and the iOS SDK
+- **macOS** with **Xcode** and the iOS 26 SDK or newer (the app needs iOS 26)
 - **Zig 0.17.0** (matching `.zig-version` in the engine repo)
 - **`xcodegen`** (`brew install xcodegen`)
 - **Apple Developer account** with a provisioning profile granting `com.apple.developer.kernel.increased-memory-limit`
@@ -121,12 +131,19 @@ tools/ios/zig_lib_ios.sh "$LIB" /tmp/zig-lib-ios
 # Produces zig-out/ios/libtfqwen4.a and tools/ios/tfqwen4.h
 ```
 
+Then build the Inkling library from a second checkout, on the `phone-inkling2` branch:
+
+```sh
+"$ZIG" build inkling2-app-lib -Dinkling2-ios-zig-lib=/tmp/zig-lib-ios
+# Produces zig-out/ios/libtfinkling2.a and zig-out/ios/tfinkling2.h
+```
+
 ### Step 2: Build and Sign the iPhone App
 
-From this repository, point `QWEN_REPO` at your TensorFold checkout and run the build script (it never installs anything automatically):
+From this repository, point `QWEN_REPO` and `INKLING_REPO` at your two TensorFold checkouts and run the build script (it never installs anything automatically):
 
 ```zsh
-QWEN_REPO=/path/to/TensorFold BUNDLE_ID=your.bundle.id scripts/build_ios.sh OUT_DIR [PROFILE]
+QWEN_REPO=/path/to/TensorFold INKLING_REPO=/path/to/TensorFold-inkling BUNDLE_ID=your.bundle.id scripts/build_ios.sh OUT_DIR [PROFILE]
 ```
 
 - The signing team is read from your provisioning profile. Omit `[PROFILE]` to let the script pick an installed development profile matching `BUNDLE_ID` (or a wildcard profile).
@@ -159,7 +176,7 @@ swift test
 
 A model that is not already in **Documents** can be downloaded inside the app (model picker, or **Models** in the menu). The app displays the download size, available free space, model licence, and attribution first, downloads over Wi-Fi in the background, verifies every file by SHA-256, and only makes the folder visible once every check passes. A folder copied by cable continues to work as before.
 
-- `Resources/Models/qwen4.manifest.json`: pinned Hugging Face repo, full commit revision, licence, attribution, and per-file size and SHA-256 (generated by `scripts/make_manifest.py`). A manifest without a full commit hash is refused.
+- `Resources/Models/qwen4.manifest.json` and `inkling2-exl3.manifest.json`: pinned Hugging Face repo, full commit revision, licence, attribution, and per-file size and SHA-256 (generated by `scripts/make_manifest.py`). A manifest without a full commit hash is refused.
 - `Sources/Models/Core`: resumable HTTP Range downloader writing into `<folder>.partial` until every file passes verification.
 - `Sources/Models/ModelDownloadCenter.swift`: background `URLSession` manager and app delegate hook.
 
@@ -174,6 +191,7 @@ Two different licences apply to what ends up on the phone. GitHub's sidebar only
 | **The app** (UI, voice, model download, build scripts) | **AGPL-3.0-only** | This repository, [`LICENSE`](LICENSE) |
 | **The TensorFold engine** (runs the model) | **Apache License 2.0** | [ThinkOffApp/TensorFold, `phone-preview` branch](https://github.com/ThinkOffApp/TensorFold/tree/phone-preview), a fork of [ashhart/TensorFold](https://github.com/ashhart/TensorFold). Its licence and notices are copied in [`Resources/Acknowledgements/`](Resources/Acknowledgements) and shown in the app |
 | **The model** (`Qwen4-35B-A3B-NVFP4`) | Apache License 2.0, by its authors | [Hugging Face](https://huggingface.co/RadixArk/Qwen4-35B-A3B-NVFP4), downloaded separately, never stored here |
+| **Inkling 2 Mini** (EXL3) | Apache License 2.0, by its authors | [Hugging Face](https://huggingface.co/turboderp/Inkling-2-Mini-exl3), downloaded separately, never stored here |
 | **Names and logos** | Not licensed | [`TRADEMARKS.md`](TRADEMARKS.md) |
 
 The app code in this repository (everything under `Sources/` and `scripts/`, and the project files) is licensed under the
