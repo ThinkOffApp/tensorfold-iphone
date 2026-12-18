@@ -558,7 +558,6 @@ final class ChatSession: ObservableObject {
         let config = EngineConfig(modelDir: dir, contextTokens: Self.contextTokens, cacheMB: effectiveCache,
                                   draftHead: head?.ready ?? true)
         let newEngine = EngineFactory.make(family)
-        let manifest = ActiveManifests.manifest(family)
         engineNote = ""
         // Fast mode's first load writes the 2-bit expert file (about 8 GB, 18 s on an iPhone 16 Pro Max): a progress
         // line from the size of the file being written, until the load ends.

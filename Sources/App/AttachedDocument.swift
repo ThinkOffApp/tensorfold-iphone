@@ -97,7 +97,9 @@ struct AttachedDocument: Equatable {
         } else {
             guard let handle = try? FileHandle(forReadingFrom: url) else { throw LoadError.unreadable(name) }
             defer { try? handle.close() }
-            guard let data = try? handle.read(upToCount: maxReadBytes + 1) else { throw LoadError.unreadable(name) }
+            // An empty file reads as nil, which is "no text", not "could not open".
+            let data: Data
+            do { data = try handle.read(upToCount: maxReadBytes + 1) ?? Data() } catch { throw LoadError.unreadable(name) }
             complete = data.count <= maxReadBytes
             pages = [clean(String(decoding: data.prefix(maxReadBytes), as: UTF8.self))]
         }
