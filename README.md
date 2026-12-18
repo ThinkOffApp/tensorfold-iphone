@@ -199,7 +199,7 @@ swift test
 1. Install `OUT_DIR/TensorFold.app` onto your iPhone with Xcode (**Window -> Devices and Simulators**) or `xcrun devicectl`.
 2. Get a model onto the phone in either of two ways:
    - **In-app download:** open **Models** in the app menu to download over Wi-Fi with SHA-256 verification.
-   - **Over USB cable:** copy the model's folder, for example `Qwen4-35B-A3B-NVFP4` (containing `config.json` and the `.safetensors` shards) into the app's **Documents** folder using Finder or the iOS Files app.
+   - **Over USB cable:** copy the model's folder, for example `Qwen4-35B-A3B-NVFP4` (containing `config.json` and the `.safetensors` shards) into the app's **Documents** folder using Finder or the iOS Files app. For Qwen4, the Hugging Face repo keeps `tokenizer.json` only in `tokenizer-compat/`, and the engine reads it from the top of the folder, so first copy it there: `cp tokenizer-compat/tokenizer.json .` inside the model folder (the in-app download does this for you). Without it, loading stops with `UnsupportedModel`. The same step applies to checking the engine on a Mac with `qwen4-app-check`.
 3. Open the app once while the phone is online. iOS has to verify the developer certificate of a freshly installed development build and shows "Unable to Verify App" in airplane mode. After that first launch the app runs fully offline.
 
 ---
