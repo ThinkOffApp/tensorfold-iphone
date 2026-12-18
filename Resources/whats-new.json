@@ -1,0 +1,26 @@
+{
+  "version": "0.6",
+  "title": "What's new in LocalFrontier 0.6",
+  "items": [
+    {
+      "title": "Choose your model",
+      "text": "Tap the model's name at the top. Each one shows its size, what it is good for and whether it is on your iPhone."
+    },
+    {
+      "title": "Two small models",
+      "text": "LFM3-1.7B (3.5 GB) and MiniCPM5-2B (5.0 GB) download sooner and need far less space and memory. They know less than Qwen4 and get more facts wrong."
+    },
+    {
+      "title": "Two in between",
+      "text": "MiniCPM5-15B (10.5 GB) and Inkling 2 Mini (11.1 GB) know more than the small ones and are a much smaller download than Qwen4."
+    },
+    {
+      "title": "A more natural voice",
+      "text": "Caramel 2 speaks English answers on your iPhone, offline. Download it once (1.4 GB) in Settings, under Voice."
+    },
+    {
+      "title": "A new chat for each switch",
+      "text": "Switching models starts a new chat. Your earlier ones stay in your chats, and every model stays on your phone until you delete it."
+    }
+  ]
+}

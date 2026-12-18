@@ -75,7 +75,94 @@ public struct ModelStore: Sendable {
     }
 
     public var finalExists: Bool { isDirectory(finalDir) }
+    /// Every manifest file is in the model folder at its size: a finished download or a complete copy. A folder
+    /// without them (empty, cut short, another version) is not an installed model.
+    public var finalComplete: Bool {
+        isDirectory(finalDir) && manifest.files.allSatisfy { Self.size(of: finalDir.appendingPathComponent($0.path)) == $0.size }
+            && Self.sourcedFilesConfirmed(dir: finalDir, manifest: manifest)
+    }
+
+    /// Files with their own source (see ModelManifest.File.repo) are as long as the files they replace, so a size
+    /// cannot tell an old copy from the new one. They count only when the folder's receipt, written when a download
+    /// finished with every file's sha256 checked, names their sha256. A folder without that (an older download, a
+    /// copy by cable) is not complete: Download then hashes them once in reopenIncompleteFinal and fetches the old ones.
+    public static func sourcedFilesConfirmed(dir: URL, manifest: ModelManifest) -> Bool {
+        let sourced = manifest.files.filter { $0.repo != nil }
+        guard !sourced.isEmpty else { return true }
+        guard let data = try? Data(contentsOf: dir.appendingPathComponent(receiptName)),
+              let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let hashes = obj["sha256"] as? [String: String] else { return false }
+        return sourced.allSatisfy { hashes[$0.path] == $0.sha256 }
+    }
+
+    /// The installed folder split in two: the main model (every file but the draft head's own, at its size: it runs
+    /// without the head) and the draft head (every file with its own source at its size and named by the receipt).
+    /// `updateBytes` is what an update downloads at most: the sourced files that are missing, of another size, or
+    /// not vouched for. Nothing is read but sizes and the receipt.
+    public struct DraftHead: Equatable, Sendable {
+        public let mainOK: Bool
+        public let updateBytes: Int64
+        public var ready: Bool { updateBytes == 0 }
+    }
+
+    public static func draftHead(dir: URL, manifest: ModelManifest) -> DraftHead {
+        var hashes: [String: String] = [:]
+        if let data = try? Data(contentsOf: dir.appendingPathComponent(receiptName)),
+           let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
+            hashes = obj["sha256"] as? [String: String] ?? [:]
+        }
+        let pending = manifest.files.filter {
+            $0.repo != nil && (hashes[$0.path] != $0.sha256 || size(of: dir.appendingPathComponent($0.path)) != $0.size)
+        }
+        // Only the known draft-head files may wait for the update; any other unconfirmed sourced file blocks the model.
+        let blocking = pending.contains { !manifest.isDraftHeadUpdate($0) }
+        return DraftHead(mainOK: !blocking && ModelCheck.sizes(dir: dir, manifest: manifest).mainProblems.isEmpty,
+                         updateBytes: pending.filter { manifest.isDraftHeadUpdate($0) }.reduce(0) { $0 + $1.size })
+    }
     public var partialExists: Bool { isDirectory(partialDir) }
+
+    /// The folder's receipt says it holds the model from the user's own list (ModelList.listedQwen4).
+    public static func isListedModel(dir: URL) -> Bool {
+        guard let data = try? Data(contentsOf: dir.appendingPathComponent(receiptName)),
+              let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { return false }
+        return obj["family"] as? String == ModelList.listedQwen4
+    }
+
+    // MARK: Files another model on the phone already has
+
+    /// An installed model whose files may be the same as some of this one's.
+    public struct Donor: Sendable {
+        public let dir: URL
+        public let manifest: ModelManifest
+        public init(dir: URL, manifest: ModelManifest) { self.dir = dir; self.manifest = manifest }
+    }
+
+    /// For each file not here yet, the same file (by sha256 and size) in another installed model.
+    public func shared(with donors: [Donor]) -> [Int: URL] {
+        var found: [String: URL] = [:]
+        for donor in donors {
+            for file in donor.manifest.files where file.size > 0 {
+                let url = donor.dir.appendingPathComponent(file.path)
+                if found[file.sha256] == nil, Self.size(of: url) == file.size { found[file.sha256] = url }
+            }
+        }
+        var out: [Int: URL] = [:]
+        for (index, file) in manifest.files.enumerated() where !isVerified(index) && partSize(index) < file.size {
+            out[index] = found[file.sha256]
+        }
+        return out
+    }
+
+    /// Takes those files as downloaded ones; each still has to pass its sha256 check. On the phone's file system a
+    /// copy shares its blocks with the original, so it takes no space.
+    public func takeShared(_ files: [Int: URL]) {
+        for (index, from) in files {
+            resetFile(index)
+            let to = partURL(index)
+            try? fm.createDirectory(at: to.deletingLastPathComponent(), withIntermediateDirectories: true)
+            do { try fm.copyItem(at: from, to: to) } catch { try? fm.removeItem(at: to) }
+        }
+    }
 
     private func isDirectory(_ url: URL) -> Bool {
         var isDir: ObjCBool = false
@@ -299,13 +386,34 @@ public struct ModelStore: Sendable {
         try? fm.removeItem(at: segmentsDir)
         try? fm.removeItem(at: stateURL)
         let receipt: [String: Any] = ["repo": manifest.repo, "revision": manifest.revision, "family": manifest.family,
-                                      "files": manifest.files.count, "bytes": manifest.totalBytes]
+                                      "files": manifest.files.count, "bytes": manifest.totalBytes,
+                                      "sha256": Dictionary(uniqueKeysWithValues: manifest.files.filter { $0.repo != nil }
+                                                            .map { ($0.path, $0.sha256) })]
         if let data = try? JSONSerialization.data(withJSONObject: receipt, options: [.sortedKeys]) {
             try? data.write(to: partialDir.appendingPathComponent(Self.receiptName))
         }
         Self.excludeFromBackup(partialDir)
         try fm.moveItem(at: partialDir, to: finalDir)
         Self.excludeFromBackup(finalDir)
+    }
+
+    /// Download pressed while the model folder is incomplete: its files of the right size move into the download's
+    /// folder (kept, not fetched again), and the rest of the folder goes, so the finished download can take its name.
+    public func reopenIncompleteFinal() throws {
+        guard isDirectory(finalDir) else { return }
+        try preparePartial()
+        for (index, file) in manifest.files.enumerated() where !isVerified(index) {
+            let from = finalDir.appendingPathComponent(file.path)
+            guard Self.size(of: from) == file.size else { continue }
+            // A file with its own source replaced one of the same name and size (Qwen4's two MTP shards with Qwen's
+            // 8 Dec 2026 head patched in are exactly as long as RadixArk's), so for those the size is not enough:
+            // an older copy is downloaded again.
+            if file.repo != nil, (try? FileHasher.sha256Hex(of: from)) != file.sha256 { continue }
+            try fm.createDirectory(at: verifiedURL(index).deletingLastPathComponent(), withIntermediateDirectories: true)
+            try? fm.removeItem(at: partURL(index))
+            try fm.moveItem(at: from, to: verifiedURL(index))
+        }
+        try fm.removeItem(at: finalDir)
     }
 
     public func deletePartial() {

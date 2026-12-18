@@ -1,0 +1,53 @@
+{
+  "schema": 1,
+  "family": "caramel-2",
+  "name": "Caramel 2 voice",
+  "folder": "caramel-2",
+  "repo": "ThinkOff/Caramel-2-8bit-iPhone",
+  "revision": "b5c60c0b4c4c425fd3e4c96c717ccb890068a781",
+  "license": {
+    "id": "Apache-2.0",
+    "name": "Apache License 2.0",
+    "url": "https://www.apache.org/licenses/LICENSE-2.0"
+  },
+  "attribution": [
+    "Caramel-2 by Cloudy Softwares Inc. (https://cloudy.so).",
+    "Distilled from VoxCPM2 by OpenBMB."
+  ],
+  "totalBytes": 1368378909,
+  "files": [
+    {
+      "path": "model.safetensors",
+      "size": 1179943491,
+      "sha256": "2819e2af98c0c6fc37da01e41733c7febaebe628c51e9701939b121fda1a16c9"
+    },
+    {
+      "path": "vocoder.safetensors",
+      "size": 182957428,
+      "sha256": "ca9f684d651c06ce388a091300afac81675102c10a11b39f4454adc721fe1e73"
+    },
+    {
+      "path": "voices.safetensors",
+      "size": 1789343,
+      "sha256": "d7d9b56e15e1a2be6a4200cfae415a86f3c91ef6122a85a1a35ff747dd6f76f1"
+    },
+    {
+      "path": "tokenizer.json",
+      "size": 3676772,
+      "sha256": "f8984687e4a92a3503d521396d454b7d68e9fdaab2a0288eb3536c7c1aa4bc20"
+    },
+    {
+      "path": "LICENSE",
+      "size": 11358,
+      "sha256": "cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30"
+    },
+    {
+      "path": "NOTICE",
+      "size": 517,
+      "sha256": "fbcaaf333db910e44f017df16ef68cc35e75f0e822a4a09b4f06dd9e67404ce1"
+    }
+  ],
+  "notes": [
+    "Published 17 Dec 2026; every file checked against these sizes and SHA-256 on Hugging Face."
+  ]
+}

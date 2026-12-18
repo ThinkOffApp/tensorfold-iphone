@@ -9,9 +9,16 @@ targets:
     platform: iOS
     sources:
       - path: Sources
+      - path: Resources/Assets.xcassets
       - path: Resources/tensorfold-logo.png
         buildPhase: resources
       - path: Resources/thinkoff-heart.png
+        buildPhase: resources
+      - path: Resources/download-game.html
+        buildPhase: resources
+      - path: Resources/stage.html
+        buildPhase: resources
+      - path: Resources/whats-new.json
         buildPhase: resources
       - path: Resources/PrivacyInfo.xcprivacy
         buildPhase: resources
@@ -31,17 +38,75 @@ targets:
         OTHER_LDFLAGS:
           - -ltfqwen4
           - -ltfinkling2
+          - -lc++
         # libtfqwen4.a and libtfinkling2.a are built for iPhone hardware only: a Simulator build links stand-ins instead
         # (Sources/Engine/Simulator, compiled to nothing on a phone).
-        "OTHER_LDFLAGS[sdk=iphonesimulator*]": ""
-        TARGETED_DEVICE_FAMILY: "1,2"
+        "OTHER_LDFLAGS[sdk=iphonesimulator*]":
+          - -lc++
+        CLANG_CXX_LANGUAGE_STANDARD: c++17
+        TARGETED_DEVICE_FAMILY: "1,2"   # iPhone and iPad (16 Dec 2026)
+        CURRENT_PROJECT_VERSION: "2612171540"
+        ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
         SWIFT_VERSION: "5.0"
         ENABLE_BITCODE: NO
         DEAD_CODE_STRIPPING: YES
+        # Sensor features (sound alerts, place notes, region reminders) are hidden: NO compiles out
+        # Sources/Sensors/PhoneSensors.swift, SensorSettingsView.swift and the composer button, so no
+        # location or sound code ships or runs. To try them: xcodebuild ... SENSORS_ENABLED=YES, and put
+        # NSLocationWhenInUseUsageDescription + NSLocationAlwaysAndWhenInUseUsageDescription back in Info.plist.
+        SENSORS_ENABLED: NO
+        SENSORS_SWIFT_FLAG_YES: SENSORS_ENABLED
+        SENSORS_SWIFT_FLAG_NO: ""
+        # Xcode 27.0 predates GeometryProxy.reservedRegions. Keep the manual control there.
+        DUO_SDK_270000: PRE_DUO_SDK
+        SWIFT_ACTIVE_COMPILATION_CONDITIONS: $(inherited) $(SENSORS_SWIFT_FLAG_$(SENSORS_ENABLED)) $(DUO_SDK_$(SDK_VERSION_ACTUAL))
+    scheme: {}
     dependencies:
+      - sdk: Accelerate.framework
+      - sdk: PhotosUI.framework
       - sdk: Metal.framework
       - sdk: Foundation.framework
       - sdk: AVFoundation.framework
       - sdk: Speech.framework
       - sdk: NaturalLanguage.framework
+      - sdk: EventKit.framework
+      - sdk: EventKitUI.framework
+      - sdk: MessageUI.framework
+      - sdk: UserNotifications.framework
+      - sdk: AlarmKit.framework
+        weak: true
+      - sdk: StoreKit.framework
       - sdk: PDFKit.framework
+  TensorFoldStoreTests:
+    type: bundle.unit-test
+    platform: iOS
+    sources:
+      - path: Tests/StoreTests
+      - path: Resources/StoreKit/Tips.storekit
+        buildPhase: resources
+    dependencies:
+      - target: TensorFold
+    settings:
+      base:
+        GENERATE_INFOPLIST_FILE: YES
+        HEADER_SEARCH_PATHS: $(SRCROOT)/vendor/ios
+schemes:
+  # xcodebuild test -scheme TensorFoldStoreTests: Premium against StoreKit's local test store (StoreKitTest).
+  TensorFoldStoreTests:
+    build:
+      targets:
+        TensorFold: all
+        TensorFoldStoreTests: [test]
+    test:
+      config: Debug
+      targets:
+        - TensorFoldStoreTests
+  # For trying the tip jar in the iOS Simulator: the App Store answers from Resources/StoreKit/Tips.storekit
+  # instead. Only Xcode's Run uses it; archives and the TensorFold scheme never do.
+  TensorFold-Simulator-StoreKit:
+    build:
+      targets:
+        TensorFold: all
+    run:
+      config: Debug
+      storeKitConfiguration: Resources/StoreKit/Tips.storekit

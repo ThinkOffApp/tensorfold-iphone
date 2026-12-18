@@ -1,5 +1,6 @@
 import AVFoundation
 import Speech
+import Combine
 import SwiftUI
 import UIKit
 
@@ -16,7 +17,12 @@ import UIKit
 final class VoiceChat: NSObject, ObservableObject {
     enum Mode { case idle, listening, speaking }
 
-    @Published private(set) var mode: Mode = .idle
+    @Published private(set) var mode: Mode = .idle {
+        didSet { if mode != .speaking { audible = false } }
+    }
+    /// The voice is really coming out of the speaker (the synthesizer began a sentence), not just queued: the
+    /// animation's lips move only from here (16 Dec 2026: they moved before the speech).
+    @Published private(set) var audible = false
     /// Live transcript while listening (mirrored into the composer field).
     @Published private(set) var transcript = ""
     /// When on, every answer is read aloud, whether the question was spoken or typed.
@@ -36,7 +42,106 @@ final class VoiceChat: NSObject, ObservableObject {
         didSet {
             UserDefaults.standard.set(voiceIdentifier, forKey: Self.voiceKey)
             spokenLanguage.chosen = voiceIdentifier.flatMap { AVSpeechSynthesisVoice(identifier: $0) }
+            caramel.load()
         }
+    }
+
+    // Caramel (CaramelVoice.swift): the voice of English answers when its files are on the phone, unless a system voice
+    // was picked. Everything else, and every other language, is spoken by the system voice.
+    let caramel = CaramelVoice()
+    private var caramelTokens: [Int: CaramelToken] = [:]
+    private var caramelCount = 0
+    /// Sentences waiting for the other voice (Caramel or the system's) to finish, so they are heard in order.
+    private var waiting: [(text: String, group: Bool, levels: Bool)] = []
+
+    /// How Caramel speaks; nil: each sentence's own mood, guessed from its words.
+    @Published var mood: VoiceMood? = UserDefaults.standard.string(forKey: VoiceChat.moodKey).flatMap(VoiceMood.init) {
+        didSet { UserDefaults.standard.set(mood?.rawValue, forKey: Self.moodKey) }
+    }
+    private static let moodKey = "tf.voice.mood"
+    /// The mood of the sentence being heard, for the face.
+    @Published private(set) var heardMood = VoiceMood.normal
+    private var answerMood = VoiceMood.normal
+    private var answerMoodSet = false
+    private var caramelMoods: [Int: VoiceMood] = [:]
+    private var phaseWatch: AnyCancellable?
+    private final class CaramelToken {}
+
+    private var caramelChosen: Bool {
+        caramel.ready && (voiceIdentifier ?? CaramelVoice.prefix).hasPrefix(CaramelVoice.prefix)
+    }
+    /// The lobster has the female voice, HAL the male one.
+    private var caramelMale: Bool {
+        switch voiceIdentifier {
+        case "caramel-male": return true
+        case "caramel-female": return false
+        default: return StageAvatar.saved == .hal
+        }
+    }
+    private func caramelSpeaks(_ sentence: String) -> Bool {
+        guard caramelChosen else { return false }
+        if let code = SpokenLanguage.detect(sentence) { return SpokenLanguage.base(code) == "en" }
+        // Too short to tell: the language of the conversation.
+        return voice.map { SpokenLanguage.base($0.language) == "en" } ?? (SpokenLanguage.base(Locale.current.identifier) == "en" || !spokenOther)
+    }
+    /// This answer already had a sentence in another language.
+    private var spokenOther = false
+
+    /// The model's `change_setting` for "speak" (on or off) and "voice" (a name, male, female or next). A new voice
+    /// asks the model for one more line, so the reader hears it at once.
+    func applySetting(_ name: String, _ value: String) -> AgentToolsCore.ToolOutcome {
+        if name == "mood" {
+            guard CaramelVoice.installed else { return .refused("this phone's voice has no moods") }
+            if ["auto", "automatic", "next", "off"].contains(value) {
+                mood = nil
+                return AgentToolsCore.ToolOutcome(forModel: "The voice picks its mood by itself now.", shown: "⚙️ Mood: automatic", needsAnswer: true)
+            }
+            guard let pick = VoiceMood.named(value) else {
+                return .refused("moods are " + VoiceMood.allCases.map(\.rawValue).joined(separator: ", ") + " and automatic")
+            }
+            mood = pick
+            return AgentToolsCore.ToolOutcome(forModel: "The voice's mood is now \(pick.rawValue). Say one short line in it.",
+                                              shown: "⚙️ Mood: \(pick.title)", needsAnswer: true)
+        }
+        if name == "speak" {
+            let on = AgentToolsCore.onOff(value) ?? true
+            speakAnswers = on
+            return AgentToolsCore.ToolOutcome(forModel: "Speaking answers aloud is \(on ? "on" : "off") now.",
+                                              shown: "⚙️ Speak answers \(on ? "on" : "off")", needsAnswer: false)
+        }
+        if caramel.ready, let pick = ["caramel": "caramel", "lobster": "caramel-female", "hal": "caramel-male",
+                                      "female": "caramel-female", "woman": "caramel-female", "feminine": "caramel-female",
+                                      "male": "caramel-male", "man": "caramel-male", "masculine": "caramel-male"][value] {
+            voiceIdentifier = pick
+            let title = CaramelVoice.choices.first { $0.id == pick }?.title ?? pick
+            return AgentToolsCore.ToolOutcome(forModel: "The voice is now \(title). Say one short line in it.",
+                                              shown: "⚙️ Voice: \(title)", needsAnswer: true)
+        }
+        let choices = voiceChoices
+        guard !choices.isEmpty else { return .refused("no voices are installed on this \(ThisDevice.name)") }
+        let names = choices.map(\.name).joined(separator: ", ")
+        let current = choices.firstIndex { $0.identifier == voiceIdentifier } ?? 0
+        let others = choices.enumerated().filter { $0.offset != current }.map(\.element)
+        let pick: AVSpeechSynthesisVoice?
+        switch value {
+        case "next", "other", "another", "different", "change", "new":
+            pick = choices.count > 1 ? choices[(current + 1) % choices.count] : nil
+        case "male", "man", "masculine":
+            pick = others.first { $0.gender == .male }
+        case "female", "woman", "feminine":
+            pick = others.first { $0.gender == .female }
+        default:
+            pick = choices.first { $0.name.lowercased() == value }
+                ?? choices.first { $0.name.lowercased().contains(value) || value.contains($0.name.lowercased()) }
+        }
+        guard let pick else {
+            return AgentToolsCore.ToolOutcome(forModel: "No voice matches \"\(value)\". Voices on this \(ThisDevice.name): \(names).",
+                                              shown: "⚙️ No voice \"\(value)\"", needsAnswer: true)
+        }
+        voiceIdentifier = pick.identifier
+        return AgentToolsCore.ToolOutcome(
+            forModel: "The voice is now \(pick.name) (\(pick.language)). Say one short line in it. Voices: \(names).",
+            shown: "⚙️ Voice: \(pick.name)", needsAnswer: true)
     }
 
     /// Voices offered in the menu: the phone's own language first, then English.
@@ -47,11 +152,15 @@ final class VoiceChat: NSObject, ObservableObject {
         return list
     }
     private static let silenceSeconds = 1.0      // pause after speech that ends the turn (1.6, then 1.3, on 8 Dec 2026)
+    private static let endedSilenceSeconds = 0.7 // the same when the words already end a sentence
     private static let noSpeechSeconds = 10.0    // give up if nothing was said
 
     private weak var chat: ChatSession?
     private let capture = SpeechCapture()
     private let synthesizer = AVSpeechSynthesizer()
+    #if SENSORS_ENABLED
+    private let spokenLevels = SpokenLevels()
+    #endif
     private var chunker = SentenceChunker()
     private var voice: AVSpeechSynthesisVoice?    // voice for the language the user spoke
     private let spokenLanguage = SpokenLanguage()
@@ -65,6 +174,9 @@ final class VoiceChat: NSObject, ObservableObject {
     private var queuedCount = 0                   // sentences handed to the synthesizer this turn
     private var startedCount = 0                  // sentences the synthesizer actually began this turn
     private var silenceTimer: Task<Void, Never>?
+    private var turnBegan = Date()
+    private var sentAfterSpeech: Bool { handsFree }
+    private var heardAt: Date?                    // when the last new word was heard
     private var voiceTurn = false                 // current answer belongs to a spoken prompt
     private var answerDone = true
     private var bargedIn = false                  // user stopped speech for this answer
@@ -73,10 +185,81 @@ final class VoiceChat: NSObject, ObservableObject {
     private var handsFree = false                 // listen again when the current answer has been read out
     private var resumeScheduled = false           // a listen-again check is already waiting
 
+    // Room talk (RoomTalk sets these). While `roomListen` is on, the microphone stays open whenever this phone is
+    // not speaking, the model is ready and no other phone is probably speaking; what it hears goes to `onRoomHeard`
+    // (posted to the room) instead of being sent to the model here.
+    var roomListen = false {
+        didSet {
+            guard roomListen != oldValue else { return }
+            EventLog.add("voice: room listening \(roomListen ? "on" : "off")")
+            if roomListen {
+                startRoomTicker()
+            } else {
+                roomTicker?.cancel()
+                roomTicker = nil
+                if mode == .listening && listeningForRoom { finishListening(send: false, why: "room listening off") }
+            }
+        }
+    }
+    var onRoomHeard: ((String) -> Void)?
+    /// The current listen is for the room: its words are posted to the room, not shown in the composer.
+    @Published private(set) var listeningForRoom = false
+    /// The microphone stays closed until then (another phone is probably speaking).
+    private(set) var micMutedUntil = Date.distantPast
+    private var roomHeardText = ""
+    private var roomTicker: Task<Void, Never>?
+    /// Listening could not start (permission, no on-device recognizer): not tried again until room listening is
+    /// switched off and on, so the chat gets the reason once instead of every half second.
+    private var roomListenStopped = false
+    private var lastSpeechEnd = Date.distantPast
+    private static let roomNoSpeechSeconds = 45.0
+    private static let roomResumeAfterSpeech = 0.35
+
+    #if SENSORS_ENABLED
+    // Face to face (FaceToFace sets this; sensors build only). While on, Face to face's own engine holds the microphone and the audio
+    // session: this class does not open a microphone of its own and never deactivates the session; it only speaks
+    // Face to face's lines (speakFaceToFace) and the user's own answers.
+    /// The mic button in Group mode: speaking and listening on or off, on both phones. Off, they write.
+    @Published var faceToFaceTextOnly = false
+    var onFaceToFaceMic: (() -> Void)?
+
+    var faceToFaceHolds = false {
+        willSet { if newValue != faceToFaceHolds { objectWillChange.send() } }
+        didSet {
+            guard faceToFaceHolds != oldValue else { return }
+            EventLog.add("voice: face to face \(faceToFaceHolds ? "holds" : "released") the microphone")
+            if faceToFaceHolds {
+                roomListen = false
+                handsFree = false
+                if mode == .listening { finishListening(send: false, why: "face to face") }
+            } else {
+                deactivateSessionIfIdle()
+            }
+        }
+    }
+    private var faceToFaceUtterances = Set<ObjectIdentifier>()
+    private var faceToFaceDone: (() -> Void)?
+    #else
+    private let faceToFaceHolds = false
+    #endif
+    /// Face to face's engine has the microphone and is listening all the time (the mic button shows it lit).
+    var faceToFaceListening: Bool {
+        #if SENSORS_ENABLED
+        return faceToFaceHolds
+        #else
+        return false
+        #endif
+    }
+
     override init() {
         super.init()
         synthesizer.delegate = self
         spokenLanguage.chosen = voiceIdentifier.flatMap { AVSpeechSynthesisVoice(identifier: $0) }
+        caramel.onStart = { [weak self] id in self?.caramelStarted(id) }
+        caramel.onEnd = { [weak self] id in
+            guard let self, let token = self.caramelTokens.removeValue(forKey: id) else { return }
+            self.utteranceEnded(ObjectIdentifier(token))
+        }
         let center = NotificationCenter.default
         for name in [AVAudioSession.interruptionNotification, UIApplication.willResignActiveNotification] {
             center.addObserver(self, selector: #selector(interrupted), name: name, object: nil)
@@ -89,14 +272,26 @@ final class VoiceChat: NSObject, ObservableObject {
         chat.onAssistantPiece = { [weak self] piece in self?.answerPiece(piece) }
         chat.onAssistantDone = { [weak self] in self?.answerFinished() }
         chat.onTurnStart = { [weak self] in self?.turnStarted() }
+        chat.onVoiceSetting = { [weak self] name, value in
+            self?.applySetting(name, value) ?? .refused("voice is not ready")
+        }
+        chat.releaseVoice = { [weak self] done in
+            guard let self else { return done() }
+            self.caramel.unload(done)
+        }
         chat.voiceBusy = { [weak self] in
             guard let self else { return false }
-            return !self.answerDone || !self.pending.isEmpty || self.synthesizer.isSpeaking
+            return self.caramel.loading || !self.answerDone || !self.pending.isEmpty || self.synthesizer.isSpeaking
+        }
+        // After the chat model, which fits its own cache to the memory that is free when it loads.
+        phaseWatch = chat.$phase.sink { [weak self] phase in
+            if phase == .ready { DispatchQueue.main.async { self?.caramel.load() } }
         }
     }
 
     /// A new answer is about to stream: drop what is left of the previous one and start clean.
     private func turnStarted() {
+        if mode == .listening && listeningForRoom { finishListening(send: true, why: "a question was sent") }
         if synthesizer.isSpeaking || !pending.isEmpty { stopSpeaking() }
         turnID += 1
         chunker.reset()
@@ -105,38 +300,52 @@ final class VoiceChat: NSObject, ObservableObject {
         queuedCount = 0
         startedCount = 0
         voiceTurn = true
+        spokenOther = false
+        answerMoodSet = false
+        turnBegan = Date()
         handsFree = sentByVoice   // a typed question does not open the microphone afterwards
+        if speakAnswers, caramelChosen, mode == .idle {
+            // The sound output is open before the first words are written.
+            do { try activateSession(); caramel.warm() } catch { EventLog.add("voice: early audio session failed: \(error.localizedDescription)") }
+        }
     }
 
     /// The single mic button action: stop speech (barge-in), finish listening, or start listening.
     func micTapped() {
+        #if SENSORS_ENABLED
+        if faceToFaceHolds || faceToFaceTextOnly {
+            onFaceToFaceMic?()
+            return
+        }
+        #endif
         switch mode {
         case .speaking: EventLog.add("voice: speech stopped by tap"); stopSpeaking(); listenAgainIfHandsFree()
         case .listening: finishListening(send: true, why: "tap")
-        case .idle: Task { await startListening() }
+        case .idle:
+            Task { await startListening() }
         }
     }
 
     // MARK: Listening
 
     private func startListening(auto: Bool = false) async {
-        guard !starting, mode == .idle, chat?.phase == .ready else { return }
+        guard !starting, !faceToFaceHolds, mode == .idle, chat?.phase == .ready else { return }
         starting = true
         defer { starting = false }
 
         guard let recognizer = SpeechCapture.onDeviceRecognizer() else {
             let language = Locale.current.localizedString(forIdentifier: Locale.current.identifier) ?? Locale.current.identifier
-            note("Voice input is unavailable: on-device speech recognition is not installed for \(language). "
+            listenFailed("Voice input is unavailable: on-device speech recognition is not installed for \(language). "
                  + "TensorFold never sends audio to a server. Add the language under Settings > General > Keyboard > Dictation.")
             return
         }
         if let problem = await SpeechCapture.requestPermissions() {
-            note(problem)
+            listenFailed(problem)
             return
         }
         guard mode == .idle, chat?.phase == .ready else { return }
         guard recognizer.isAvailable else {
-            note("Voice input is unavailable right now: the on-device speech recognizer is busy or disabled.")
+            listenFailed("Voice input is unavailable right now: the on-device speech recognizer is busy or disabled.")
             return
         }
 
@@ -156,34 +365,47 @@ final class VoiceChat: NSObject, ObservableObject {
         } catch {
             capture.stop()
             deactivateSessionIfIdle()
-            note("Voice input failed to start: \(error.localizedDescription)")
+            listenFailed("Voice input failed to start: \(error.localizedDescription)")
             EventLog.add("voice: listening failed to start: \(error.localizedDescription)")
             return
         }
-        EventLog.add("voice: listening\(auto ? " (auto)" : ""), recognizer \(recognizer.locale.identifier)")
+        listeningForRoom = roomListen
+        EventLog.add("voice: listening\(auto ? " (auto)" : "")\(listeningForRoom ? " for the room" : ""), recognizer \(recognizer.locale.identifier)")
         voice = SpokenLanguage.best(for: SpokenLanguage.base(recognizer.locale.identifier(.bcp47)))
         noteFallback(recognizer.locale)
         transcript = ""
+        roomHeardText = ""
         mode = .listening
-        armTimer(Self.noSpeechSeconds, id: id, send: false)
+        armTimer(listeningForRoom ? Self.roomNoSpeechSeconds : Self.noSpeechSeconds, id: id, send: false)
     }
+
+    private func listenFailed(_ text: String) {
+        if roomListen { roomListenStopped = true }
+        note(text)
+    }
+
+    /// What this listen has heard so far.
+    private var heardSoFar: String { listeningForRoom ? roomHeardText : transcript }
 
     private func heard(_ text: String, isFinal: Bool, id: Int) {
         guard mode == .listening, id == listenID else { return }
         // The recognizer keeps reporting the same words while the user is silent. Only new words restart the
         // pause timer; otherwise the pause never ends and the question is never sent on its own.
-        let changed = text != transcript
-        transcript = text
+        let changed = text != heardSoFar
+        if listeningForRoom { roomHeardText = text } else { transcript = text }
         if isFinal {
             finishListening(send: true, why: "recognizer final")
         } else if !text.isEmpty, changed {
-            armTimer(Self.silenceSeconds, id: id, send: true)
+            heardAt = Date()
+            // A finished sentence (the recognizer wrote its full stop or question mark) needs a shorter pause.
+            let ended = caramelChosen && text.last.map { ".?!".contains($0) } == true
+            armTimer(ended ? Self.endedSilenceSeconds : Self.silenceSeconds, id: id, send: true)
         }
     }
 
     private func recognitionEnded(_ error: Error?, id: Int) {
         guard mode == .listening, id == listenID else { return }
-        let heardNothing = transcript.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        let heardNothing = heardSoFar.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
         finishListening(send: true, why: "recognizer ended\(error.map { ": \($0.localizedDescription)" } ?? "")")
         if heardNothing, let error {
             note("Voice input stopped: \(error.localizedDescription)")
@@ -202,16 +424,24 @@ final class VoiceChat: NSObject, ObservableObject {
     /// Releases the microphone and the audio session, then (optionally) sends the transcript.
     private func finishListening(send: Bool, why: String) {
         guard mode == .listening else { return }
-        EventLog.add("voice: listening ended (\(why)), send \(send), heard \(transcript.count) chars, chat ready \(chat?.phase == .ready)")
+        EventLog.add("voice: listening ended (\(why)), send \(send), heard \(heardSoFar.count) chars, chat ready \(chat?.phase == .ready)")
         listenID += 1
         silenceTimer?.cancel()
         silenceTimer = nil
         capture.stop()
         mode = .idle
-        deactivateSessionIfIdle()
+        // Kept when the answer is about to be spoken: closing and opening it again costs time.
+        if !(send && caramelChosen && speakAnswers && !listeningForRoom && !heardSoFar.isEmpty) { deactivateSessionIfIdle() }
 
-        let prompt = transcript.trimmingCharacters(in: .whitespacesAndNewlines)
+        let prompt = heardSoFar.trimmingCharacters(in: .whitespacesAndNewlines)
         transcript = ""
+        roomHeardText = ""
+        if listeningForRoom {
+            // Room listening: the words go to the room (RoomTalk checks them for echo and duplicates first).
+            listeningForRoom = false
+            if send, !prompt.isEmpty { onRoomHeard?(prompt) }
+            return
+        }
         // Nothing sent (silence, an empty tap, an interruption): the hands-free conversation ends here.
         guard send, !prompt.isEmpty, let chat, chat.phase == .ready else { handsFree = false; return }
         sentByVoice = true
@@ -269,12 +499,75 @@ final class VoiceChat: NSObject, ObservableObject {
             }
             mode = .speaking
         }
+        queuedCount += 1
+        waiting.append((sentence, false, true))
+        sayWaiting()
+    }
+
+    /// Hands the waiting sentences to their voices, in order: a change of voice waits until the other one is silent.
+    private func sayWaiting() {
+        while let (sentence, group, levels) = waiting.first {
+            let byCaramel = caramelSpeaks(sentence)
+            guard pending.isEmpty || byCaramel == !caramelTokens.isEmpty else { return }
+            waiting.removeFirst()
+            if byCaramel {
+                caramelCount += 1
+                let token = CaramelToken()
+                caramelTokens[caramelCount] = token
+                pending.insert(ObjectIdentifier(token))
+                #if SENSORS_ENABLED
+                if group { faceToFaceUtterances.insert(ObjectIdentifier(token)) }
+                #endif
+                // One mood for the whole answer, from its first sentence: a change between two sentences sounds like
+                // another speaker.
+                if !answerMoodSet { answerMood = mood ?? VoiceMood.guess(sentence, current: .normal); answerMoodSet = true }
+                caramelMoods[caramelCount] = answerMood
+                if !group, queuedCount == 1 {
+                    let line = String(format: "voice: first words ready %.2f s after the question, Caramel \(caramelMale ? "HAL" : "Lobster")", Date().timeIntervalSince(turnBegan))
+                    EventLog.add(line)
+                    if ChatSession.voiceTest { print("TF " + line) }
+                    checkAudible(voiceName: "Caramel")
+                }
+                caramel.say(caramelCount, sentence, male: caramelMale, tone: answerMood.rawValue, levels: levels)
+            } else {
+                if !group { spokenOther = true }
+                sayWithSystemVoice(sentence, group: group, levels: levels)
+            }
+        }
+    }
+
+    private func caramelStarted(_ id: Int) {
+        if let mood = caramelMoods.removeValue(forKey: id) { heardMood = mood }
+        #if SENSORS_ENABLED
+        if caramelTokens[id].map({ faceToFaceUtterances.contains(ObjectIdentifier($0)) }) == true {
+            if mode == .speaking { audible = true }
+            return
+        }
+        #endif
+        startedCount += 1
+        if mode == .speaking { audible = true }
+        guard startedCount == 1 else { return }
+        var line = String(format: "voice: speaking %.2f s after the question was sent", Date().timeIntervalSince(turnBegan))
+        if let heardAt, sentAfterSpeech { line += String(format: ", %.2f s after the last word was heard", Date().timeIntervalSince(heardAt)) }
+        EventLog.add(line)
+        if ChatSession.voiceTest { print("TF " + line) }
+    }
+
+    private func sayWithSystemVoice(_ sentence: String, group: Bool, levels: Bool) {
         let utterance = AVSpeechUtterance(string: sentence)
         utterance.voice = spokenLanguage.voice(for: sentence, fallback: voice)
         utterance.pitchMultiplier = 1.08   // a touch brighter than the flat default
+        if CaramelVoice.muted { utterance.volume = 0 }
         pending.insert(ObjectIdentifier(utterance))
+        #if SENSORS_ENABLED
+        if group {
+            faceToFaceUtterances.insert(ObjectIdentifier(utterance))
+            if levels { spokenLevels.prepare(utterance, id: ObjectIdentifier(utterance)) }
+            synthesizer.speak(utterance)
+            return
+        }
+        #endif
         synthesizer.speak(utterance)
-        queuedCount += 1
         if ChatSession.voiceTest {
             let session = AVAudioSession.sharedInstance()
             let route = session.currentRoute.outputs.map(\.portName).joined(separator: ", ")
@@ -308,32 +601,179 @@ final class VoiceChat: NSObject, ObservableObject {
     func stopSpeaking() {
         bargedIn = true
         pending.removeAll()
+        waiting.removeAll()
+        if !caramelTokens.isEmpty {
+            caramelTokens.removeAll()
+            caramelMoods.removeAll()
+            caramel.stop()
+        }
         if synthesizer.isSpeaking { synthesizer.stopSpeaking(at: .immediate) }
         if mode == .speaking { mode = .idle }
+        #if SENSORS_ENABLED
+        faceToFaceUtterances.removeAll()
+        spokenLevels.stop()
+        faceToFaceFinished()
+        #endif
         deactivateSessionIfIdle()
     }
 
     private func utteranceEnded(_ id: ObjectIdentifier) {
         pending.remove(id)
+        lastSpeechEnd = Date()
+        sayWaiting()
+        if pending.isEmpty, !answerDone { audible = false }   // said all there is so far: the face thinks again
         finishSpeakingIfDrained()
+        #if SENSORS_ENABLED
+        spokenLevels.ended(id)
+        if faceToFaceUtterances.remove(id) != nil, faceToFaceUtterances.isEmpty, !waiting.contains(where: \.group) { faceToFaceFinished() }
+        #endif
     }
 
+    #if SENSORS_ENABLED
+    // MARK: Face to face
+
+    /// Speaks one of Face to face's lines in this phone's own voice (Speak answers does not apply: the conversation
+    /// is spoken). `done` runs once, when the last sentence has finished or speech was stopped.
+    /// `levelsFromVoice`: the microphone does not hear this phone's voice, so the face moves with the voice itself.
+    func speakFaceToFace(_ text: String, levelsFromVoice: Bool = false, done: @escaping () -> Void) {
+        var cleaner = SentenceChunker()
+        var sentences = cleaner.push(text)
+        if let rest = cleaner.flush() { sentences.append(rest) }
+        faceToFaceFinished()
+        guard !sentences.isEmpty else { done(); return }
+        if mode == .listening { finishListening(send: false, why: "face to face speaks") }
+        if mode != .speaking {
+            do {
+                try activateSession()
+            } catch {
+                EventLog.add("voice: audio session failed for face to face: \(error.localizedDescription)")
+                done()
+                return
+            }
+            mode = .speaking
+        }
+        faceToFaceDone = done
+        answerMoodSet = false
+        waiting += sentences.map { ($0, true, levelsFromVoice) }
+        sayWaiting()
+    }
+
+    private func faceToFaceFinished() {
+        guard let done = faceToFaceDone else { return }
+        faceToFaceDone = nil
+        done()
+    }
+    #endif
+
     private func finishSpeakingIfDrained() {
-        if mode == .speaking, answerDone, pending.isEmpty { mode = .idle }
+        if mode == .speaking, answerDone, pending.isEmpty {
+            if caramel.gaps > 0.05 {
+                let line = String(format: "caramel: %.2f s of silence inside the answer, the next words came late", caramel.gaps)
+                EventLog.add(line)
+                if ChatSession.voiceTest { print("TF " + line) }
+            }
+            mode = .idle
+        }
         deactivateSessionIfIdle()
         listenAgainIfHandsFree()
+    }
+
+    // MARK: Room talk
+
+    /// Another phone's message is arriving: it is probably being spoken now, so the microphone stays closed for
+    /// about as long as that takes (RoomSpeech.estimatedSpeechSeconds, counted from now). What this phone heard so
+    /// far goes to the room (RoomTalk drops it if it is an echo of that message).
+    func muteMic(for seconds: Double) {
+        let until = Date().addingTimeInterval(seconds)
+        if until > micMutedUntil { micMutedUntil = until }
+        if mode == .listening && listeningForRoom { finishListening(send: true, why: "another phone speaks") }
+    }
+
+    /// Reads someone else's room message aloud, in a voice picked by its author (`key`) that is not this phone's own.
+    func speakRoom(_ text: String, key: String) {
+        let own = (spokenLanguage.chosen ?? voice ?? SpokenLanguage.best(for: SpokenLanguage.base(Locale.current.identifier)))?.identifier
+        let code = SpokenLanguage.detect(text) ?? SpokenLanguage.base(Locale.current.identifier)
+        var list = SpokenLanguage.choices(for: code).filter { $0.identifier != own }
+        if list.isEmpty && SpokenLanguage.base(code) != "en" {
+            list = SpokenLanguage.choices(for: "en").filter { $0.identifier != own }
+        }
+        let pick = list.isEmpty ? nil : list[RoomVoice.stableIndex(key: key, count: list.count)]
+        roomSay(text, voice: pick, ownVoice: false, pitch: RoomVoice.pitch(key: key))
+    }
+
+    /// Reads this phone's own room reply aloud, in its own voice (after it was posted).
+    func speakOwnRoomReply(_ text: String) {
+        roomSay(text, voice: nil, ownVoice: true, pitch: 1.08)
+    }
+
+    private func roomSay(_ text: String, voice pick: AVSpeechSynthesisVoice?, ownVoice: Bool, pitch: Float) {
+        var cleaner = SentenceChunker()
+        var sentences = cleaner.push(text)
+        if let rest = cleaner.flush() { sentences.append(rest) }
+        guard !sentences.isEmpty else { return }
+        if mode == .listening {
+            // A question the user is asking this phone itself is not cut off; room listening gives way.
+            guard listeningForRoom else { return }
+            finishListening(send: true, why: "room speech")
+        }
+        if mode != .speaking {
+            do {
+                try activateSession()
+            } catch {
+                EventLog.add("voice: audio session failed for room speech: \(error.localizedDescription)")
+                return
+            }
+            mode = .speaking
+        }
+        for sentence in sentences {
+            let utterance = AVSpeechUtterance(string: sentence)
+            utterance.voice = ownVoice ? spokenLanguage.voice(for: sentence, fallback: voice) : pick
+            utterance.pitchMultiplier = pitch
+            pending.insert(ObjectIdentifier(utterance))
+            synthesizer.speak(utterance)
+        }
+    }
+
+    private func startRoomTicker() {
+        roomTicker?.cancel()
+        roomListenStopped = false
+        roomTicker = Task { [weak self] in
+            while !Task.isCancelled {
+                guard let self else { return }
+                self.roomTick()
+                try? await Task.sleep(for: .milliseconds(400))
+            }
+        }
+    }
+
+    /// Opens the microphone for the room when nothing is in the way, and closes it when the model starts writing
+    /// (the microphone is never open while the model generates).
+    private func roomTick() {
+        guard roomListen else { return }
+        if mode == .listening, listeningForRoom, chat?.phase != .ready {
+            finishListening(send: true, why: "model busy")
+            return
+        }
+        let now = Date()
+        guard !roomListenStopped, !starting, mode == .idle, pending.isEmpty, !synthesizer.isSpeaking, answerDone,
+              chat?.phase == .ready, now >= micMutedUntil,
+              now.timeIntervalSince(lastSpeechEnd) >= Self.roomResumeAfterSpeech else { return }
+        Task { await startListening(auto: true) }
     }
 
     // MARK: Audio session
 
     private func activateSession() throws {
         let session = AVAudioSession.sharedInstance()
+        // Face to face set the session up for its engine already; changing it now would restart that engine.
+        if faceToFaceHolds { try session.setActive(true); return }
         try session.setCategory(.playAndRecord, mode: .default, options: [.defaultToSpeaker, .allowBluetoothA2DP, .duckOthers])
         try session.setActive(true)
     }
 
     private func deactivateSessionIfIdle() {
-        guard mode == .idle, pending.isEmpty, !synthesizer.isSpeaking else { return }
+        guard !faceToFaceHolds, mode == .idle, pending.isEmpty, !synthesizer.isSpeaking else { return }
+        caramel.rest()
         try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
     }
 
@@ -373,8 +813,13 @@ final class VoiceChat: NSObject, ObservableObject {
 
 extension VoiceChat: AVSpeechSynthesizerDelegate {
     nonisolated func speechSynthesizer(_ synthesizer: AVSpeechSynthesizer, didStart utterance: AVSpeechUtterance) {
+        let id = ObjectIdentifier(utterance)
         Task { @MainActor in
+            #if SENSORS_ENABLED
+            self.spokenLevels.began(id)
+            #endif
             self.startedCount += 1
+            if self.mode == .speaking { self.audible = true }
             if self.startedCount == 1 { EventLog.add("voice: speaking started") }
             if ChatSession.voiceTest { print("TF voice started \(self.startedCount)") }
         }
@@ -400,14 +845,16 @@ struct VoiceMicButton: View {
     let canListen: Bool
 
     var body: some View {
-        let active = voice.mode != .idle
+        let faceToFace = voice.mode == .idle && voice.faceToFaceListening
+        let active = voice.mode != .idle || faceToFace
+        let muted = self.muted
         Button { voice.micTapped() } label: {
             Image(systemName: icon)
                 .font(.system(size: 19, weight: .semibold))
                 .foregroundStyle(active ? .white : (canListen ? TFTheme.lavender : TFTheme.textDim))
                 .frame(width: 44, height: 44)
                 .background {
-                    if voice.mode == .listening {
+                    if voice.mode == .listening || faceToFace {
                         Circle().fill(TFTheme.hotpink)
                     } else if voice.mode == .speaking {
                         Circle().fill(TFTheme.deepMagenta)
@@ -417,13 +864,21 @@ struct VoiceMicButton: View {
                 }
                 .shadow(color: active ? TFTheme.magenta.opacity(0.45) : .clear, radius: 6)
         }
-        .disabled(!active && !canListen)
+        .disabled(!active && !canListen && !muted)
         .accessibilityLabel(label)
+    }
+
+    private var muted: Bool {
+        #if SENSORS_ENABLED
+        return voice.faceToFaceTextOnly
+        #else
+        return false
+        #endif
     }
 
     private var icon: String {
         switch voice.mode {
-        case .idle: return "mic.fill"
+        case .idle: return voice.faceToFaceListening ? "waveform" : muted ? "mic.slash.fill" : "mic.fill"
         case .listening: return "waveform"
         case .speaking: return "speaker.slash.fill"
         }
@@ -431,7 +886,7 @@ struct VoiceMicButton: View {
 
     private var label: String {
         switch voice.mode {
-        case .idle: return "Talk"
+        case .idle: return voice.faceToFaceListening ? "Stop listening" : muted ? "Listen again" : "Talk"
         case .listening: return "Stop listening and send"
         case .speaking: return "Stop speaking"
         }

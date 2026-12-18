@@ -1,0 +1,900 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>LocalFrontier stage</title>
+<!--
+  Chat animations for LocalFrontier (iPhone and Android show this same page in their Canvas view, offline).
+  The app drives it with:
+    stage.set('idle' | 'listening' | 'thinking' | 'speaking')
+    stage.avatar('hal' | 'lobster')
+    stage.color('#ff1a1a')            HAL's eye color (ThinkOff colors; red by default)
+    stage.lobsterColor('#ff8800')     the lobster's color (orange by default: its own shades, turned to that hue)
+    stage.code(text)                  the code the model is writing so far (whole text each time)
+    stage.layout('folded' | 'half' | 'open')
+    stage.showCode(true | false)      the code window on or off ("have toggle for the text on top")
+    stage.full(true | false, side)    the whole screen. Half: the face on one half, the chat on the other (side: the hinge
+                                      is upright). Folded: a double tap changes between the face alone and those halves.
+                                      Open: a double tap shows or hides a small chat under the face
+    stage.talk([{ who, text, me }])   the talk's last lines, oldest first
+    stage.level(0..1)                 optional: loudness of the voice/mic now (-1 when unavailable)
+    stage.levels([..], ms)            optional: loudness of this phone's own voice as its microphone hears it, one value
+                                      per `ms`, any scale: the face moves with the sound itself
+    stage.mood('calm' | 'excited' | 'curious' | 'serious' | 'happy')
+    stage.environment({ weather, time, light, altitudeM, moving, speedKmh, info })
+                                      optional: lobster adaptive environment dressing, props, and info bubble
+                                      (all outside #lobster so hue-rotate never tints props or scenery)
+    stage.toggleInfo(force?)          toggle (or explicitly show/hide) the environment info bubble
+  The same can be given at load:
+    stage.html?avatar=lobster&state=speaking&mood=curious&weather=snow&time=night&info=Helsinki%0A1012+hPa&showInfo=1
+  HAL stays minimal; the ClawWatch orange lobster gets expressive speech/tone motion and adaptive environment dressing.
+-->
+<style>
+  :root { --eye: #ff1a1a; --bg: #08080c; --surface: #15151e; --text: #d2d0dc; --muted: #9894a8; --magenta: #ff00ff; }
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  html, body { height: 100%; background: var(--bg); color: var(--text); overflow: hidden;
+    font: 15px -apple-system, system-ui, "Roboto", sans-serif; -webkit-user-select: none; user-select: none; }
+  #root { position: fixed; inset: 0; display: grid; grid-template-rows: 1fr; padding: env(safe-area-inset-top) env(safe-area-inset-right) env(safe-area-inset-bottom) env(safe-area-inset-left); }
+  #face { position: relative; display: flex; align-items: center; justify-content: center; min-height: 0; overflow: hidden; }
+  #avatarStack { position: relative; z-index: 2; width: min(78vmin, 92%); height: min(78vmin, 92%); display: flex; align-items: center; justify-content: center; }
+  #avatarStack svg { position: absolute; inset: 0; width: 100%; height: 100%; }
+  #lobsterProps { pointer-events: none; z-index: 3; display: none; }
+  body.av-lobster #lobsterProps { display: block; }
+  #envBg, #envFg { position: absolute; inset: 0; width: 100%; height: 100%; pointer-events: none; display: none; }
+  #envBg { z-index: 1; }
+  #envFg { z-index: 4; }
+  body.av-lobster #envBg, body.av-lobster #envFg { display: block; }
+  #envBubble {
+    position: absolute; z-index: 5; top: max(12px, env(safe-area-inset-top)); left: 12px;
+    max-width: min(64vw, 240px); padding: 8px 11px; border-radius: 12px;
+    background: rgba(18, 18, 28, 0.84); border: 1px solid rgba(255, 255, 255, 0.14);
+    box-shadow: 0 6px 20px rgba(0, 0, 0, 0.45); backdrop-filter: blur(8px); -webkit-backdrop-filter: blur(8px);
+    color: #e9e7f3; font: 12px/1.45 -apple-system, system-ui, "Roboto", sans-serif;
+    white-space: pre-line; pointer-events: none;
+    opacity: 0; transform: translateY(-6px) scale(0.97); transition: opacity .22s ease, transform .22s ease;
+    display: none;
+  }
+  body.av-lobster #envBubble.has-info { display: block; }
+  body.av-lobster #envBubble.has-info.visible { opacity: 1; transform: translateY(0) scale(1); }
+  #label { position: absolute; z-index: 5; bottom: 4%; left: 0; right: 0; text-align: center; font-size: 13px; letter-spacing: .18em;
+    text-transform: uppercase; color: var(--muted); opacity: .8; }
+  #code { position: relative; z-index: 6; display: none; min-height: 0; overflow: auto; background: var(--surface); border-radius: 14px;
+    font: 12.5px/1.45 ui-monospace, "SF Mono", Menlo, "Roboto Mono", monospace; white-space: pre-wrap; word-break: break-word;
+    padding: 12px 14px; color: #e6e3f0; -webkit-user-select: text; user-select: text; }
+  #code:empty::before { content: "Code appears here while it is written."; color: var(--muted); font-family: -apple-system, system-ui, sans-serif; }
+  #code .caret { display: inline-block; width: .55em; height: 1.1em; vertical-align: text-bottom; background: var(--magenta); animation: blink 1s steps(1) infinite; }
+  @keyframes blink { 50% { opacity: 0; } }
+
+  /* Folded: the face only. */
+  body.folded #code { display: none; }
+  body.nocode #code { display: none !important; }
+  /* Half folded: the face on the upper half, the code on the lower half. */
+  body.half #root { grid-template-rows: 1fr 1fr; gap: 10px; padding-left: 10px; padding-right: 10px; padding-bottom: max(10px, env(safe-area-inset-bottom)); }
+  body.half #code { display: block; }
+  body.half #avatarStack { width: min(80%, 42vh); height: min(80%, 42vh); }
+  /* Unfolded: the face, with the code in a small window on top. */
+  body.open #code { display: block; position: fixed; top: calc(env(safe-area-inset-top) + 12px); right: 12px;
+    width: min(46vw, 420px); height: min(34vh, 320px); opacity: .94; box-shadow: 0 8px 30px rgba(0,0,0,.6);
+    border: 1px solid rgba(255,0,255,.25); }
+  /* The whole eye shows (16 Dec 2026): with the code window on, the face sits below it, smaller. */
+  body.open #code:empty { display: none; }
+  body.open:not(.nocode):has(#code:not(:empty)) #face { padding-top: calc(min(34vh, 320px) + 20px); }
+  body.open:not(.nocode):has(#code:not(:empty)) #avatarStack { width: min(78vmin, 92%, calc(100vh - min(34vh, 320px) - 44px));
+    height: min(78vmin, 92%, calc(100vh - min(34vh, 320px) - 44px)); }
+  /* Half folded with the code window off: the face alone, full size. */
+  body.half.nocode #root { grid-template-rows: 1fr; }
+  body.half.nocode #avatarStack { width: min(78vmin, 92%); height: min(78vmin, 92%); }
+
+  /* Full screen (16 Dec 2026). Half open: the chat on the half the face leaves free. Closed: a double tap changes
+     between the face alone and the same two halves. Open: a double tap shows or hides a small chat under the face. */
+  #talk { display: none; }
+  body.full #label { display: none; }
+  body.full.split #root, body.full.split.nocode #root { grid-template-rows: 1fr 1fr; grid-template-columns: 1fr; gap: 0; padding: 0; }
+  body.full.split #avatarStack, body.full.split.nocode #avatarStack { width: min(88%, 44vh); height: min(88%, 44vh); }
+  body.full.split.side #root, body.full.split.side.nocode #root { grid-template-rows: 1fr; grid-template-columns: 1fr 1fr; }
+  body.full.split.side #avatarStack, body.full.split.side.nocode #avatarStack { width: min(44vw, 88vh); height: min(44vw, 88vh); }
+  body.full.split #talk, body.full.small #talk { position: absolute; z-index: 7; display: flex; flex-direction: column;
+    justify-content: flex-end; gap: 10px; overflow: hidden; }
+  /* 78px at the bottom: the app's Talk button. */
+  body.full.split #talk { left: 5%; right: 5%; top: 51%; bottom: 78px; }
+  body.full.split.side #talk { left: 52%; right: 3%; top: 6%; bottom: 78px; justify-content: center; }
+  body.full.small #root { padding: 0 0 calc(25vh + 78px); }
+  body.full.small #avatarStack { width: min(60vh, 88vw); height: min(60vh, 88vw); }
+  body.full.small #talk { left: 12%; right: 12%; height: 24vh; bottom: 78px; gap: 7px; }
+  #talk div { flex: none; align-self: flex-start; max-width: 82%; padding: 9px 14px; border-radius: 16px 16px 16px 4px;
+    background: #1d1d29; color: #e9e7f3; font-size: clamp(15px, 2.2vmin, 20px); line-height: 1.38; }
+  body.full.small #talk div { padding: 6px 11px; font-size: 13px; line-height: 1.32; }
+  #talk div.me { align-self: flex-end; border-radius: 16px 16px 4px 16px; background: #2a1f33; border: 1px solid var(--eye); }
+  body.av-lobster #talk div.me { border-color: #ff8800; }
+  #talk div.person { background: #2f2f3d; }
+  #talk b { display: block; font-size: 12px; font-weight: 600; color: var(--muted); margin-bottom: 2px; }
+  body.full.small #talk b { display: inline; margin-right: 6px; }
+  #talk:empty::before { content: "Say something, and the talk shows here."; color: var(--muted); align-self: center; margin: auto; }
+
+  /* HAL (kept minimal by design) */
+  #hal .core { transition: opacity .25s; }
+  #hal .iris { transition: opacity .2s; }
+  #hal .voice-ring { fill: none; stroke: var(--eye); opacity: 0; transition: opacity .2s; }
+  #hal .glow { transform-box: view-box; transform-origin: 100px 100px; }
+  body.s-idle #hal .glow { animation: breathe 4s ease-in-out infinite; }
+  body.s-listening #hal .glow { animation: listen 1.4s ease-in-out infinite; }
+  body.s-thinking #hal .glow { animation: think 1.1s ease-in-out infinite; }
+  body.s-speaking #hal .core, body.s-speaking #hal .iris, body.s-speaking #hal .voice-ring { transition: none; }
+  body.s-thinking #hal .scan { opacity: 1; }
+  #hal .scan { opacity: 0; transition: opacity .3s; transform-box: view-box; transform-origin: 100px 100px; animation: spin 2.4s linear infinite; }
+  @keyframes breathe { 0%,100% { opacity: .55; transform: scale(.96); } 50% { opacity: .8; transform: scale(1); } }
+  @keyframes listen { 0%,100% { opacity: .9; transform: scale(1); } 50% { opacity: 1; transform: scale(1.04); } }
+  @keyframes think { 0%,100% { opacity: .5; } 50% { opacity: .95; } }
+  @keyframes spin { to { transform: rotate(360deg); } }
+
+  /* Orange lobster (ClawWatch): expressive JS-driven speech/tone/mood rig + thinking dots. */
+  #lobster g, #lobsterProps g { transform-box: view-box; }
+  #head_group, #props_head_group { transform-origin: 100px 105px; }
+  #antenna_left { transform-origin: 83px 55px; }
+  #antenna_right { transform-origin: 117px 55px; }
+  #left_claw { transform-origin: 64px 96px; }
+  #right_claw { transform-origin: 136px 96px; }
+  #tail_group { transform-origin: 100px 158px; }
+  #lid_l { transform-origin: 86px 55px; }
+  #lid_r { transform-origin: 114px 55px; }
+  #brow_l { transform-origin: 86px 53px; }
+  #brow_r { transform-origin: 114px 53px; }
+  #think_dots { opacity: 0; transition: opacity .25s; }
+  body.s-thinking #think_dots { opacity: 1; }
+  #think_dots circle { transform-box: fill-box; transform-origin: center; }
+  body.s-thinking #think_dots circle { animation: dot-bounce 1.2s ease-in-out infinite; }
+  body.s-thinking #think_dots circle:nth-child(2) { animation-delay: .18s; }
+  body.s-thinking #think_dots circle:nth-child(3) { animation-delay: .36s; }
+  @keyframes dot-bounce { 0%,80%,100% { opacity: .35; transform: translateY(0) scale(.85); } 40% { opacity: 1; transform: translateY(-4px) scale(1.15); } }
+  .prop { display: none; }
+  .prop.on { display: inline; }
+  @media (prefers-reduced-motion: reduce) { * { animation-duration: 0s !important; animation-iteration-count: 1 !important; } }
+</style>
+</head>
+<body class="folded s-idle av-hal">
+<div id="root">
+  <div id="face">
+    <canvas id="envBg" aria-hidden="true"></canvas>
+
+    <div id="avatarStack">
+      <svg id="hal" viewBox="0 0 200 200" aria-label="HAL eye">
+        <defs>
+          <radialGradient id="rim" cx="50%" cy="50%" r="50%">
+            <stop offset="78%" stop-color="#2b2b33"/><stop offset="88%" stop-color="#9a9aa6"/>
+            <stop offset="93%" stop-color="#e9e9f0"/><stop offset="100%" stop-color="#55555f"/>
+          </radialGradient>
+          <radialGradient id="lens" cx="50%" cy="50%" r="50%">
+            <stop offset="0%" stop-color="#1a0606"/><stop offset="70%" stop-color="#050506"/><stop offset="100%" stop-color="#000"/>
+          </radialGradient>
+          <radialGradient id="glowGrad" cx="50%" cy="50%" r="50%">
+            <stop offset="0%" stop-color="#fff6d8"/><stop offset="9%" stop-color="#ffe07a"/>
+            <stop offset="22%" class="eyeStop" stop-color="var(--eye)"/>
+            <stop offset="60%" class="eyeStop" stop-color="var(--eye)" stop-opacity=".35"/>
+            <stop offset="100%" class="eyeStop" stop-color="var(--eye)" stop-opacity="0"/>
+          </radialGradient>
+          <radialGradient id="irisGrad" cx="50%" cy="50%" r="50%">
+            <stop offset="0%" stop-color="#fffdf2"/>
+            <stop offset="38%" stop-color="#ffe07a" stop-opacity=".9"/>
+            <stop offset="75%" stop-color="var(--eye)" stop-opacity=".45"/>
+            <stop offset="100%" stop-color="var(--eye)" stop-opacity="0"/>
+          </radialGradient>
+          <linearGradient id="sheen" x1="0" y1="0" x2="0" y2="1">
+            <stop offset="0%" stop-color="#fff" stop-opacity=".22"/><stop offset="60%" stop-color="#fff" stop-opacity="0"/>
+          </linearGradient>
+        </defs>
+        <circle cx="100" cy="100" r="96" fill="url(#rim)"/>
+        <circle cx="100" cy="100" r="80" fill="url(#lens)"/>
+        <g class="glow">
+          <circle class="core" id="halCore" cx="100" cy="100" r="62" fill="url(#glowGrad)"/>
+          <circle class="voice-ring" id="halRing1" cx="100" cy="100" r="34" stroke-width="1.6"/>
+          <circle class="voice-ring" id="halRing2" cx="100" cy="100" r="52" stroke-width="1"/>
+          <circle class="iris" id="halIris" cx="100" cy="100" r="14" fill="url(#irisGrad)" opacity=".55"/>
+        </g>
+        <g class="scan"><path d="M100,40 A60,60 0 0,1 160,100" stroke="var(--eye)" stroke-width="2" stroke-linecap="round" fill="none" opacity=".7"/></g>
+        <ellipse cx="100" cy="62" rx="52" ry="26" fill="url(#sheen)"/>
+      </svg>
+
+      <svg id="lobster" viewBox="0 0 200 200" aria-label="Orange lobster" style="display:none">
+        <g id="think_dots" aria-hidden="true">
+          <circle cx="87" cy="12" r="3.6" fill="#FFD079"/>
+          <circle cx="100" cy="10" r="3.6" fill="#FFB347"/>
+          <circle cx="113" cy="12" r="3.6" fill="#FF8B1F"/>
+        </g>
+        <g id="head_group">
+          <ellipse cx="100" cy="105" rx="42" ry="58" fill="#1A0C03" fill-opacity=".45"/>
+          <g id="antenna_left" fill="none" stroke-linecap="round">
+            <path stroke="#FF8B1F" stroke-width="4" d="M83,55 C74,40 73,27 84,23 C95,20 101,31 98,42"/>
+            <path stroke="#FFB347" stroke-width="3" d="M83,33 C74,30 71,36 74,42"/>
+          </g>
+          <g id="antenna_right" fill="none" stroke-linecap="round">
+            <path stroke="#FF8B1F" stroke-width="4" d="M117,55 C126,40 127,27 116,23 C105,20 99,31 102,42"/>
+            <path stroke="#FFB347" stroke-width="3" d="M117,33 C126,30 129,36 126,42"/>
+          </g>
+          <g id="left_claw">
+            <path fill="#C95A07" d="M58,96 C48,101 46,114 51,123 C56,132 67,136 74,130 C80,124 80,112 74,103 C70,97 64,95 58,96 Z"/>
+            <path fill="#F28C1B" d="M42,78 C29,72 25,58 31,46 C40,32 59,36 66,50 C71,60 67,72 57,78 C62,86 60,97 49,102 C38,108 25,101 23,90 C21,81 29,76 42,78 Z"/>
+            <path fill="#FFC562" fill-opacity=".35" d="M35,48 C42,40 54,41 59,52 C55,46 47,45 39,49 Z"/>
+          </g>
+          <g id="right_claw">
+            <path fill="#C95A07" d="M142,96 C152,101 154,114 149,123 C144,132 133,136 126,130 C120,124 120,112 126,103 C130,97 136,95 142,96 Z"/>
+            <path fill="#F28C1B" d="M158,78 C171,72 175,58 169,46 C160,32 141,36 134,50 C129,60 133,72 143,78 C138,86 140,97 151,102 C162,108 175,101 177,90 C179,81 171,76 158,78 Z"/>
+            <path fill="#FFC562" fill-opacity=".35" d="M165,48 C158,40 146,41 141,52 C145,46 153,45 161,49 Z"/>
+          </g>
+          <ellipse cx="100" cy="70" rx="26" ry="24" fill="#FF8E16"/>
+          <ellipse cx="100" cy="65" rx="18" ry="12" fill="#FFD079" fill-opacity=".22"/>
+          <ellipse cx="100" cy="110" rx="22" ry="34" fill="#E16A08"/>
+          <ellipse cx="100" cy="135" rx="18" ry="12" fill="#B94E07"/>
+          <ellipse cx="100" cy="148" rx="16" ry="10" fill="#D85C07"/>
+          <ellipse cx="100" cy="160" rx="14" ry="9" fill="#F07C11"/>
+          <g fill="none" stroke="#A44305" stroke-width="5" stroke-linecap="round">
+            <path d="M80,115 C69,120 63,127 60,138"/><path d="M84,129 C74,134 69,143 67,152"/><path d="M88,142 C80,147 76,156 75,165"/>
+            <path d="M120,115 C131,120 137,127 140,138"/><path d="M116,129 C126,134 131,143 133,152"/><path d="M112,142 C120,147 124,156 125,165"/>
+          </g>
+          <g id="tail_group">
+            <path fill="#F38615" d="M100,170 L88,186 L98,192 L100,186 L102,192 L112,186 Z"/>
+            <path fill="#FFD079" fill-opacity=".22" d="M100,171 L92,183 L100,180 L108,183 Z"/>
+          </g>
+          <g id="eyes">
+            <ellipse cx="86" cy="66" rx="9" ry="11" fill="#FFF8EE"/>
+            <g id="pupil_l">
+              <ellipse cx="88" cy="67" rx="4" ry="6" fill="#7A3410"/>
+              <circle cx="90" cy="63" r="1.6" fill="#fff"/>
+            </g>
+            <ellipse id="lid_l" cx="86" cy="66" rx="9.4" ry="11.4" fill="#FF8E16" opacity="0"/>
+            <ellipse cx="114" cy="66" rx="9" ry="11" fill="#FFF8EE"/>
+            <g id="pupil_r">
+              <ellipse cx="112" cy="67" rx="4" ry="6" fill="#7A3410"/>
+              <circle cx="114" cy="63" r="1.6" fill="#fff"/>
+            </g>
+            <ellipse id="lid_r" cx="114" cy="66" rx="9.4" ry="11.4" fill="#FF8E16" opacity="0"/>
+            <path id="brow_l" fill="none" stroke="#9B3D05" stroke-width="2.4" stroke-linecap="round" d="M78,53 Q86,51 94,53" opacity="0"/>
+            <path id="brow_r" fill="none" stroke="#9B3D05" stroke-width="2.4" stroke-linecap="round" d="M106,53 Q114,51 122,53" opacity="0"/>
+          </g>
+          <g id="mouth">
+            <path id="mouth_open" fill="#5C2004" stroke="#8A3B07" stroke-width="2.6" stroke-linejoin="round" d="M91,84 Q100,84 109,84 Q100,84 91,84 Z" opacity="0"/>
+            <path id="mouth_line" fill="none" stroke="#8A3B07" stroke-width="4" stroke-linecap="round" d="M90,84 Q100,90 110,84"/>
+          </g>
+        </g>
+      </svg>
+
+      <!-- Adaptive clothes & props in a sibling SVG outside #lobster so stage.lobsterColor hue-rotate never tints them -->
+      <svg id="lobsterProps" viewBox="0 0 200 200" aria-hidden="true">
+        <defs>
+          <radialGradient id="lampHalo" cx="50%" cy="50%" r="50%">
+            <stop offset="0%" stop-color="#ffe999" stop-opacity=".85"/>
+            <stop offset="45%" stop-color="#ffb830" stop-opacity=".32"/>
+            <stop offset="100%" stop-color="#ffb830" stop-opacity="0"/>
+          </radialGradient>
+        </defs>
+        <g id="props_head_group">
+          <!-- Umbrella (weather === 'rain', only with Web search on) -->
+          <g id="prop_umbrella" class="prop">
+            <path fill="#2d7dd2" stroke="#1b5494" stroke-width="1.6" d="M58,34 C65,12 135,12 142,34 Q128,28 114,34 Q100,28 86,34 Q72,28 58,34 Z"/>
+            <path fill="#5ea4eb" fill-opacity=".35" d="M76,20 C88,15 104,15 112,20 C100,19 88,20 76,20 Z"/>
+            <line x1="100" y1="30" x2="100" y2="50" stroke="#c8d2e0" stroke-width="2" stroke-linecap="round"/>
+          </g>
+
+          <!-- Nightcap (time === 'night', unless climbing helmet is active) -->
+          <g id="prop_nightcap" class="prop">
+            <path fill="#23396d" stroke="#16254a" stroke-width="1.5" d="M78,51 C82,30 105,24 126,38 C117,39 114,44 120,51 Z"/>
+            <rect x="75" y="48" width="48" height="7" rx="3.5" fill="#f0f2f8"/>
+            <circle cx="128" cy="40" r="4.8" fill="#f5f7fc"/>
+          </g>
+
+          <!-- Climbing helmet (altitudeM >= 800) -->
+          <g id="prop_helmet" class="prop">
+            <path fill="#f4d03f" stroke="#b7950b" stroke-width="1.6" d="M74,54 C76,34 124,34 126,54 Z"/>
+            <path fill="#fff8d6" fill-opacity=".45" d="M84,42 C94,37 108,37 116,42 C106,40 94,40 84,42 Z"/>
+            <rect x="73" y="51" width="54" height="4" rx="2" fill="#2c3e50"/>
+            <rect x="94" y="47" width="12" height="7" rx="2" fill="#ecf0f1" stroke="#2c3e50" stroke-width="1.2"/>
+            <circle cx="100" cy="50.5" r="2.2" fill="#76d7ea"/>
+          </g>
+
+          <!-- Sunglasses (light === 'daylight' || light === 'sunlight') -->
+          <g id="prop_sunglasses" class="prop">
+            <rect x="75" y="59" width="21" height="13" rx="5" fill="#161922" stroke="#394054" stroke-width="1.6"/>
+            <rect x="104" y="59" width="21" height="13" rx="5" fill="#161922" stroke="#394054" stroke-width="1.6"/>
+            <line x1="96" y1="64" x2="104" y2="64" stroke="#394054" stroke-width="2.2"/>
+            <path stroke="#ffffff" stroke-opacity=".45" stroke-width="1.8" stroke-linecap="round" d="M79,63 L85,63 M108,63 L114,63"/>
+          </g>
+
+          <!-- Cozy scarf (weather === 'snow', only with Web search on) -->
+          <g id="prop_scarf" class="prop">
+            <path fill="#d63031" stroke="#961c1c" stroke-width="1.4" d="M76,88 Q100,97 124,88 L122,98 Q100,106 78,98 Z"/>
+            <path fill="#f5f6fa" fill-opacity=".85" d="M86,92 L91,93.5 L90,101 L85,99.5 Z M109,93.5 L114,92 L115,99.5 L110,101 Z"/>
+            <path fill="#d63031" stroke="#961c1c" stroke-width="1.4" d="M111,96 L121,95 L125,116 L114,117 Z"/>
+            <line x1="115" y1="116" x2="115" y2="120" stroke="#f5f6fa" stroke-width="1.6" stroke-linecap="round"/>
+            <line x1="119" y1="116" x2="120" y2="120" stroke="#f5f6fa" stroke-width="1.6" stroke-linecap="round"/>
+            <line x1="123" y1="116" x2="124" y2="120" stroke="#f5f6fa" stroke-width="1.6" stroke-linecap="round"/>
+          </g>
+
+          <!-- Warm lantern / lamp (light === 'dark') -->
+          <g id="prop_lamp" class="prop">
+            <circle cx="163" cy="116" r="24" fill="url(#lampHalo)"/>
+            <path fill="none" stroke="#c8a86b" stroke-width="1.8" d="M159,106 C159,101 167,101 167,106"/>
+            <rect x="157" y="106" width="12" height="16" rx="3" fill="#ffdf7a" stroke="#7d5a2b" stroke-width="1.6"/>
+            <rect x="156" y="105" width="14" height="3" rx="1.2" fill="#5c4020"/>
+            <rect x="156" y="121" width="14" height="3" rx="1.2" fill="#5c4020"/>
+          </g>
+
+          <!-- Running shoes (moving === true on foot) -->
+          <g id="prop_shoes" class="prop">
+            <path fill="#e74c3c" stroke="#fff" stroke-width="1.2" d="M62,163 C62,158 72,158 75,163 L76,168 L60,168 Z"/>
+            <line x1="60" y1="168" x2="76" y2="168" stroke="#f5f6fa" stroke-width="2.4" stroke-linecap="round"/>
+            <path fill="#e74c3c" stroke="#fff" stroke-width="1.2" d="M125,163 C128,158 138,158 138,163 L140,168 L124,168 Z"/>
+            <line x1="124" y1="168" x2="140" y2="168" stroke="#f5f6fa" stroke-width="2.4" stroke-linecap="round"/>
+          </g>
+
+          <!-- Little car (moving === true && speedKmh >= 20) -->
+          <g id="prop_car" class="prop">
+            <path fill="#3498db" stroke="#1f618d" stroke-width="1.5" d="M142,168 L146,158 C148,155 162,155 165,158 L170,168 L176,169 C178,169 178,176 175,176 L139,176 C136,176 136,169 139,169 Z"/>
+            <path fill="#d6eaf8" d="M148,160 L156,160 L156,166 L146,166 Z M158,160 L164,160 L167,166 L158,166 Z"/>
+            <circle cx="147" cy="176" r="4" fill="#1c2833" stroke="#bdc3c7" stroke-width="1.4"/>
+            <circle cx="168" cy="176" r="4" fill="#1c2833" stroke="#bdc3c7" stroke-width="1.4"/>
+          </g>
+        </g>
+      </svg>
+    </div>
+
+    <canvas id="envFg" aria-hidden="true"></canvas>
+    <div id="envBubble" aria-live="polite"></div>
+    <div id="label">idle</div>
+  </div>
+  <pre id="code"></pre>
+</div>
+<div id="talk"></div>
+<script>
+(function () {
+  var body = document.body, code = document.getElementById('code'), talk = document.getElementById('talk'), label = document.getElementById('label');
+  var face = document.getElementById('face'), envBubble = document.getElementById('envBubble');
+  var core = document.getElementById('halCore'), iris = document.getElementById('halIris');
+  var ring1 = document.getElementById('halRing1'), ring2 = document.getElementById('halRing2');
+  // Lobster rig elements
+  var headG = document.getElementById('head_group'), propsHeadG = document.getElementById('props_head_group');
+  var tailG = document.getElementById('tail_group');
+  var antL = document.getElementById('antenna_left'), antR = document.getElementById('antenna_right');
+  var clawL = document.getElementById('left_claw'), clawR = document.getElementById('right_claw');
+  var pupilL = document.getElementById('pupil_l'), pupilR = document.getElementById('pupil_r');
+  var lidL = document.getElementById('lid_l'), lidR = document.getElementById('lid_r');
+  var browL = document.getElementById('brow_l'), browR = document.getElementById('brow_r');
+  var mouthOpen = document.getElementById('mouth_open'), mouthLine = document.getElementById('mouth_line');
+  // Adaptive props
+  var props = {
+    umbrella: document.getElementById('prop_umbrella'),
+    nightcap: document.getElementById('prop_nightcap'),
+    helmet: document.getElementById('prop_helmet'),
+    sunglasses: document.getElementById('prop_sunglasses'),
+    scarf: document.getElementById('prop_scarf'),
+    lamp: document.getElementById('prop_lamp'),
+    shoes: document.getElementById('prop_shoes'),
+    car: document.getElementById('prop_car')
+  };
+  // Environment canvases (outside #lobster so hue-rotate never tints them)
+  var bgC = document.getElementById('envBg'), fgC = document.getElementById('envFg');
+  var bgCtx = bgC.getContext('2d'), fgCtx = fgC.getContext('2d');
+  var reduced = window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+
+  var state = 'idle', avatar = 'hal', mood = 'calm', level = -1, env = 0, slowEnv = 0;
+  var heardLevels = [], heardUntil = 0, heardPeak = 0;
+  // The loudness that belongs to this moment, against the loudest of the last seconds; back to the made-up cadence when
+  // no more comes.
+  function takeLevel(now) {
+    var v = null;
+    while (heardLevels.length && heardLevels[0].t <= now) v = Math.max(v || 0, heardLevels.shift().v);
+    if (v !== null) {
+      heardPeak = Math.max(heardPeak * 0.992, v, 1e-6);
+      level = Math.pow(clamp01((v / heardPeak - 0.05) / 0.8), 0.8);
+    } else if (heardUntil && now > heardUntil + 500) {
+      heardUntil = 0; heardPeak = 0; level = -1;
+    }
+  }
+  var envData = { weather: 'none', time: 'default', light: 'default', altitudeM: 0, moving: false, speedKmh: 0, info: '' };
+  var infoVisible = false;
+  var words = { idle: '', listening: 'listening', thinking: 'thinking', speaking: '' };
+  var moods = ['calm', 'excited', 'curious', 'serious', 'happy'];
+
+  // Smooth rig state for lobster
+  var rig = { headY: 0, headRot: 0, clawL: 0, clawR: 0, antL: 0, antR: 0, gazeX: 0, gazeY: 0, mouthAmt: 0 };
+  var nextBlink = 2400, blinkUntil = 0, lastT = 0;
+
+  // Particle pools for snow / rain / stars / clouds
+  var flakes = [], drops = [], stars = [], clouds = [];
+  function initParticles() {
+    flakes = []; drops = []; stars = []; clouds = [];
+    for (var i = 0; i < 64; i++) {
+      flakes.push({ x: Math.random(), y: Math.random(), r: 1.2 + Math.random() * 3.1,
+        vy: 0.045 + Math.random() * 0.09, vx: (Math.random() - 0.5) * 0.03,
+        phase: Math.random() * 6.28, fg: i < 24, a: 0.35 + Math.random() * 0.55 });
+    }
+    for (var j = 0; j < 56; j++) {
+      drops.push({ x: Math.random(), y: Math.random(), len: 10 + Math.random() * 16,
+        vy: 0.55 + Math.random() * 0.45, fg: j < 22, a: 0.22 + Math.random() * 0.35 });
+    }
+    for (var k = 0; k < 42; k++) {
+      stars.push({ x: Math.random(), y: Math.random() * 0.72, r: 0.7 + Math.random() * 1.4,
+        phase: Math.random() * 6.28, speed: 0.9 + Math.random() * 1.8 });
+    }
+    for (var c = 0; c < 4; c++) {
+      clouds.push({ x: c * 0.28 + Math.random() * 0.1, y: 0.12 + (c % 2) * 0.13,
+        w: 0.22 + Math.random() * 0.14, speed: 0.008 + Math.random() * 0.008 });
+    }
+  }
+  initParticles();
+
+  var cw = 0, ch = 0, dpr = 1;
+  function resizeCanvases() {
+    var rect = face.getBoundingClientRect();
+    var w = Math.max(1, Math.round(rect.width)), h = Math.max(1, Math.round(rect.height));
+    var r = Math.min(window.devicePixelRatio || 1, 2);
+    if (w !== cw || h !== ch || r !== dpr) {
+      cw = w; ch = h; dpr = r;
+      bgC.width = fgC.width = Math.round(w * r);
+      bgC.height = fgC.height = Math.round(h * r);
+      bgCtx.setTransform(r, 0, 0, r, 0, 0);
+      fgCtx.setTransform(r, 0, 0, r, 0, 0);
+    }
+  }
+  window.addEventListener('resize', resizeCanvases);
+
+  function cls(prefix, value, all) {
+    all.forEach(function (v) { body.classList.remove(prefix + v); });
+    body.classList.add(prefix + value);
+  }
+  function clamp01(x) { return x < 0 ? 0 : (x > 1 ? 1 : x); }
+  function lerp(a, b, f) { return a + (b - a) * f; }
+
+  function updatePropsAndBubble() {
+    var w = envData.weather || 'none';
+    var tm = envData.time || 'default';
+    var lt = envData.light || 'default';
+    var high = typeof envData.altitudeM === 'number' && envData.altitudeM >= 800;
+    var fast = envData.moving && typeof envData.speedKmh === 'number' && envData.speedKmh >= 20;
+
+    props.umbrella.classList.toggle('on', w === 'rain');
+    props.scarf.classList.toggle('on', w === 'snow');
+    props.helmet.classList.toggle('on', high);
+    props.nightcap.classList.toggle('on', tm === 'night' && !high);
+    props.sunglasses.classList.toggle('on', lt === 'daylight' || lt === 'sunlight');
+    props.lamp.classList.toggle('on', lt === 'dark');
+    props.car.classList.toggle('on', !!fast);
+    props.shoes.classList.toggle('on', !!envData.moving && !fast);
+
+    var text = '';
+    if (Array.isArray(envData.info)) {
+      text = envData.info.filter(Boolean).join('\n');
+    } else if (typeof envData.info === 'string') {
+      text = envData.info.trim();
+    }
+    envBubble.textContent = text;
+    envBubble.classList.toggle('has-info', text.length > 0);
+    envBubble.classList.toggle('visible', infoVisible && text.length > 0);
+  }
+
+  // The only double-tap handler: in full screen it shows or hides what is said, else the lobster's info bubble.
+  var lastTap = 0;
+  var chatOn = false, upright = false;  // closed or open: the chat is asked for with a double tap
+  function showText() {
+    var full = body.classList.contains('full'), half = body.classList.contains('half'), open = body.classList.contains('open');
+    body.classList.toggle('split', full && (half || (!open && chatOn)));
+    body.classList.toggle('small', full && open && chatOn);
+    body.classList.toggle('side', half ? upright : innerWidth > innerHeight);
+    resizeCanvases();
+  }
+  window.addEventListener('resize', showText);
+  function doubleTap(target) {
+    if (body.classList.contains('full')) {
+      if (!body.classList.contains('half')) { chatOn = !chatOn; showText(); }
+      return true;
+    }
+    if (avatar !== 'lobster' || !face.contains(target)) return false;
+    window.stage.toggleInfo();
+    return true;
+  }
+  document.addEventListener('touchend', function (e) {
+    var now = Date.now();
+    if (now - lastTap < 320) { if (doubleTap(e.target)) e.preventDefault(); lastTap = 0; }
+    else { lastTap = now; }
+  }, { passive: false });
+  document.addEventListener('dblclick', function (e) { doubleTap(e.target); });
+
+  // Synthetic speech cadence when the app does not send live loudness: phrase pauses + syllable bursts + vocal shimmer.
+  function syntheticVoice(t) {
+    var phrase = 0.5 + 0.5 * Math.sin(t / 580 + 0.4 * Math.sin(t / 1370));
+    var gate = phrase < 0.14 ? 0.08 : 1;
+    var syll = Math.max(0, 0.55 + 0.45 * Math.sin(t / 72 + 1.1 * Math.sin(t / 210)));
+    var stress = 0.7 + 0.3 * Math.sin(t / 165 + 2.1);
+    var shimmer = 0.88 + 0.12 * Math.sin(t / 29);
+    return clamp01(gate * Math.pow(syll, 1.35) * stress * shimmer);
+  }
+
+  function applyMoodBrows() {
+    if (mood === 'curious') {
+      browL.setAttribute('opacity', '0.85'); browR.setAttribute('opacity', '0.85');
+      browL.setAttribute('transform', 'translate(0,-3) rotate(-10)');
+      browR.setAttribute('transform', 'translate(0,0) rotate(5)');
+    } else if (mood === 'serious') {
+      browL.setAttribute('opacity', '0.9'); browR.setAttribute('opacity', '0.9');
+      browL.setAttribute('transform', 'translate(0,1.5) rotate(12)');
+      browR.setAttribute('transform', 'translate(0,1.5) rotate(-12)');
+    } else if (mood === 'excited' || mood === 'happy') {
+      browL.setAttribute('opacity', '0.7'); browR.setAttribute('opacity', '0.7');
+      browL.setAttribute('transform', 'translate(0,-2.5) rotate(-6)');
+      browR.setAttribute('transform', 'translate(0,-2.5) rotate(6)');
+    } else {
+      browL.setAttribute('opacity', '0'); browR.setAttribute('opacity', '0');
+    }
+  }
+
+  function updateLobster(t, dt) {
+    var targetLvl = 0;
+    if (state === 'speaking') {
+      targetLvl = level >= 0 ? clamp01(level) : syntheticVoice(t);
+    } else if (state === 'listening' && level >= 0) {
+      targetLvl = clamp01(level) * 0.65;
+    }
+    env += (targetLvl - env) * (targetLvl > env ? 0.42 : 0.17);
+    slowEnv += (env - slowEnv) * 0.12;
+
+    if (reduced) {
+      headG.setAttribute('transform', '');
+      propsHeadG.setAttribute('transform', '');
+      clawL.setAttribute('transform', '');
+      clawR.setAttribute('transform', '');
+      antL.setAttribute('transform', '');
+      antR.setAttribute('transform', '');
+      mouthOpen.setAttribute('opacity', state === 'speaking' ? '0.85' : '0');
+      mouthLine.setAttribute('opacity', state === 'speaking' ? '0' : '1');
+      if (state === 'speaking') mouthOpen.setAttribute('d', 'M92,84 Q100,82 108,84 Q100,92 92,84 Z');
+      applyMoodBrows();
+      return;
+    }
+
+    var mAmp = mood === 'excited' ? 1.45 : (mood === 'happy' ? 1.2 : (mood === 'serious' ? 0.65 : (mood === 'curious' ? 1.05 : 1.0)));
+    var tHeadY = 0, tHeadRot = 0, tClawL = 0, tClawR = 0, tAntL = 0, tAntR = 0, tGazeX = 0, tGazeY = 0;
+
+    if (state === 'idle') {
+      tHeadY = Math.sin(t / 1100) * 2.6;
+      tHeadRot = Math.sin(t / 2300) * 1.6 + (mood === 'curious' ? 4.5 : 0);
+      tClawL = Math.sin(t / 1200) * 4.5;
+      tClawR = -Math.sin(t / 1200 + 0.5) * 4.5;
+      tAntL = Math.sin(t / 900) * 5.5;
+      tAntR = -Math.sin(t / 950 + 0.4) * 5.5;
+      tGazeX = Math.sin(t / 2600) * 1.4;
+      tGazeY = Math.cos(t / 3100) * 0.8;
+    } else if (state === 'listening') {
+      tHeadY = -1.5 + Math.sin(t / 700) * 1.8 - env * 2.0;
+      tHeadRot = 3.5 + Math.sin(t / 1400) * 2.2;
+      tClawL = -6 - env * 10;
+      tClawR = 6 + env * 10;
+      tAntL = -8 + Math.sin(t / 320) * 8 - env * 8;
+      tAntR = 8 - Math.sin(t / 340) * 8 + env * 8;
+      tGazeX = 0.5 * Math.sin(t / 1100);
+      tGazeY = -0.6;
+    } else if (state === 'thinking') {
+      tHeadY = -3.2 + Math.sin(t / 580) * 2.8;
+      tHeadRot = -4.0 + Math.sin(t / 1150) * 2.5;
+      tClawL = -5 + Math.sin(t / 460) * 9;
+      tClawR = 5 - Math.sin(t / 460 + 1.4) * 9;
+      tAntL = Math.sin(t / 620) * 7;
+      tAntR = -Math.sin(t / 680) * 7;
+      tGazeX = 1.9 + Math.sin(t / 900) * 0.7;
+      tGazeY = -2.2 + Math.cos(t / 1200) * 0.5;
+    } else if (state === 'speaking') {
+      var beat = Math.sin(t / 190);
+      var phraseSway = Math.sin(t / 780);
+      tHeadY = -1.2 - env * 3.8 * mAmp;
+      tHeadRot = (phraseSway * 3.8 + beat * 2.2 * env) * mAmp + (mood === 'curious' ? 4 : 0);
+      var gesture = (6 + 18 * env) * mAmp;
+      tClawL = -gesture * (0.65 + 0.35 * Math.sin(t / 240)) + (mood === 'excited' ? -8 : 0);
+      tClawR = gesture * (0.65 + 0.35 * Math.cos(t / 265)) + (mood === 'excited' ? 8 : 0);
+      tAntL = (-4 - 11 * env + Math.sin(t / 230) * 5) * mAmp;
+      tAntR = (4 + 11 * env - Math.sin(t / 250) * 5) * mAmp;
+      tGazeX = phraseSway * 1.4;
+      tGazeY = -0.5 - env * 0.9;
+    }
+
+    var smooth = Math.min(1, dt * 11);
+    rig.headY = lerp(rig.headY, tHeadY, smooth);
+    rig.headRot = lerp(rig.headRot, tHeadRot, smooth);
+    rig.clawL = lerp(rig.clawL, tClawL, smooth);
+    rig.clawR = lerp(rig.clawR, tClawR, smooth);
+    rig.antL = lerp(rig.antL, tAntL, smooth);
+    rig.antR = lerp(rig.antR, tAntR, smooth);
+    rig.gazeX = lerp(rig.gazeX, tGazeX, smooth * 0.7);
+    rig.gazeY = lerp(rig.gazeY, tGazeY, smooth * 0.7);
+    rig.mouthAmt = lerp(rig.mouthAmt, state === 'speaking' ? env : 0, Math.min(1, dt * 18));
+
+    var headTf = 'translate(0,' + rig.headY.toFixed(2) + ') rotate(' + rig.headRot.toFixed(2) + ')';
+    headG.setAttribute('transform', headTf);
+    propsHeadG.setAttribute('transform', headTf);
+    clawL.setAttribute('transform', 'rotate(' + rig.clawL.toFixed(2) + ')');
+    clawR.setAttribute('transform', 'rotate(' + rig.clawR.toFixed(2) + ')');
+    antL.setAttribute('transform', 'rotate(' + rig.antL.toFixed(2) + ')');
+    antR.setAttribute('transform', 'rotate(' + rig.antR.toFixed(2) + ')');
+    tailG.setAttribute('transform', 'rotate(' + (Math.sin(t / 520) * (2.5 + 3.5 * slowEnv)).toFixed(2) + ')');
+    pupilL.setAttribute('transform', 'translate(' + rig.gazeX.toFixed(2) + ',' + rig.gazeY.toFixed(2) + ')');
+    pupilR.setAttribute('transform', 'translate(' + rig.gazeX.toFixed(2) + ',' + rig.gazeY.toFixed(2) + ')');
+
+    if (t > nextBlink) {
+      blinkUntil = t + 135;
+      nextBlink = t + 2800 + Math.random() * 2600;
+    }
+    var blinking = t < blinkUntil;
+    lidL.setAttribute('opacity', blinking ? '1' : '0');
+    lidR.setAttribute('opacity', blinking ? '1' : '0');
+    applyMoodBrows();
+
+    if (rig.mouthAmt > 0.06) {
+      var w = 7.5 + 3.5 * Math.sin(t / 95) * rig.mouthAmt + (mood === 'excited' ? 2 : 0);
+      var h = 2.5 + 9.5 * Math.pow(rig.mouthAmt, 0.85) * mAmp;
+      var topCurve = mood === 'happy' || mood === 'excited' ? 83.2 : (mood === 'serious' ? 84.8 : 83.8);
+      var d = 'M' + (100 - w).toFixed(1) + ',84 Q100,' + topCurve.toFixed(1) + ' ' + (100 + w).toFixed(1)
+        + ',84 Q100,' + (84 + h).toFixed(1) + ' ' + (100 - w).toFixed(1) + ',84 Z';
+      mouthOpen.setAttribute('d', d);
+      mouthOpen.setAttribute('opacity', '1');
+      mouthLine.setAttribute('opacity', '0');
+    } else {
+      mouthOpen.setAttribute('opacity', '0');
+      mouthLine.setAttribute('opacity', '1');
+      if (mood === 'happy' || mood === 'excited') {
+        mouthLine.setAttribute('d', 'M88,83 Q100,93 112,83');
+      } else if (mood === 'curious') {
+        mouthLine.setAttribute('d', 'M92,85 Q100,82 108,86');
+      } else if (mood === 'serious') {
+        mouthLine.setAttribute('d', 'M91,85 Q100,85 109,85');
+      } else {
+        mouthLine.setAttribute('d', 'M90,84 Q100,90 110,84');
+      }
+    }
+  }
+
+  function updateEnvironment(t, dt) {
+    if (avatar !== 'lobster') return;
+    resizeCanvases();
+    bgCtx.clearRect(0, 0, cw, ch);
+    fgCtx.clearRect(0, 0, cw, ch);
+
+    var w = envData.weather || 'none';
+    var tm = envData.time || 'default';
+    var lt = envData.light || 'default';
+    var isNight = tm === 'night' || lt === 'dark';
+    var isDusk = tm === 'dusk';
+    var isSun = w === 'clear' && !isNight && !isDusk || lt === 'daylight' || lt === 'sunlight';
+    var isSnow = w === 'snow';
+    var isRain = w === 'rain';
+    var isCloudy = w === 'cloudy' || (envData.altitudeM && envData.altitudeM >= 800);
+    var wind = envData.moving ? 0.14 : (isSnow ? 0.025 : 0.01);
+
+    if (isNight || isDusk || isSnow || isRain || isSun) {
+      var g = bgCtx.createRadialGradient(cw * 0.5, ch * 0.38, cw * 0.05, cw * 0.5, ch * 0.5, Math.max(cw, ch) * 0.72);
+      if (isSnow) {
+        g.addColorStop(0, isNight ? 'rgba(34,58,96,0.52)' : 'rgba(72,112,158,0.42)');
+        g.addColorStop(1, 'rgba(8,8,12,0)');
+      } else if (isRain) {
+        g.addColorStop(0, 'rgba(36,56,82,0.48)');
+        g.addColorStop(1, 'rgba(8,8,12,0)');
+      } else if (isNight) {
+        g.addColorStop(0, 'rgba(26,30,68,0.48)');
+        g.addColorStop(1, 'rgba(8,8,12,0)');
+      } else if (isDusk) {
+        g.addColorStop(0, 'rgba(130,54,88,0.34)');
+        g.addColorStop(1, 'rgba(8,8,12,0)');
+      } else if (isSun) {
+        g.addColorStop(0, 'rgba(255,190,70,0.22)');
+        g.addColorStop(1, 'rgba(8,8,12,0)');
+      }
+      bgCtx.fillStyle = g;
+      bgCtx.fillRect(0, 0, cw, ch);
+    }
+
+    if (isNight) {
+      for (var s = 0; s < stars.length; s++) {
+        var st = stars[s];
+        var tw = reduced ? 0.65 : (0.3 + 0.7 * (0.5 + 0.5 * Math.sin(t * 0.002 * st.speed + st.phase)));
+        bgCtx.fillStyle = 'rgba(225,235,255,' + (tw * 0.85).toFixed(2) + ')';
+        bgCtx.beginPath(); bgCtx.arc(st.x * cw, st.y * ch, st.r, 0, 6.283); bgCtx.fill();
+      }
+      var mx = cw * 0.16, my = ch * 0.16, mr = Math.min(cw, ch) * 0.055;
+      bgCtx.save();
+      bgCtx.fillStyle = 'rgba(246,238,200,0.88)';
+      bgCtx.beginPath(); bgCtx.arc(mx, my, mr, 0, 6.283); bgCtx.fill();
+      bgCtx.globalCompositeOperation = 'destination-out';
+      bgCtx.beginPath(); bgCtx.arc(mx + mr * 0.42, my - mr * 0.18, mr * 0.88, 0, 6.283); bgCtx.fill();
+      bgCtx.restore();
+    }
+
+    if (isSun && !isSnow && !isRain) {
+      var sx = cw * 0.84, sy = ch * 0.16, sr = Math.min(cw, ch) * 0.05;
+      var sg = bgCtx.createRadialGradient(sx, sy, sr * 0.3, sx, sy, sr * 3.8);
+      sg.addColorStop(0, 'rgba(255,236,155,0.85)');
+      sg.addColorStop(0.35, 'rgba(255,196,80,0.32)');
+      sg.addColorStop(1, 'rgba(255,196,80,0)');
+      bgCtx.fillStyle = sg;
+      bgCtx.beginPath(); bgCtx.arc(sx, sy, sr * 3.8, 0, 6.283); bgCtx.fill();
+    }
+
+    if (isCloudy) {
+      bgCtx.fillStyle = isNight ? 'rgba(130,150,185,0.12)' : 'rgba(215,228,245,0.14)';
+      for (var c = 0; c < clouds.length; c++) {
+        var cl = clouds[c];
+        if (!reduced) cl.x = (cl.x + (cl.speed + wind * 0.15) * dt) % 1.3;
+        var cx = (cl.x - 0.15) * cw, cy = cl.y * ch, rad = cl.w * cw * 0.28;
+        bgCtx.beginPath();
+        bgCtx.arc(cx, cy, rad, 0, 6.283);
+        bgCtx.arc(cx + rad * 0.9, cy - rad * 0.25, rad * 0.8, 0, 6.283);
+        bgCtx.arc(cx + rad * 1.7, cy, rad * 0.7, 0, 6.283);
+        bgCtx.fill();
+      }
+    }
+
+    if (isSnow) {
+      for (var i = 0; i < flakes.length; i++) {
+        var f = flakes[i];
+        if (!reduced) {
+          f.y += f.vy * dt;
+          f.x += (f.vx + wind + Math.sin(t * 0.0012 + f.phase) * 0.018) * dt;
+          if (f.y > 1.04) { f.y = -0.04; f.x = Math.random(); }
+          if (f.x > 1.04) f.x = -0.04;
+          if (f.x < -0.04) f.x = 1.04;
+        }
+        var ctx = f.fg ? fgCtx : bgCtx;
+        var rad = f.fg ? f.r * 1.15 : f.r * 0.72;
+        ctx.fillStyle = 'rgba(236,246,255,' + (f.fg ? f.a : f.a * 0.55).toFixed(2) + ')';
+        ctx.beginPath(); ctx.arc(f.x * cw, f.y * ch, rad, 0, 6.283); ctx.fill();
+      }
+    }
+
+    if (isRain) {
+      bgCtx.lineWidth = 1.1; fgCtx.lineWidth = 1.5;
+      for (var j = 0; j < drops.length; j++) {
+        var d = drops[j];
+        if (!reduced) {
+          d.y += d.vy * dt;
+          d.x -= (0.08 + wind * 0.5) * dt;
+          if (d.y > 1.08) { d.y = -0.08; d.x = Math.random() * 1.15; }
+          if (d.x < -0.08) d.x = 1.08;
+        }
+        var rctx = d.fg ? fgCtx : bgCtx;
+        rctx.strokeStyle = 'rgba(175,212,248,' + (d.fg ? d.a : d.a * 0.55).toFixed(2) + ')';
+        var rx = d.x * cw, ry = d.y * ch;
+        rctx.beginPath(); rctx.moveTo(rx, ry); rctx.lineTo(rx - 3.5, ry + d.len); rctx.stroke();
+      }
+    }
+  }
+
+  function tick(t) {
+    var dt = lastT ? Math.min(0.05, (t - lastT) / 1000) : 0.016;
+    lastT = t;
+    takeLevel(performance.now());
+
+    if (avatar === 'hal') {
+      if (state === 'speaking') {
+        if (reduced) {
+          core.style.opacity = '0.88'; core.setAttribute('r', '64');
+          iris.style.opacity = '0.85'; iris.setAttribute('r', '17');
+          ring1.style.opacity = '0.25'; ring2.style.opacity = '0.12';
+        } else {
+          var target = level >= 0 ? clamp01(level) : syntheticVoice(t);
+          var real = level >= 0;  // the sound itself: follow it closely
+          env += (target - env) * (target > env ? (real ? 0.8 : 0.42) : (real ? 0.45 : 0.16));
+          slowEnv += (env - slowEnv) * 0.12;
+          core.style.opacity = (0.48 + 0.52 * env).toFixed(3);
+          core.setAttribute('r', ((real ? 48 : 55) + (real ? 26 : 16) * env).toFixed(2));
+          iris.style.opacity = (0.42 + 0.58 * env).toFixed(3);
+          iris.setAttribute('r', (11 + 11 * Math.pow(env, 0.85)).toFixed(2));
+          ring1.style.opacity = (0.06 + 0.44 * env).toFixed(3);
+          ring1.setAttribute('r', (24 + 22 * env).toFixed(2));
+          ring2.style.opacity = (0.03 + 0.24 * slowEnv).toFixed(3);
+          ring2.setAttribute('r', (40 + 28 * slowEnv).toFixed(2));
+        }
+      } else {
+        env = 0; slowEnv = 0;
+        core.style.opacity = ''; core.setAttribute('r', '62');
+        iris.style.opacity = ''; iris.setAttribute('r', '14');
+        ring1.style.opacity = '0'; ring1.setAttribute('r', '34');
+        ring2.style.opacity = '0'; ring2.setAttribute('r', '52');
+      }
+    } else {
+      updateLobster(t, dt);
+      updateEnvironment(t, dt);
+    }
+    // 30 frames a second: smooth enough, and the graphics chip is busy with the model.
+    setTimeout(function () { requestAnimationFrame(tick); }, 25);
+  }
+
+  window.stage = {
+    set: function (s) {
+      if (!words.hasOwnProperty(s)) return;
+      state = s; cls('s-', s, Object.keys(words)); label.textContent = words[s];
+    },
+    avatar: function (a) {
+      avatar = a === 'lobster' ? 'lobster' : 'hal';
+      cls('av-', avatar, ['hal', 'lobster']);
+      document.getElementById('hal').style.display = avatar === 'hal' ? '' : 'none';
+      document.getElementById('lobster').style.display = avatar === 'lobster' ? '' : 'none';
+      if (avatar === 'lobster') resizeCanvases();
+    },
+    color: function (c) { if (/^#[0-9a-fA-F]{6}$/.test(c)) document.documentElement.style.setProperty('--eye', c); },
+    lobsterColor: function (c) {
+      if (!/^#[0-9a-fA-F]{6}$/.test(c)) return;
+      var r = parseInt(c.substr(1, 2), 16) / 255, g = parseInt(c.substr(3, 2), 16) / 255, b = parseInt(c.substr(5, 2), 16) / 255;
+      var max = Math.max(r, g, b), d = max - Math.min(r, g, b), h = 0;
+      if (d > 0) h = max === r ? 60 * (((g - b) / d) % 6) : max === g ? 60 * ((b - r) / d + 2) : 60 * ((r - g) / d + 4);
+      var turn = Math.round(h - 31);
+      document.getElementById('lobster').style.filter = d === 0 || turn === 0 ? '' : 'hue-rotate(' + turn + 'deg)';
+    },
+    layout: function (l) { if (['folded', 'half', 'open'].indexOf(l) >= 0) { cls('', l, ['folded', 'half', 'open']); showText(); } },
+    full: function (on, side) {
+      body.classList.toggle('full', !!on);
+      upright = !!side;
+      if (!on) chatOn = false;
+      showText();
+    },
+    talk: function (lines) {
+      talk.textContent = '';
+      (Array.isArray(lines) ? lines.slice(-6) : []).forEach(function (l) {
+        var d = document.createElement('div'), b = document.createElement('b');
+        d.className = l.me ? 'me' : String(l.who).toLowerCase() === 'person' ? 'person' : '';
+        b.textContent = d.className === 'person' ? 'You' : l.who;
+        d.appendChild(b);
+        d.appendChild(document.createTextNode(l.text));
+        talk.appendChild(d);
+      });
+    },
+    code: function (text) {
+      var atEnd = code.scrollTop + code.clientHeight >= code.scrollHeight - 30;
+      code.textContent = text || '';
+      if (text && state !== 'idle') { var c = document.createElement('span'); c.className = 'caret'; code.appendChild(c); }
+      if (atEnd) code.scrollTop = code.scrollHeight;
+    },
+    level: function (v) { level = typeof v === 'number' ? v : -1; },
+    levels: function (list, step) {
+      var now = performance.now();
+      if (!Array.isArray(list)) return;
+      // A burst that waited somewhere is not played late.
+      if (heardUntil < now || heardUntil > now + 250) { heardLevels = []; heardUntil = now; }
+      list.forEach(function (v) { heardLevels.push({ t: heardUntil, v: v }); heardUntil += step; });
+    },
+    showCode: function (on) { body.classList.toggle('nocode', !on); resizeCanvases(); },
+    mood: function (m) { if (moods.indexOf(m) >= 0) mood = m; },
+    environment: function (cfg) {
+      if (!cfg || typeof cfg !== 'object') return;
+      if (typeof cfg.weather === 'string') envData.weather = cfg.weather;
+      if (typeof cfg.time === 'string') envData.time = cfg.time;
+      if (typeof cfg.light === 'string') envData.light = cfg.light;
+      if (typeof cfg.altitudeM === 'number') envData.altitudeM = cfg.altitudeM;
+      if (typeof cfg.moving === 'boolean') envData.moving = cfg.moving;
+      if (typeof cfg.speedKmh === 'number') envData.speedKmh = cfg.speedKmh;
+      if (typeof cfg.info === 'string' || Array.isArray(cfg.info)) envData.info = cfg.info;
+      updatePropsAndBubble();
+    },
+    toggleInfo: function (force) {
+      infoVisible = typeof force === 'boolean' ? force : !infoVisible;
+      updatePropsAndBubble();
+      return infoVisible;
+    }
+  };
+  var q = new URLSearchParams(location.search);
+  stage.avatar(q.get('avatar') || 'hal');
+  if (q.get('color')) stage.color(q.get('color'));
+  if (q.get('lobster')) stage.lobsterColor(q.get('lobster'));
+  stage.layout(q.get('layout') || 'folded');
+  stage.set(q.get('state') || 'idle');
+  if (q.get('code') === '0') stage.showCode(false);
+  if (q.get('mood')) stage.mood(q.get('mood'));
+  var initEnv = {};
+  if (q.get('weather')) initEnv.weather = q.get('weather');
+  if (q.get('time')) initEnv.time = q.get('time');
+  if (q.get('light')) initEnv.light = q.get('light');
+  if (q.get('altitudeM')) initEnv.altitudeM = Number(q.get('altitudeM'));
+  if (q.get('moving') === '1') initEnv.moving = true;
+  if (q.get('speedKmh')) initEnv.speedKmh = Number(q.get('speedKmh'));
+  if (q.get('info')) initEnv.info = q.get('info');
+  if (Object.keys(initEnv).length) stage.environment(initEnv);
+  if (q.get('showInfo') === '1') stage.toggleInfo(true);
+  requestAnimationFrame(tick);
+})();
+</script>
+</body>
+</html>

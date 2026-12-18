@@ -2,8 +2,9 @@ import Foundation
 import SwiftUI
 import UIKit
 
-/// The app's side of the model download: one `ModelDownloader` per bundled manifest, each on its own background
-/// URLSession, and their state published for the screens. The only network use in the app.
+/// The app's side of the model download: one `ModelDownloader` per model family, with the manifest from the model
+/// list or the bundled one (`RemoteModelList`), each on its own background URLSession, and their state published for
+/// the screens.
 @MainActor
 final class ModelDownloadCenter: ObservableObject {
     static let shared = ModelDownloadCenter()
@@ -30,33 +31,137 @@ final class ModelDownloadCenter: ObservableObject {
         (Bundle.main.bundleIdentifier ?? "tensorfold") + ".model-download." + family.rawValue
     }
 
+    private let headless: Bool
+
     private init() {
-        // A headless benchmark run (TF_AUTOCHAT and friends) must behave as before: nothing is fetched on its own.
+        // A headless benchmark run (TF_AUTOCHAT and friends) must behave as before: nothing is fetched on its own,
+        // the model list included.
         let env = ProcessInfo.processInfo.environment
-        let headless = ["TF_AUTOCHAT", "TF_QWEN4_AUTOCHAT"].contains { env[$0] != nil }
+        headless = ["TF_AUTOCHAT", "TF_QWEN4_AUTOCHAT"].contains { env[$0] != nil }
+        // The manifest of each family: from the last good model list, else bundled (see ActiveManifests).
         for family in ModelFamily.offered {
-            guard let url = Bundle.main.url(forResource: family.rawValue + ".manifest", withExtension: "json"),
-                  let manifest = try? ModelManifest.load(from: url), manifest.family == family.rawValue else { continue }
-            var options = ModelDownloader.Options()
-            options.baseURL = Self.baseURL
-            options.continueOnRestore = !headless
-            let identifier = Self.sessionIdentifier(family)
-            options.sessionConfiguration = {
-                let config = URLSessionConfiguration.background(withIdentifier: identifier)
-                config.sessionSendsLaunchEvents = true
-                config.isDiscretionary = false
-                // Mobile data is decided per request, from the switch on the download screen.
-                config.allowsCellularAccess = true
-                config.timeoutIntervalForResource = 14 * 24 * 3600
-                return config
+            guard let manifest = ActiveManifests.manifest(family), manifest.family == family.rawValue else { continue }
+            install(family, manifest)
+        }
+        let center = NotificationCenter.default
+        center.addObserver(forName: UIApplication.didEnterBackgroundNotification, object: nil, queue: .main) { _ in
+            MainActor.assumeIsolated { ModelDownloadCenter.shared.appMoved(toBackground: true) }
+        }
+        center.addObserver(forName: UIApplication.willEnterForegroundNotification, object: nil, queue: .main) { _ in
+            MainActor.assumeIsolated { ModelDownloadCenter.shared.appMoved(toBackground: false) }
+        }
+        if !headless {
+            Task { [weak self] in await self?.refreshModelList() }
+        }
+    }
+
+    private func install(_ family: ModelFamily, _ manifest: ModelManifest) {
+        ActiveManifests.set(family, manifest)
+        var options = ModelDownloader.Options()
+        options.baseURL = Self.baseURL
+        options.continueOnRestore = !headless
+        // 4 pieces of 128 MB while the app is open, 16 while it is in the background (the system wakes the
+        // app for more only when all handed over are done). Before 0.4.5 every piece went out at once, and a
+        // pause or a swiped-away app threw away tens of GB of unfinished pieces.
+        options.tasksInFlight = 4
+        options.backgroundTasksInFlight = 16
+        let identifier = Self.sessionIdentifier(family)
+        options.sessionConfiguration = {
+            let config = URLSessionConfiguration.background(withIdentifier: identifier)
+            config.sessionSendsLaunchEvents = true
+            config.isDiscretionary = false
+            // Mobile data is decided per request, from the switch on the download screen.
+            config.allowsCellularAccess = true
+            config.timeoutIntervalForResource = 14 * 24 * 3600
+            return config
+        }
+        // A second Qwen4 shares most of its files with the first: those are taken from it, not downloaded again.
+        options.donors = {
+            ModelFamily.allCases.filter { $0 != family }.compactMap { other in
+                guard let m = ActiveManifests.manifest(other), let dir = ModelDiscovery.directory(for: other) else { return nil }
+                return ModelStore.Donor(dir: dir, manifest: m)
             }
-            let downloader = ModelDownloader(manifest: manifest, documents: documents, options: options)
-            downloader.onUpdate = { [weak self] snapshot in
-                MainActor.assumeIsolated { self?.apply(family, snapshot) }
+        }
+        let downloader = ModelDownloader(manifest: manifest, documents: documents, options: options)
+        downloader.onUpdate = { [weak self] snapshot in
+            MainActor.assumeIsolated { self?.apply(family, snapshot) }
+        }
+        downloaders[family] = downloader
+        snapshots[family] = downloader.snapshot
+        downloader.restore()
+        downloader.setInBackground(UIApplication.shared.applicationState == .background)
+    }
+
+    /// Fetches the model list once. A family whose manifest it changes gets a new downloader only while nothing of
+    /// the model is on the phone and nothing is running; otherwise the model keeps the manifest it has.
+    private func refreshModelList() async {
+        await ListedModel.refresh()
+        refreshListed()
+        guard let list = await RemoteModelList.fetch() else { return }
+        AppUpdateCenter.shared.reload()
+        let listed = RemoteModelList.listed(list)
+        for family in ModelFamily.own {
+            let current = downloaders[family]
+            if let current {
+                guard current.snapshot.phase == .idle, !current.store.partialExists, !current.store.finalExists else { continue }
             }
-            downloaders[family] = downloader
-            snapshots[family] = downloader.snapshot
-            downloader.restore()
+            guard let manifest = RemoteModelList.choose(family, listed: listed[family.rawValue], documents: documents),
+                  manifest.family == family.rawValue, manifest != current?.manifest else { continue }
+            current?.shutdown()
+            install(family, manifest)
+            changes += 1
+        }
+    }
+
+    /// Adds, replaces or takes away the model from the user's own list. One that is on the phone, or on its way, stays.
+    private func refreshListed() {
+        let family = ModelFamily.qwen4Listed
+        let current = downloaders[family]
+        let busy = current.map { $0.snapshot.phase != .idle || $0.store.partialExists || $0.store.finalExists } ?? false
+        let manifest = RemoteModelList.choose(family, listed: ListedModel.offered(), documents: documents)
+        if busy, let current {
+            // Only its words may change (see choose).
+            if let manifest, manifest.files == current.manifest.files { ActiveManifests.set(family, manifest) }
+            return
+        }
+        guard manifest != current?.manifest else { return }
+        current?.shutdown()
+        downloaders[family] = nil
+        snapshots[family] = nil
+        ActiveManifests.set(family, manifest)
+        if let manifest { install(family, manifest) }
+        changes += 1
+    }
+
+    /// The "Model list address" setting: reads the list, then offers its model. Throws what to tell the user.
+    func addList(_ typed: String) async throws {
+        try await ListedModel.add(typed)
+        refreshListed()
+    }
+
+    func removeList() {
+        ListedModel.remove()
+        refreshListed()
+    }
+
+    /// Bytes of this model that are already on the phone in another one.
+    func shared(_ family: ModelFamily) -> Int64 { downloaders[family]?.sharedBytes() ?? 0 }
+
+    /// Going to the background hands the session more pieces, inside a short background task so they are with the
+    /// system before the app is suspended. Coming back lets the pieces in flight run out down to the smaller number.
+    private func appMoved(toBackground background: Bool) {
+        for downloader in downloaders.values {
+            guard background else {
+                downloader.setInBackground(false)
+                continue
+            }
+            let handover = Handover()
+            handover.id = UIApplication.shared.beginBackgroundTask(withName: "model-download-handover") {
+                MainActor.assumeIsolated { handover.end() }
+            }
+            downloader.setInBackground(true) {
+                DispatchQueue.main.async { MainActor.assumeIsolated { handover.end() } }
+            }
         }
     }
 
@@ -88,17 +193,31 @@ final class ModelDownloadCenter: ObservableObject {
         }
     }
 
-    func start(_ family: ModelFamily, allowCellular: Bool) -> ModelDownloader.StartResult {
-        downloaders[family]?.start(allowCellular: allowCellular) ?? .failed("This model has no download.")
+    /// The downloader's commands wait for its queue, which may be joining a 128 MB piece on disk: they run off the
+    /// main thread so the screen never freezes on Resume, Cancel or Delete.
+    private nonisolated static func offMain<T: Sendable>(_ body: @escaping @Sendable () throws -> T) async throws -> T {
+        try await withCheckedThrowingContinuation { done in
+            DispatchQueue.global(qos: .userInitiated).async { done.resume(with: Result { try body() }) }
+        }
     }
 
-    func resume(_ family: ModelFamily) -> ModelDownloader.StartResult {
-        downloaders[family]?.resume() ?? .failed("This model has no download.")
+    func start(_ family: ModelFamily, allowCellular: Bool) async -> ModelDownloader.StartResult {
+        guard let d = downloaders[family] else { return .failed("This model has no download.") }
+        return (try? await Self.offMain { d.start(allowCellular: allowCellular) }) ?? .failed("stopped")
+    }
+
+    func resume(_ family: ModelFamily) async -> ModelDownloader.StartResult {
+        guard let d = downloaders[family] else { return .failed("This model has no download.") }
+        return (try? await Self.offMain { d.resume() }) ?? .failed("stopped")
     }
 
     func pause(_ family: ModelFamily) { downloaders[family]?.pause() }
 
-    func cancel(_ family: ModelFamily) { downloaders[family]?.cancel() }
+    func cancel(_ family: ModelFamily) async {
+        guard let d = downloaders[family] else { return }
+        _ = try? await Self.offMain { d.cancel() }
+        if family == .qwen4Listed { refreshListed() }
+    }
 
     func setAllowCellular(_ family: ModelFamily, _ allowed: Bool) { downloaders[family]?.setAllowCellular(allowed) }
 
@@ -108,14 +227,15 @@ final class ModelDownloadCenter: ObservableObject {
         return dir.standardizedFileURL.path != documents.standardizedFileURL.path
     }
 
-    func deleteModel(_ family: ModelFamily) throws {
+    func deleteModel(_ family: ModelFamily) async throws {
         guard canDelete(family), let dir = ModelDiscovery.directory(for: family) else { return }
         if let downloader = downloaders[family], downloader.store.finalDir.standardizedFileURL.path == dir.standardizedFileURL.path {
-            try downloader.deleteInstalled()
+            try await Self.offMain { try downloader.deleteInstalled() }
         } else {
-            try FileManager.default.removeItem(at: dir)
+            try await Self.offMain { try FileManager.default.removeItem(at: dir) }
         }
         changes += 1
+        if family == .qwen4Listed { refreshListed() }
     }
 
     /// From the app delegate, when the system has finished transfers for one of our background sessions.
@@ -129,10 +249,26 @@ final class ModelDownloadCenter: ObservableObject {
     }
 }
 
+/// One background task, ended once.
+@MainActor
+private final class Handover {
+    var id = UIBackgroundTaskIdentifier.invalid
+
+    func end() {
+        guard id != .invalid else { return }
+        UIApplication.shared.endBackgroundTask(id)
+        id = .invalid
+    }
+}
+
 /// Receives the one callback SwiftUI's app life cycle has no hook for.
 final class TensorFoldAppDelegate: NSObject, UIApplicationDelegate {
     func application(_ application: UIApplication, handleEventsForBackgroundURLSession identifier: String,
                      completionHandler: @escaping () -> Void) {
+        if identifier == CaramelDownloadCenter.sessionIdentifier {
+            CaramelDownloadCenter.shared.handleBackgroundEvents(completion: completionHandler)
+        } else {
         ModelDownloadCenter.shared.handleBackgroundEvents(identifier: identifier, completion: completionHandler)
+        }
     }
 }

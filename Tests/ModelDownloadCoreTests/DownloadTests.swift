@@ -130,6 +130,7 @@ final class DownloadTests: XCTestCase {
             let status: Int
             let first: Int64
             let sent: Int64
+            let length: Int64
         }
 
         func entries() -> [Entry] {
@@ -137,7 +138,8 @@ final class DownloadTests: XCTestCase {
             return text.split(separator: "\n").compactMap { line in
                 guard let o = try? JSONSerialization.jsonObject(with: Data(line.utf8)) as? [String: Any] else { return nil }
                 return Entry(path: o["path"] as? String, range: o["range"] as? String, status: o["status"] as? Int ?? 0,
-                             first: (o["first"] as? NSNumber)?.int64Value ?? 0, sent: (o["sent"] as? NSNumber)?.int64Value ?? 0)
+                             first: (o["first"] as? NSNumber)?.int64Value ?? 0, sent: (o["sent"] as? NSNumber)?.int64Value ?? 0,
+                             length: (o["length"] as? NSNumber)?.int64Value ?? 0)
             }
         }
     }
@@ -246,6 +248,38 @@ final class DownloadTests: XCTestCase {
         XCTAssertEqual(log.filter { $0.path == Self.bigName }.count, Int((Self.bigSize + Self.segment - 1) / Self.segment))
         XCTAssertEqual(log.reduce(0) { $0 + $1.sent }, Self.manifest.totalBytes, "every byte was sent exactly once")
         XCTAssertFalse(log.contains { $0.path == "tool.py" }, "files outside the manifest are never asked for")
+    }
+
+    /// A second model whose big file is the same and whose medium one is not: only what differs is fetched.
+    func testFilesAnotherModelHasAreNotDownloadedAgain() throws {
+        let first = downloader(try server())
+        XCTAssertEqual(first.start(allowCellular: false), .started)
+        wait("installed") { first.snapshot.phase == .installed }
+        var second = Self.manifest!
+        second.family = ModelList.listedQwen4
+        second.folder += "-second"
+        let donor = ModelStore.Donor(dir: first.store.finalDir, manifest: {
+            var m = Self.manifest!
+            let i = m.files.firstIndex { $0.path == "weights/medium.bin" }!
+            m.files[i].sha256 = String(repeating: "0", count: 64)
+            return m
+        }())
+        // A donor file that went bad is caught by the check and fetched.
+        let small = first.store.finalDir.appendingPathComponent("config.json")
+        let size = try Data(contentsOf: small).count
+        try Data(repeating: 7, count: size).write(to: small)
+        let s = try server(log: "second.log")
+        let d = downloader(s, manifest: second) { $0.donors = { [donor] } }
+        let medium = second.files.first { $0.path == "weights/medium.bin" }!.size
+        XCTAssertEqual(d.sharedBytes(), second.totalBytes - medium)
+        XCTAssertEqual(d.start(allowCellular: false), .started)
+        wait("second installed") { d.snapshot.phase == .installed }
+        try assertInstalled(second)
+        let asked = Set(s.entries().map(\.path))
+        XCTAssertEqual(asked, ["weights/medium.bin", "config.json"])
+        XCTAssertTrue(ModelStore.isListedModel(dir: d.store.finalDir))
+        XCTAssertFalse(ModelStore.isListedModel(dir: first.store.finalDir))
+        XCTAssertTrue(first.store.finalExists)
     }
 
     func testKillInTheMiddleOfAFileThenResume() throws {
@@ -376,18 +410,59 @@ final class DownloadTests: XCTestCase {
     }
 
     func testAFolderCopiedByCableIsUsedAsItIs() throws {
-        // The copy-by-cable path: a folder with the model's name is already in Documents.
+        // The copy-by-cable path: a complete folder with the model's name is already in Documents.
+        let s = try server()
+        let first = downloader(s)
+        first.restoreAndWait()
+        XCTAssertEqual(first.start(allowCellular: false), .started)
+        wait("installed") { first.snapshot.phase == .installed }
+        let requests = s.entries().count
+        let d = downloader(s)
+        d.restoreAndWait()
+        XCTAssertEqual(d.snapshot.phase, .installed)
+        XCTAssertEqual(d.start(allowCellular: false), .alreadyInstalled)
+        Thread.sleep(forTimeInterval: 0.3)
+        XCTAssertEqual(s.entries().count, requests, "nothing is asked for")
+    }
+
+    func testAnIncompleteFolderIsNotInstalledAndDownloadCompletesIt() throws {
+        // An empty model folder (or one with config.json only) is not a model, and Download is not refused.
         let s = try server()
         let folder = documents.appendingPathComponent(Self.manifest.folder)
         try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
         try Data("{}".utf8).write(to: folder.appendingPathComponent("config.json"))
         let d = downloader(s)
         d.restoreAndWait()
-        XCTAssertEqual(d.snapshot.phase, .installed)
-        XCTAssertEqual(d.start(allowCellular: false), .alreadyInstalled)
-        Thread.sleep(forTimeInterval: 0.3)
-        XCTAssertEqual(s.entries().count, 0)
-        XCTAssertEqual(try Data(contentsOf: folder.appendingPathComponent("config.json")), Data("{}".utf8), "the folder is not touched")
+        XCTAssertEqual(d.snapshot.phase, .idle)
+        XCTAssertEqual(try Data(contentsOf: folder.appendingPathComponent("config.json")), Data("{}".utf8),
+                       "the folder is not touched before Download")
+        XCTAssertEqual(d.start(allowCellular: false), .started)
+        wait("installed") { d.snapshot.phase == .installed }
+        try assertInstalled()
+    }
+
+    func testACutShortFileIsFetchedAgainAndTheGoodOnesAreKept() throws {
+        let s = try server()
+        let first = downloader(s)
+        first.restoreAndWait()
+        XCTAssertEqual(first.start(allowCellular: false), .started)
+        wait("installed") { first.snapshot.phase == .installed }
+        let store = ModelStore(manifest: Self.manifest, documents: documents)
+        let biggest = Self.manifest.files.max { $0.size < $1.size }!
+        let cut = store.finalDir.appendingPathComponent(biggest.path)
+        let h = try FileHandle(forWritingTo: cut)
+        try h.truncate(atOffset: UInt64(biggest.size / 2))
+        try h.close()
+        XCTAssertFalse(store.finalComplete)
+        let before = s.entries().count
+        let d = downloader(s)
+        d.restoreAndWait()
+        XCTAssertNotEqual(d.snapshot.phase, .installed)
+        XCTAssertEqual(d.start(allowCellular: false), .started)
+        wait("installed") { d.snapshot.phase == .installed }
+        try assertInstalled()
+        let asked = Set(s.entries().dropFirst(before).map { $0.path })
+        XCTAssertEqual(asked.count, 1, "only the cut file is asked for again: \(asked)")
     }
 
     // MARK: Pause, cancel, delete
@@ -492,6 +567,47 @@ final class DownloadTests: XCTestCase {
         try Data("12345".utf8).write(to: bad)
         XCTAssertTrue(store.segmentsOnDisk().isEmpty)
         XCTAssertFalse(FileManager.default.fileExists(atPath: bad.path))
+    }
+
+    /// A download that stops on one file lets the pieces already coming in finish and keeps them. Before 0.4.5 every
+    /// request in flight was cancelled, and with all pieces handed over at once that threw away many GB.
+    func testAFailureLetsThePiecesInFlightFinishAndKeepsThem() throws {
+        var m = Self.manifest!
+        let big = m.files.first { $0.path == Self.bigName }!
+        m.files = [.init(path: "weights/not-on-server.bin", size: 10, sha256: String(repeating: "0", count: 64)), big]
+        m.totalBytes = 10 + big.size
+        let s = try server(["--rate", "30000000"])
+        let d = downloader(s, manifest: m)
+        d.restoreAndWait()
+        XCTAssertEqual(d.start(allowCellular: false), .started)
+        wait("failed") { if case .failed = d.snapshot.phase { return true } else { return false } }
+        // The two pieces of the big file asked for next to the missing file run on to the end.
+        wait("pieces finished", timeout: 30) {
+            let pieces = s.entries().filter { $0.path == Self.bigName && $0.status == 206 }
+            return pieces.count == 2 && pieces.allSatisfy { $0.sent == $0.length && $0.length == Self.segment }
+        }
+        wait("pieces kept") { d.store.bytesPresent().total == 2 * Self.segment }
+        XCTAssertEqual(d.snapshot.phase, .failed("The download stopped: the file was not found on the server."))
+    }
+
+    /// While the app is open only `tasksInFlight` requests are out; in the background `backgroundTasksInFlight`.
+    func testTheBackgroundHandsOverMorePieces() throws {
+        var m = Self.manifest!
+        m.files = [m.files.first { $0.path == Self.bigName }!]
+        m.totalBytes = m.files[0].size
+        let s = try server(["--rate", "2000000"])
+        let d = downloader(s, manifest: m) { $0.tasksInFlight = 2; $0.backgroundTasksInFlight = 5 }
+        d.restoreAndWait()
+        XCTAssertEqual(d.start(allowCellular: false), .started)
+        wait("first requests") { s.entries().isEmpty == false || d.snapshot.doneBytes > 0 }
+        Thread.sleep(forTimeInterval: 1)
+        XCTAssertEqual(d.inFlightCount, 2)
+        let handedOver = expectation(description: "handed over")
+        d.setInBackground(true) { handedOver.fulfill() }
+        wait(for: [handedOver], timeout: 10)
+        XCTAssertEqual(d.inFlightCount, 5)
+        d.setInBackground(false)
+        d.pause()
     }
 
     func testServerGoneThenBackOnResume() throws {

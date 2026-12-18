@@ -61,4 +61,31 @@ final class SentenceChunkerTests: XCTestCase {
         chunker.reset()
         XCTAssertEqual(chunker.push("One two three four five six seven "), ["One two three four five six"])
     }
+
+    func testFencedCodeIsAnnouncedOnceAndNotRead() {
+        XCTAssertEqual(spoken("Here is the game.\n```html\n<canvas id=\"c\"></canvas>\n<script>\nlet x = 0;\n</script>\n```\nTap to start."),
+                       ["Here is the game.", SentenceChunker.codeNote, "Tap to start."])
+    }
+
+    func testUnfencedHtmlIsNotRead() {
+        XCTAssertEqual(spoken("<!DOCTYPE html><html><head><style>body{margin:0;padding:0;overflow:hidden}</style>\n</head></html>\n"),
+                       [SentenceChunker.codeNote])
+    }
+
+    func testCssAndScriptLinesAreNotRead() {
+        XCTAssertEqual(spoken("Try this.\nbody { margin: 0; }\nconst c = document.getElementById('c');\nDone."),
+                       ["Try this.", SentenceChunker.codeNote, "Done."])
+    }
+
+    func testOrdinaryProseIsUnchanged() {
+        XCTAssertEqual(spoken("Helsinki is the capital. It has about 680,000 people; it is by the sea."),
+                       ["Helsinki is the capital.", "It has about 680,000 people; it is by the sea."])
+    }
+
+    func testANewAnswerAnnouncesCodeAgain() {
+        var c = SentenceChunker()
+        _ = c.push("```js\nlet a = 1;\n```\n")
+        _ = c.flush()
+        XCTAssertEqual(c.push("```js\n"), [SentenceChunker.codeNote])
+    }
 }

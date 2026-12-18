@@ -15,6 +15,12 @@ struct SentenceChunker {
     static let earlyWords = 6
     private var buffer = ""
     private var first = true
+    /// Inside a ``` fence: nothing is spoken until it closes.
+    private var inCode = false
+    /// The answer's code was announced once already.
+    private var saidCode = false
+    /// Spoken once per answer in place of code or markup, which the synthesizer would read symbol by symbol.
+    static let codeNote = "The code is on the screen."
 
     /// Feed a streamed piece; returns the sentences completed by it, already cleaned for speech.
     mutating func push(_ text: String) -> [String] {
@@ -34,7 +40,7 @@ struct SentenceChunker {
                     .filter { $0.contains(where: \.isLetter) }.count >= Self.earlyClauseWords
             }
             if cut {
-                let sentence = Self.speakable(String(buffer[..<next]))
+                let sentence = spoken(String(buffer[..<next]))
                 if !sentence.isEmpty { out.append(sentence); first = false }
                 buffer.removeSubrange(..<next)
                 scan = buffer.startIndex
@@ -43,7 +49,7 @@ struct SentenceChunker {
             }
         }
         if first, let end = Self.earlyWordsEnd(buffer) {
-            let piece = Self.speakable(String(buffer[..<end]))
+            let piece = spoken(String(buffer[..<end]))
             if !piece.isEmpty { out.append(piece); first = false }
             buffer.removeSubrange(..<end)
         }
@@ -75,13 +81,35 @@ struct SentenceChunker {
 
     /// End of answer: returns whatever is left, cleaned, or nil if nothing speakable remains.
     mutating func flush() -> String? {
-        let rest = Self.speakable(buffer)
-        buffer = ""
-        first = true
+        let rest = spoken(buffer)
+        reset()
         return rest.isEmpty ? nil : rest
     }
 
-    mutating func reset() { buffer = ""; first = true }
+    mutating func reset() { buffer = ""; first = true; inCode = false; saidCode = false }
+
+    /// A cut piece as it should be spoken: code (inside a fence, or a line that reads as HTML, CSS or script)
+    /// becomes `codeNote` once per answer and silence after that; anything else is `speakable`.
+    private mutating func spoken(_ raw: String) -> String {
+        let fences = raw.components(separatedBy: "```").count - 1
+        guard inCode || fences > 0 || Self.looksLikeCode(raw) else { return Self.speakable(raw) }
+        if fences % 2 == 1 { inCode.toggle() }
+        if saidCode { return "" }
+        saidCode = true
+        return Self.codeNote
+    }
+
+    /// A line of markup or code: starts with a tag, closes one, or ends like a statement or block.
+    static func looksLikeCode(_ raw: String) -> Bool {
+        let t = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !t.isEmpty else { return false }
+        if t.hasPrefix("<") && t.contains(">") { return true }
+        if t.contains("</") || t.contains("/>") { return true }
+        if let last = t.last, "{};".contains(last) { return true }
+        if t.hasPrefix("}") { return true }
+        return t.range(of: #"^(const|let|var|function|return|if|for|while)\b.*[=({]"#, options: .regularExpression) != nil
+            || t.range(of: #"[A-Za-z0-9_\]\)]\s*(=>|===|!==|\+=|-=)\s*"#, options: .regularExpression) != nil
+    }
 
     /// Strips markdown so the synthesizer does not read symbols aloud.
     /// Returns "" when nothing pronounceable is left (rules, fences, blank lines).

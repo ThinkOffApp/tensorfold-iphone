@@ -1,0 +1,19 @@
+# The app with the Caramel voice: xcodegen generate --spec project-caramel.yml
+# vendor/mlx-swift is a checkout of ml-explore/mlx-swift 0.33.1 with its Metal sources moved out, and vendor/mlx.metallib
+# those sources compiled for iPhone (scripts/build_ios_sensors.sh with CARAMEL=1 uses both).
+include: [project.yml]
+packages:
+  mlx-swift:
+    path: vendor/mlx-swift
+targets:
+  TensorFold:
+    sources:
+      - path: Resources/caramel-rope.json
+        buildPhase: resources
+      - path: Resources/caramel-quiet.json
+        buildPhase: resources
+      - path: vendor/mlx.metallib
+        buildPhase: resources
+    dependencies:
+      - package: mlx-swift
+        product: MLX

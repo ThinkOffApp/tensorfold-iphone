@@ -1,0 +1,349 @@
+import StoreKit
+import SwiftUI
+
+/// LocalFrontier Premium: one auto-renewing monthly subscription sold through the App Store (StoreKit 2), with the
+/// 3-day free trial set as its introductory offer in App Store Connect. The free app (chat, voice, Live Canvas,
+/// Connect, model downloads) never needs it. Crew access is an App Store offer code, redeemed in Apple's own sheet;
+/// the app has no unlock codes of its own (App Store Review Guideline 3.1.1).
+///
+/// The entitlement is the App Store's: `Transaction.currentEntitlements`, checked at start, after every purchase,
+/// restore or redemption, and on `Transaction.updates`. The last verified answer and its expiry date are kept so a
+/// phone that is offline (the point of this app) keeps Premium until the period the App Store vouched for ends.
+@MainActor
+final class Premium: ObservableObject {
+    static let shared = Premium()
+
+    static let monthlyID = "app.localfrontier.ios.premium.monthly"
+    static let productIDs = [monthlyID]
+
+    private static let cacheKey = "premium.entitledUntil"
+    /// Days past the vouched-for expiry that an offline phone keeps Premium, for a renewal it could not yet see.
+    private static let offlineGraceDays = 3.0
+
+    @Published private(set) var isPremium = false
+    @Published private(set) var products: [Product] = []
+    @Published private(set) var trialEligible = false
+    @Published private(set) var busy = false
+    @Published var problem: String?
+    /// The active subscription's renewal or end date, for the status line.
+    @Published private(set) var activeUntil: Date?
+    @Published private(set) var willRenew = true
+
+    private var updates: Task<Void, Never>?
+
+    private init() {
+        if let until = UserDefaults.standard.object(forKey: Self.cacheKey) as? Date {
+            isPremium = until.addingTimeInterval(Self.offlineGraceDays * 86_400) > Date()
+            activeUntil = until
+        }
+        // Renewals, refunds, Ask to Buy approvals and offer codes redeemed outside the app arrive here.
+        updates = Task { [weak self] in
+            for await result in Transaction.updates {
+                if case .verified(let transaction) = result { await transaction.finish() }
+                await self?.refresh()
+            }
+        }
+        Task { await refresh() }
+    }
+
+    deinit { updates?.cancel() }
+
+    var monthly: Product? { products.first { $0.id == Self.monthlyID } }
+    /// True once the App Store has returned the product: the menu row and the paywall show only then.
+    var isAvailable: Bool { monthly != nil }
+
+    func load() async {
+        guard products.isEmpty else { return }
+        do {
+            products = try await Product.products(for: Self.productIDs)
+        } catch {
+            products = []
+        }
+        await updateTrialEligibility()
+    }
+
+    /// Asks StoreKit which Premium transaction is current. With no connection StoreKit answers from its own cache;
+    /// if that has nothing, the saved expiry date stands.
+    /// Refreshes can overlap (start, Transaction.updates, after a purchase); only the newest one applies its answer.
+    private var generation = 0
+
+    func refresh() async {
+        generation += 1
+        let mine = generation
+        var until: Date?
+        var renews = true
+        for await result in Transaction.currentEntitlements {
+            guard case .verified(let t) = result, Self.productIDs.contains(t.productID), t.revocationDate == nil else { continue }
+            let end = t.expirationDate ?? .distantFuture
+            if until == nil || end > until! { until = end }
+        }
+        // The subscription's status says outright whether a period is running; a transaction alone can still carry
+        // a future expiry date after the App Store has ended it.
+        var ended = false
+        if let product = monthly, let statuses = try? await product.subscription?.status, !statuses.isEmpty {
+            for status in statuses {
+                if case .verified(let info) = status.renewalInfo { renews = info.willAutoRenew }
+            }
+            ended = !statuses.contains { $0.state == .subscribed || $0.state == .inGracePeriod }
+        }
+        if ended { until = Date.distantPast }
+        // Transaction.latest is asked before anything is applied, so a newer refresh can still take over.
+        var lastEnded = false
+        if until == nil, let latest = await Transaction.latest(for: Self.monthlyID), case .verified(let t) = latest {
+            lastEnded = t.revocationDate != nil || (t.expirationDate ?? .distantFuture) <= Date()
+        }
+        guard mine == generation else { return }
+        willRenew = renews
+        if let until, until > Date() {
+            UserDefaults.standard.set(until, forKey: Self.cacheKey)
+            activeUntil = until
+            isPremium = true
+        } else if until != nil {
+            // The App Store says the last period has ended (expired, cancelled or refunded).
+            UserDefaults.standard.removeObject(forKey: Self.cacheKey)
+            activeUntil = nil
+            isPremium = false
+        }
+        if until == nil {
+            // No current entitlement. If StoreKit still has the last Premium transaction and it has ended (expired,
+            // refunded or revoked), Premium is off. If it has no transaction at all (an empty cache on an offline
+            // phone), the saved date stands, so a paid period is not lost; it ends with that date plus the grace days.
+            if lastEnded {
+                UserDefaults.standard.removeObject(forKey: Self.cacheKey)
+                activeUntil = nil
+                isPremium = false
+            } else if let saved = UserDefaults.standard.object(forKey: Self.cacheKey) as? Date {
+                isPremium = saved.addingTimeInterval(Self.offlineGraceDays * 86_400) > Date()
+            } else {
+                isPremium = false
+            }
+        }
+        await updateTrialEligibility()
+    }
+
+    private func updateTrialEligibility() async {
+        // Before the product has loaded there is nothing to say; keep the last answer.
+        guard let sub = monthly?.subscription else { return }
+        guard sub.introductoryOffer != nil else { trialEligible = false; return }
+        trialEligible = await sub.isEligibleForIntroOffer
+    }
+
+    func buy() async {
+        guard let product = monthly, !busy else { return }
+        busy = true
+        problem = nil
+        defer { busy = false }
+        do {
+            switch try await product.purchase() {
+            case .success(.verified(let transaction)):
+                await transaction.finish()
+                await refresh()
+            case .success(.unverified(let transaction, _)):
+                await transaction.finish()
+                problem = "The App Store could not verify this purchase."
+            case .pending:
+                problem = "The purchase is waiting for approval."
+            case .userCancelled:
+                break
+            @unknown default:
+                break
+            }
+        } catch {
+            problem = error.localizedDescription
+        }
+    }
+
+    /// "Restore purchases": asks the App Store to sync this Apple Account's transactions (it may ask to sign in).
+    func restore() async {
+        guard !busy else { return }
+        busy = true
+        problem = nil
+        defer { busy = false }
+        do {
+            try await AppStore.sync()
+            await refresh()
+            if !isPremium { problem = "No Premium subscription was found for this Apple Account." }
+        } catch {
+            problem = error.localizedDescription
+        }
+    }
+
+    /// Price and trial line for the paywall, in the App Store's own words and currency.
+    var offerLine: String {
+        guard let product = monthly else { return "" }
+        let price = "\(product.displayPrice) per month"
+        if trialEligible, let intro = product.subscription?.introductoryOffer, intro.paymentMode == .freeTrial {
+            return "\(Self.describe(intro.period)) free, then \(price)"
+        }
+        return price
+    }
+
+    static func describe(_ period: Product.SubscriptionPeriod) -> String {
+        let unit: String
+        switch period.unit {
+        case .day: unit = period.value == 1 ? "day" : "days"
+        case .week: unit = period.value == 1 ? "week" : "weeks"
+        case .month: unit = period.value == 1 ? "month" : "months"
+        case .year: unit = period.value == 1 ? "year" : "years"
+        @unknown default: unit = "periods"
+        }
+        return "\(period.value) \(unit)"
+    }
+}
+
+/// The Premium screen: what it adds, the price and trial as the App Store gives them, Subscribe, Restore purchases,
+/// Redeem code (Apple's offer-code sheet) and, once subscribed, Manage subscription. The auto-renewal terms and the
+/// Terms of Use and Privacy links are on the screen itself, as App Review requires for subscriptions.
+struct PremiumView: View {
+    @ObservedObject var premium: Premium
+    @Environment(\.dismiss) private var dismiss
+    @State private var redeeming = false
+    @State private var managing = false
+
+    static let termsURL = URL(string: "https://www.apple.com/legal/internet-services/itunes/dev/stdeula/")!
+    static let privacyURL = URL(string: "https://localfrontier.app/privacy/")!
+
+    /// What Premium adds. Free stays free: chat, voice, Live Canvas, Connect and model downloads.
+    static let features: [(icon: String, title: String, detail: String)] = [
+        ("wand.and.stars", "Agent tools", "Calendar, reminders, timers and messages, each confirmed by you."),
+        ("note.text", "Notes memory", "The chat remembers what you asked it to keep, on this phone only."),
+        ("sparkles", "New features first", "Group chats, colour themes and layouts for new iPhones as they land."),
+    ]
+
+    var body: some View {
+        NavigationStack {
+            ZStack {
+                TFTheme.bg.ignoresSafeArea()
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 16) {
+                        HStack(spacing: 8) {
+                            TensorFoldLogoIcon(size: 30)
+                            Text("LocalFrontier Premium")
+                                .font(.title3.weight(.bold))
+                                .foregroundStyle(.white)
+                        }
+                        .padding(.top, 8)
+
+                        Text("Everything still runs on this phone. Chat, voice, Live Canvas and Connect stay free; Premium adds:")
+                            .font(.subheadline)
+                            .foregroundStyle(TFTheme.textSoft)
+                            .fixedSize(horizontal: false, vertical: true)
+
+                        VStack(spacing: 10) {
+                            ForEach(Self.features, id: \.title) { f in
+                                HStack(alignment: .top, spacing: 12) {
+                                    Image(systemName: f.icon)
+                                        .font(.system(size: 18, weight: .semibold))
+                                        .foregroundStyle(TFTheme.hotpink)
+                                        .frame(width: 26)
+                                    VStack(alignment: .leading, spacing: 2) {
+                                        Text(f.title).font(.subheadline.weight(.semibold)).foregroundStyle(.white)
+                                        Text(f.detail).font(.caption).foregroundStyle(TFTheme.textMuted)
+                                            .fixedSize(horizontal: false, vertical: true)
+                                    }
+                                    Spacer(minLength: 0)
+                                }
+                                .padding(12)
+                                .background(TFTheme.surface, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+                                .overlay(RoundedRectangle(cornerRadius: 14, style: .continuous).stroke(TFTheme.border, lineWidth: 1))
+                            }
+                        }
+
+                        if premium.isPremium {
+                            subscribedCard
+                        } else if premium.isAvailable {
+                            subscribeButton
+                        } else {
+                            Text("Premium is not available right now. Check the connection and try again.")
+                                .font(.footnote).foregroundStyle(TFTheme.textMuted)
+                        }
+
+                        if let problem = premium.problem {
+                            Text(problem).font(.footnote).foregroundStyle(TFTheme.textMuted)
+                        }
+
+                        HStack(spacing: 18) {
+                            Button("Restore purchases") { Task { await premium.restore() } }
+                            Button("Redeem code") { redeeming = true }
+                        }
+                        .font(.footnote.weight(.semibold))
+                        .tint(TFTheme.lavender)
+                        .disabled(premium.busy)
+
+                        Text("Payment is charged to your Apple Account at confirmation. The subscription renews automatically each month at the price shown unless it is cancelled at least 24 hours before the end of the current period; your account is charged for the renewal within 24 hours before that. A free trial, if offered, ends when you subscribe. Manage or cancel anytime in your Apple Account settings.")
+                            .font(.caption2)
+                            .foregroundStyle(TFTheme.textMuted)
+                            .fixedSize(horizontal: false, vertical: true)
+
+                        HStack(spacing: 18) {
+                            Link("Terms of Use", destination: Self.termsURL)
+                            Link("Privacy Policy", destination: Self.privacyURL)
+                        }
+                        .font(.caption.weight(.semibold))
+                        .tint(TFTheme.lavender)
+                    }
+                    .padding(16)
+                }
+            }
+            .navigationTitle("Premium")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbarColorScheme(.dark, for: .navigationBar)
+            .toolbar {
+                ToolbarItem(placement: .topBarTrailing) {
+                    Button("Done") { dismiss() }.tint(TFTheme.hotpink)
+                }
+            }
+            .offerCodeRedemption(isPresented: $redeeming) { _ in
+                Task { await premium.refresh() }
+            }
+            .manageSubscriptionsSheet(isPresented: $managing)
+        }
+        .preferredColorScheme(.dark)
+        .task { await premium.load(); await premium.refresh() }
+        .onDisappear { premium.problem = nil }
+    }
+
+    private var subscribeButton: some View {
+        Button {
+            Task { await premium.buy() }
+        } label: {
+            VStack(spacing: 3) {
+                if premium.busy {
+                    ProgressView().tint(.white)
+                } else {
+                    Text(premium.trialEligible ? "Start free trial" : "Subscribe")
+                        .font(.headline)
+                        .foregroundStyle(.white)
+                    Text(premium.offerLine)
+                        .font(.caption)
+                        .foregroundStyle(.white.opacity(0.85))
+                }
+            }
+            .frame(maxWidth: .infinity)
+            .padding(.vertical, 12)
+            .background(TFTheme.userBubbleGradient, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+        }
+        .buttonStyle(.plain)
+        .disabled(premium.busy)
+    }
+
+    private var subscribedCard: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            Label("Premium is on", systemImage: "checkmark.seal.fill")
+                .font(.headline)
+                .foregroundStyle(.white)
+            if let until = premium.activeUntil, until < .distantFuture {
+                Text("\(premium.willRenew ? "Renews" : "Ends") \(until.formatted(date: .abbreviated, time: .omitted)).")
+                    .font(.footnote)
+                    .foregroundStyle(TFTheme.textMuted)
+            }
+            Button("Manage subscription") { managing = true }
+                .font(.footnote.weight(.semibold))
+                .tint(TFTheme.lavender)
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .padding(14)
+        .background(TFTheme.surface, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+        .overlay(RoundedRectangle(cornerRadius: 14, style: .continuous).stroke(TFTheme.hotpink.opacity(0.4), lineWidth: 1))
+    }
+}

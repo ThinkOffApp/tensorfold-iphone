@@ -92,9 +92,19 @@ struct ModelDownloadView: View {
     @ObservedObject var downloads: ModelDownloadCenter
     @State private var allowCellular = false
     @State private var space: SpaceDecision?
+    /// Bytes another model on the phone already has.
+    @State private var shared: Int64 = 0
     @State private var notice: String?
     @State private var confirmCancel = false
+    @State private var showGame = false
+    @State private var showAbout = false
+    /// The personal answers in one line, or nil while none are saved.
+    @State private var aboutSummary = PersonalStore.summary
     @State private var confirmDelete = false
+    /// Check installed model: the line shown while it runs or after it ended, and the flag Stop sets.
+    @State private var checkText: String?
+    @State private var checkRunning = false
+    @State private var checkStop = StopFlag()
 
     var body: some View {
         ZStack {
@@ -117,7 +127,42 @@ struct ModelDownloadView: View {
         .toolbarColorScheme(.dark, for: .navigationBar)
         .onAppear {
             space = downloads.space(family)
+            shared = downloads.shared(family)
             allowCellular = downloads.snapshot(family).allowCellular
+            aboutSummary = PersonalStore.summary
+        }
+        .sheet(isPresented: $showAbout, onDismiss: {
+            // Swiped away counts as skipped: it is not shown again by itself.
+            UserDefaults.standard.set(true, forKey: PersonalStore.shownKey)
+            aboutSummary = PersonalStore.summary
+        }) {
+            PersonalStartSheet {
+                showAbout = false
+                aboutSummary = PersonalStore.summary
+                chat.personalChanged()
+            }
+        }
+    }
+
+    /// Something useful during the long wait: "Tell LocalFrontier about you" until answers are saved, then a one-line
+    /// summary of them with Edit.
+    @ViewBuilder private var aboutYou: some View {
+        if let aboutSummary {
+            TFCard(title: "About you") {
+                HStack(spacing: 10) {
+                    Text(aboutSummary)
+                        .font(.footnote)
+                        .foregroundStyle(TFTheme.textSoft)
+                        .lineLimit(1)
+                        .truncationMode(.tail)
+                    Spacer(minLength: 0)
+                    Button("Edit") { showAbout = true }
+                        .font(.footnote.weight(.semibold))
+                        .tint(TFTheme.hotpink)
+                }
+            }
+        } else {
+            TFBigButton(title: "Tell LocalFrontier about you", filled: false) { showAbout = true }
         }
     }
 
@@ -135,7 +180,7 @@ struct ModelDownloadView: View {
                 ModelCreditsCard(manifest: manifest)
             }
         } else {
-            TFCard(title: "Not on this iPhone") {
+            TFCard(title: "Not on this \(ThisDevice.name)") {
                 Text(family.missingModelHint).font(.footnote).foregroundStyle(TFTheme.textSoft)
             }
         }
@@ -150,9 +195,12 @@ struct ModelDownloadView: View {
                 .foregroundStyle(.white)
             TFRow(label: "Size", value: PlainFormat.bytes(manifest.totalBytes))
             TFRow(label: "Files", value: "\(manifest.files.count)")
+            if shared > 0 {
+                TFRow(label: "Already on this \(ThisDevice.name)", value: PlainFormat.bytes(shared))
+            }
             TFRow(label: "From", value: "huggingface.co/\(manifest.repo)")
         }
-        TFCard(title: "Space on this iPhone") {
+        TFCard(title: "Space on this \(ThisDevice.name)") {
             switch space {
             case .fits(let needed, let free):
                 TFRow(label: "Free now", value: PlainFormat.bytes(free))
@@ -177,14 +225,14 @@ struct ModelDownloadView: View {
         TFCard(title: "Before you start") {
             Text("The download needs Wi-Fi and can take a long time, up to several hours on a slow line.")
             Text("It keeps going when you leave the app. If you swipe the app away, it waits until you open it again.")
-            Text("Keep the iPhone on its charger if you can.")
+            Text("Keep the \(ThisDevice.name) on its charger if you can.")
         }
         .font(.footnote)
         .foregroundStyle(TFTheme.textSoft)
         cellularSwitch
         if manifest.isPinned {
-            TFBigButton(title: "Download \(PlainFormat.bytes(manifest.totalBytes))") {
-                begin { downloads.start(family, allowCellular: allowCellular) }
+            TFBigButton(title: "Download \(PlainFormat.bytes(manifest.totalBytes - shared))") {
+                begin { await downloads.start(family, allowCellular: allowCellular) }
             }
             .disabled(space?.allowsStart == false)
             .opacity(space?.allowsStart == false ? 0.45 : 1)
@@ -211,8 +259,12 @@ struct ModelDownloadView: View {
         }
     }
 
-    private func begin(_ action: () -> ModelDownloader.StartResult) {
-        switch action() {
+    private func begin(_ action: @escaping @MainActor () async -> ModelDownloader.StartResult) {
+        Task { @MainActor in show(await action()) }
+    }
+
+    private func show(_ result: ModelDownloader.StartResult) {
+        switch result {
         case .started, .alreadyRunning, .alreadyInstalled:
             notice = nil
         case .notPinned:
@@ -259,20 +311,28 @@ struct ModelDownloadView: View {
         }
         switch s.phase {
         case .downloading, .checking:
-            TFBigButton(title: "Pause") { downloads.pause(family) }
+            TFBigButton(title: "Play Cache Hit while you wait") { showGame = true }
+                .fullScreenCover(isPresented: $showGame) {
+                    DownloadGameView(family: family, downloads: downloads) { showGame = false }
+                }
+            TFBigButton(title: "Pause", filled: false) { downloads.pause(family) }
         case .paused:
-            TFBigButton(title: "Resume") { begin { downloads.resume(family) } }
+            TFBigButton(title: "Resume") { begin { await downloads.resume(family) } }
         case .failed:
-            TFBigButton(title: "Try again") { begin { downloads.resume(family) } }
+            TFBigButton(title: "Try again") { begin { await downloads.resume(family) } }
         case .idle, .installed:
             EmptyView()
         }
+        aboutYou
         cellularSwitch
         TFBigButton(title: "Cancel download", filled: false) { confirmCancel = true }
             .confirmationDialog("Cancel the download and delete what was downloaded so far?", isPresented: $confirmCancel, titleVisibility: .visible) {
                 Button("Delete the download", role: .destructive) {
-                    downloads.cancel(family)
-                    space = downloads.space(family)
+                    Task { @MainActor in
+                        await downloads.cancel(family)
+                        space = downloads.space(family)
+                        shared = downloads.shared(family)
+                    }
                 }
                 Button("Keep it", role: .cancel) {}
             }
@@ -304,8 +364,42 @@ struct ModelDownloadView: View {
 
     // MARK: When it is there
 
+    /// Sizes against this build's manifest at once, then every file's SHA-256 off the main thread (minutes). No
+    /// network. The result stays on the card, selectable so it can be copied.
+    private func runCheck(_ manifest: ModelManifest, _ dir: URL) {
+        let stop = StopFlag()
+        checkStop = stop
+        checkRunning = true
+        checkText = "Checking file sizes..."
+        let started = Date()
+        DispatchQueue.global(qos: .utility).async {
+            var lastShown = Date.distantPast
+            let text: String
+            do {
+                let r = try ModelCheck.run(dir: dir, manifest: manifest, shouldStop: { stop.isStopped }) { done, total, i, n, path in
+                    let now = Date()
+                    guard now.timeIntervalSince(lastShown) > 0.25 || done == total else { return }
+                    lastShown = now
+                    let secs = now.timeIntervalSince(started)
+                    let mbs = secs > 0 ? Double(done) / 1e6 / secs : 0
+                    let left = mbs > 1 && secs > 3 ? ", about \(max(1, Int((Double(total - done) / 1e6 / mbs / 60).rounded()))) min left" : ""
+                    let line = "Verifying SHA-256: \(PlainFormat.bytes(done)) of \(PlainFormat.bytes(total)) (\(Int(mbs)) MB/s\(left))\nFile \(i) of \(n): \(path)"
+                    DispatchQueue.main.async { if checkRunning { checkText = line } }
+                }
+                text = r.summary + (r.damaged.isEmpty && r.wrongSize.isEmpty && r.missing.isEmpty ? ""
+                    : "\n\nDelete the model and download it again to replace these files.")
+            } catch {
+                text = "The check failed: \(error.localizedDescription)"
+            }
+            DispatchQueue.main.async {
+                checkRunning = false
+                checkText = text
+            }
+        }
+    }
+
     @ViewBuilder private var installed: some View {
-        TFCard(title: "On this iPhone") {
+        TFCard(title: "On this \(ThisDevice.name)") {
             Text("\(family.displayName) is ready to use.")
                 .font(.subheadline.weight(.semibold))
                 .foregroundStyle(.white)
@@ -315,20 +409,38 @@ struct ModelDownloadView: View {
             if let manifest = downloads.manifest(family), downloads.snapshot(family).phase == .installed {
                 TFRow(label: "Size", value: PlainFormat.bytes(manifest.bytesOnDisk))
             }
+            if let checkText {
+                Text(checkText)
+                    .font(.footnote)
+                    .foregroundStyle(TFTheme.textSoft)
+                    .textSelection(.enabled)
+            }
+        }
+        if let manifest = downloads.manifest(family), let dir = ModelDiscovery.directory(for: family) {
+            let busy = chat.phase == .generating || chat.phase == .loading
+            if checkRunning {
+                TFBigButton(title: "Stop the check", filled: false) { checkStop.isStopped = true }
+            } else {
+                TFBigButton(title: "Check installed model", filled: false) { runCheck(manifest, dir) }
+                    .disabled(busy)
+                    .opacity(busy ? 0.45 : 1)
+            }
         }
         if downloads.canDelete(family) {
             let busy = chat.phase == .generating || chat.phase == .loading
             TFBigButton(title: "Delete model", filled: false) { confirmDelete = true }
                 .disabled(busy)
                 .opacity(busy ? 0.45 : 1)
-                .confirmationDialog("Delete \(family.displayName) from this iPhone? You can download it again later.", isPresented: $confirmDelete, titleVisibility: .visible) {
+                .confirmationDialog("Delete \(family.displayName) from this \(ThisDevice.name)? You can download it again later.", isPresented: $confirmDelete, titleVisibility: .visible) {
                     Button("Delete model", role: .destructive) {
-                        do {
-                            try downloads.deleteModel(family)
-                            notice = nil
-                            space = downloads.space(family)
-                        } catch {
-                            notice = "The model could not be deleted: \(error.localizedDescription)"
+                        Task { @MainActor in
+                            do {
+                                try await downloads.deleteModel(family)
+                                notice = nil
+                                space = downloads.space(family)
+                            } catch {
+                                notice = "The model could not be deleted: \(error.localizedDescription)"
+                            }
                         }
                     }
                     Button("Keep it", role: .cancel) {}
@@ -358,7 +470,7 @@ struct ModelsSheet: View {
                                         Text(family.displayName)
                                             .font(.subheadline.weight(.semibold))
                                             .foregroundStyle(.white)
-                                        Text(chat.availableModels.contains(family) ? "On this iPhone" : "Not on this iPhone: \(downloads.pickerNote(family))")
+                                        Text(chat.availableModels.contains(family) ? "On this \(ThisDevice.name)" : "Not on this \(ThisDevice.name): \(downloads.pickerNote(family))")
                                             .font(.caption)
                                             .foregroundStyle(TFTheme.textMuted)
                                     }
@@ -423,11 +535,15 @@ extension ContentView {
     /// A model folder appeared or went away: look again, and load or unload the selected model to match.
     func modelsChanged() {
         chat.availableModels = ModelDiscovery.availableFamilies()
+        // The model from the user's list is gone with its list: back to the app's own.
+        if !ModelFamily.offered.contains(chat.selectedModel) { chat.switchModel(to: .qwen4) }
         let present = chat.availableModels.contains(chat.selectedModel)
         if chat.phase.isFailure, present {
             chat.load()
         } else if chat.phase == .ready, !present {
             chat.reload()
+        } else {
+            chat.draftHeadMayHaveArrived()
         }
     }
 }

@@ -1,0 +1,95 @@
+{
+ "schema": 1,
+ "family": "minicpm5-15b",
+ "name": "MiniCPM5-15B-A2.5B (NVFP4)",
+ "folder": "MiniCPM5-15B-A2.5B-NVFP4-experts",
+ "repo": "ThinkOff/MiniCPM5-15B-A2.5B-NVFP4-experts",
+ "revision": "957bde59a6bcebacba1c597597d8c6dffd5dc9d1",
+ "revisionSource": "Hugging Face API, main at 17 Dec 2026",
+ "license": {
+  "id": "apache-2.0",
+  "name": "Apache License 2.0",
+  "url": "https://www.apache.org/licenses/LICENSE-2.0"
+ },
+ "attribution": [
+  "MiniCPM5-15B-A2.5B is a model by OpenBMB (huggingface.co/openbmb/MiniCPM5-15B-A2.5B).",
+  "ThinkOff converted its experts to NVFP4. The app quantizes the other weights to 8 bits when it loads them."
+ ],
+ "totalBytes": 10488645690,
+ "files": [
+  {
+   "path": "config.json",
+   "size": 2343,
+   "sha256": "a11ab8f3606c77313c398705b8a09c2454a0c7bb73d2f5afcee790d9fc15d24f"
+  },
+  {
+   "path": "generation_config.json",
+   "size": 213,
+   "sha256": "9ac4f32e5f32358697a9f438a3ea89ef80e6ba786c72c49e932f9f21c122fdb1"
+  },
+  {
+   "path": "hf_quant_config.json",
+   "size": 3010,
+   "sha256": "a6a94f52beaf57414ae429375d058bdb1de7b2db6a095bac65acd2ce7e991f58"
+  },
+  {
+   "path": "tokenizer.json",
+   "size": 9894271,
+   "sha256": "3e065a558a034185fe299917b398685c1facd0169a9eea1e629eb30c171fed81"
+  },
+  {
+   "path": "tokenizer_config.json",
+   "size": 94391,
+   "sha256": "daab558a87488612988d1700dc29b9989cc05b061e67d580cebb48cd81839112"
+  },
+  {
+   "path": "special_tokens_map.json",
+   "size": 551,
+   "sha256": "82d96d7a9e6ced037f12394b7ea6a5b02e6ca87e0d11edaa8d60d9be857ce7db"
+  },
+  {
+   "path": "chat_template.jinja",
+   "size": 5862,
+   "sha256": "f921403fdf57b3c8ee5bfef4c8ede0260a80c89e1e4f51b2bf13f5fbdf707a55"
+  },
+  {
+   "path": "model.safetensors.index.json",
+   "size": 3719473,
+   "sha256": "5a3123e84c474ba4f77c8a132a8b71149dfec81d78e8fa6e8c08b8c622377c2c"
+  },
+  {
+   "path": "model-00000-of-00006.safetensors",
+   "size": 1512385940,
+   "sha256": "c9cfe7a6893991e3a6379d9150e256f71c1542dca303c7450826091f38f964cd"
+  },
+  {
+   "path": "model-00001-of-00006.safetensors",
+   "size": 1510882320,
+   "sha256": "4f244a2a78019d96386d4eb3b3e4fce8cc40272276373a96c078107685089377"
+  },
+  {
+   "path": "model-00002-of-00006.safetensors",
+   "size": 1510886096,
+   "sha256": "b1ecd505432c0e66ba466b9e33b1e5eab44143ba1644d16cbfaa7ef170ec0d27"
+  },
+  {
+   "path": "model-00003-of-00006.safetensors",
+   "size": 1510886368,
+   "sha256": "67d22196f41b297e29c7abb0a051a633ec538f7e8b7fbf3b68ca558eed479800"
+  },
+  {
+   "path": "model-00004-of-00006.safetensors",
+   "size": 1591192992,
+   "sha256": "2d05941cccd4fcf93ae7f5f487262aae0c0c43556f166da6e657e2fe228cd81c"
+  },
+  {
+   "path": "model-00005-of-00006.safetensors",
+   "size": 2838691860,
+   "sha256": "52619a64d0baef61f286c89eaa6d8c27f94587528da93e9d72e9fa8e6eb4ac95"
+  }
+ ],
+ "copies": [],
+ "notes": [
+  "Sizes and SHA-256 computed from the local conversion of 15 Dec 2026 (17 Dec 2026)."
+ ]
+}

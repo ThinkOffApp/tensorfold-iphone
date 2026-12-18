@@ -2,10 +2,13 @@
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
 <dict>
+	<!-- iOS 27.2: Game Mode raises the per-app memory limit from 6 to 8 GiB (measured on the iPhone Duo, 14 Dec 2026). -->
+	<key>LSSupportsGameMode</key>
+	<true/>
 	<key>CFBundleDevelopmentRegion</key>
 	<string>en</string>
 	<key>CFBundleDisplayName</key>
-	<string>TF Qwen4</string>
+	<string>LocalFrontier</string>
 	<key>CFBundleExecutable</key>
 	<string>$(EXECUTABLE_NAME)</string>
 	<key>CFBundleIdentifier</key>
@@ -17,19 +20,35 @@
 	<key>CFBundlePackageType</key>
 	<string>APPL</string>
 	<key>CFBundleShortVersionString</key>
-	<string>0.1</string>
+	<string>0.6</string>
 	<key>CFBundleVersion</key>
-	<string>1</string>
+	<string>$(CURRENT_PROJECT_VERSION)</string>
 	<key>ITSAppUsesNonExemptEncryption</key>
 	<false/>
 	<key>LSRequiresIPhoneOS</key>
 	<true/>
 	<key>LSSupportsOpeningDocumentsInPlace</key>
 	<true/>
+	<key>NSLocalNetworkUsageDescription</key>
+	<string>Only when you turn on Connect: other devices on your Wi-Fi can then send questions to the model on this iPhone, with the key shown in the app.</string>
 	<key>NSMicrophoneUsageDescription</key>
-	<string>TensorFold listens to your voice so you can talk to the model. Audio is transcribed on this iPhone and never leaves it.</string>
+	<string>LocalFrontier listens to your voice so you can talk to the model. Audio is transcribed on this iPhone and never leaves it.</string>
 	<key>NSSpeechRecognitionUsageDescription</key>
-	<string>TensorFold turns your speech into a prompt using on-device speech recognition only. Nothing is sent to a server.</string>
+	<string>LocalFrontier turns your speech into a prompt using on-device speech recognition only. Nothing is sent to a server.</string>
+	<key>NSAlarmKitUsageDescription</key>
+	<string>LocalFrontier schedules timers and alarms that you confirm in chat, directly on this iPhone.</string>
+	<key>NSCalendarsWriteOnlyAccessUsageDescription</key>
+	<string>LocalFrontier pre-fills calendar events you ask for so you can review and save them.</string>
+	<key>NSCalendarsUsageDescription</key>
+	<string>LocalFrontier pre-fills calendar events you ask for so you can review and save them.</string>
+	<key>NSCameraUsageDescription</key>
+	<string>LocalFrontier uses the camera so you can point at signs, posters, receipts, or objects and ask about them completely offline.</string>
+	<key>NSPhotoLibraryUsageDescription</key>
+	<string>LocalFrontier lets you pick a photo to ask about completely offline on this iPhone.</string>
+	<key>LSApplicationQueriesSchemes</key>
+	<array>
+		<string>shortcuts</string>
+	</array>
 	<key>UIFileSharingEnabled</key>
 	<true/>
 	<key>UILaunchScreen</key>
@@ -38,10 +57,20 @@
 	<array>
 		<string>arm64</string>
 		<string>metal</string>
+		<string>iphone-performance-gaming-tier</string>
 	</array>
 	<key>UISupportedInterfaceOrientations</key>
 	<array>
 		<string>UIInterfaceOrientationPortrait</string>
+		<string>UIInterfaceOrientationLandscapeLeft</string>
+		<string>UIInterfaceOrientationLandscapeRight</string>
+	</array>
+	<key>UISupportedInterfaceOrientations~ipad</key>
+	<array>
+		<string>UIInterfaceOrientationPortrait</string>
+		<string>UIInterfaceOrientationPortraitUpsideDown</string>
+		<string>UIInterfaceOrientationLandscapeLeft</string>
+		<string>UIInterfaceOrientationLandscapeRight</string>
 	</array>
 </dict>
 </plist>

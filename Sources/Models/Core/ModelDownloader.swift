@@ -18,9 +18,13 @@ public final class ModelDownloader: NSObject, URLSessionDownloadDelegate, @unche
         public var segmentBytes: Int64 = 128 << 20
         /// Transfers at the same time.
         public var connections = 2
-        /// Requests handed to the session ahead of time. A background session takes them all, so the system can
-        /// work through the whole model without waking the app. A plain session should get a few.
+        /// Requests handed to the session at a time. Over HTTP/2 a session runs nearly all of them at once, and a
+        /// piece is kept only when it is complete, so this also bounds what a cancel throws away (pause, a stall,
+        /// the app swiped away): about `tasksInFlight` x `segmentBytes`.
         public var tasksInFlight = Int.max
+        /// The same while the app is in the background, where the system wakes it again only once every request
+        /// handed over is done. nil: same as `tasksInFlight`.
+        public var backgroundTasksInFlight: Int? = nil
         public var marginBytes = SpaceDecision.defaultMargin
         /// Times one file may fail its sha256 check before the download stops.
         public var checksPerFile = 3
@@ -33,6 +37,11 @@ public final class ModelDownloader: NSObject, URLSessionDownloadDelegate, @unche
         public var callbackQueue = DispatchQueue.main
         /// Whether `restore` goes on with a download that was running when the app last quit.
         public var continueOnRestore = true
+        /// Other models on the phone, whose identical files are taken instead of downloaded.
+        public var donors: @Sendable () -> [ModelStore.Donor] = { [] }
+        /// While the app is open: seconds with no data at all before the requests in flight are dropped and asked
+        /// for again (a stuck connection otherwise waits out the session's resource timeout). 0 turns it off.
+        public var stallSeconds: Double = 120
 
         public init() {}
     }
@@ -114,7 +123,9 @@ public final class ModelDownloader: NSObject, URLSessionDownloadDelegate, @unche
     private var lastDataAt = 0.0
     private var lastPublish = 0.0
     private var ticker: DispatchSourceTimer?
-    private var backgroundCompletion: (() -> Void)?
+    private var backgroundCompletions: [() -> Void] = []
+    private var lastTick = 0.0
+    private var inBackground = false
 
     private let lock = NSLock()
     private var lockedSnapshot = Snapshot()
@@ -145,8 +156,16 @@ public final class ModelDownloader: NSObject, URLSessionDownloadDelegate, @unche
 
     /// Whether the model would fit right now. Safe from any thread.
     public func spaceDecision() -> SpaceDecision {
-        SpaceDecision.decide(bytesOnDisk: manifest.bytesOnDisk, alreadyThere: store.bytesPresent().total,
-                             margin: options.marginBytes, free: options.freeBytes(store.documents))
+        let present = store.bytesPresent()
+        return SpaceDecision.decide(bytesOnDisk: manifest.bytesOnDisk, alreadyThere: present.total + sharedBytes(present.perFile),
+                                    margin: options.marginBytes, free: options.freeBytes(store.documents))
+    }
+
+    /// Bytes a start would take from another model on the phone instead of downloading them.
+    public func sharedBytes() -> Int64 { sharedBytes(store.bytesPresent().perFile) }
+
+    private func sharedBytes(_ present: [Int64]) -> Int64 {
+        store.shared(with: options.donors()).keys.reduce(0) { $0 + manifest.files[$1].size - present[$1] }
     }
 
     // MARK: Commands
@@ -167,13 +186,19 @@ public final class ModelDownloader: NSObject, URLSessionDownloadDelegate, @unche
     public func start(allowCellular: Bool) -> StartResult {
         work.sync { () -> StartResult in
             guard !dead else { return .failed("stopped") }
-            if store.finalExists {
+            if store.finalComplete {
                 mode = .installed
                 publish(force: true)
                 return .alreadyInstalled
             }
             if mode == .active { return .alreadyRunning }
             guard manifest.isPinned else { return .notPinned }
+            if store.finalExists {
+                // An empty or cut-short model folder: keep its good files and download the rest.
+                do { try store.reopenIncompleteFinal() } catch {
+                    return .failed("Could not reuse the incomplete model folder: \(error.localizedDescription)")
+                }
+            }
             self.allowCellular = allowCellular
             return beginOnQueue()
         }
@@ -243,11 +268,25 @@ public final class ModelDownloader: NSObject, URLSessionDownloadDelegate, @unche
         }
     }
 
+    /// Requests handed to the session right now (for tests).
+    var inFlightCount: Int { work.sync { flights.count } }
+
+    /// Tells whether the app is in the background, which picks how many requests are handed over at a time.
+    /// Coming back to the foreground cancels nothing: the larger background batch runs out and is not topped up.
+    /// `done` runs on the downloader's queue once any new requests are with the session.
+    public func setInBackground(_ background: Bool, done: (() -> Void)? = nil) {
+        work.async {
+            self.inBackground = background
+            self.pump()
+            done?()
+        }
+    }
+
     /// For `application(_:handleEventsForBackgroundURLSession:completionHandler:)`: connects to the session so its
     /// finished transfers are delivered, and calls `completion` on the main queue when the system says all are in.
     public func handleBackgroundEvents(completion: @escaping () -> Void) {
         work.async {
-            self.backgroundCompletion = completion
+            self.backgroundCompletions.append(completion)
             self.attach()
         }
     }
@@ -275,7 +314,7 @@ public final class ModelDownloader: NSObject, URLSessionDownloadDelegate, @unche
     private func restoreOnQueue() {
         guard !dead else { return }
         defer { publish(force: true) }
-        if store.finalExists {
+        if store.finalComplete {
             mode = .installed
             return
         }
@@ -303,8 +342,7 @@ public final class ModelDownloader: NSObject, URLSessionDownloadDelegate, @unche
     }
 
     private func beginOnQueue() -> StartResult {
-        let space = SpaceDecision.decide(bytesOnDisk: manifest.bytesOnDisk, alreadyThere: store.bytesPresent().total,
-                                         margin: options.marginBytes, free: options.freeBytes(store.documents))
+        let space = spaceDecision()
         if case .tooSmall(let needed, let free) = space {
             return .notEnoughSpace(needed: needed, free: free)
         }
@@ -314,6 +352,7 @@ public final class ModelDownloader: NSObject, URLSessionDownloadDelegate, @unche
         } catch {
             return .failed("Could not write to the app's storage: \(error.localizedDescription)")
         }
+        store.takeShared(store.shared(with: options.donors()))
         checkFailures.removeAll()
         requestFailures.removeAll()
         rate.reset()
@@ -335,7 +374,7 @@ public final class ModelDownloader: NSObject, URLSessionDownloadDelegate, @unche
         guard mode == .active else { return }
         mode = .failed(message)
         persist(paused: true, message: message)
-        cancelTasks()
+        // Requests still running are left to finish: their pieces are kept, so Try again starts from them.
         publish(force: true)
     }
 
@@ -360,13 +399,27 @@ public final class ModelDownloader: NSObject, URLSessionDownloadDelegate, @unche
         timer.schedule(deadline: .now() + 1, repeating: 1)
         timer.setEventHandler { [weak self] in
             guard let self else { return }
-            if self.mode == .active { self.publish() } else {
+            if self.mode == .active {
+                self.checkStall()
+                self.publish()
+            } else {
                 self.ticker?.cancel()
                 self.ticker = nil
             }
         }
         ticker = timer
         timer.resume()
+    }
+
+    /// Drops and re-asks the requests in flight when none has delivered data for `stallSeconds`. Only while the app
+    /// runs: a tick that comes long after the last one means the app was suspended, and the clock starts again.
+    private func checkStall() {
+        let time = now()
+        defer { lastTick = time }
+        if lastTick > 0, time - lastTick > 5 { lastDataAt = time; return }
+        guard options.stallSeconds > 0, sessionReady, !flights.isEmpty, time - lastDataAt > options.stallSeconds else { return }
+        lastDataAt = time
+        cancelTasks()
     }
 
     // MARK: Session
@@ -390,8 +443,22 @@ public final class ModelDownloader: NSObject, URLSessionDownloadDelegate, @unche
         made.getAllTasks { [weak self] found in
             self?.work.async {
                 guard let self, !self.dead, self.session === made else { return }
-                for task in found {
-                    // Transfers that outlived the last launch. Running ones are kept, anything else is dropped.
+                // Transfers that outlived the last launch. Running ones are kept, anything else is dropped. A build
+                // before 0.4.5 handed over every piece at once: of those, the ones that have received data are kept
+                // (cancelling them loses it) and the ones that report no bytes yet only up to the current window.
+                // Cancelling those loses at most what arrived since the session's last progress count.
+                let window = self.inBackground ? (self.options.backgroundTasksInFlight ?? self.options.tasksInFlight)
+                                               : self.options.tasksInFlight
+                var unstartedRoom = max(0, window - found.filter { $0.countOfBytesReceived > 0 }.count)
+                for task in found.sorted(by: { $0.countOfBytesReceived > $1.countOfBytesReceived }) {
+                    if self.mode == .active, task.countOfBytesReceived == 0,
+                       task.state == .running || task.state == .suspended, self.flights[task.taskIdentifier] == nil {
+                        if unstartedRoom == 0 {
+                            task.cancel()
+                            continue
+                        }
+                        unstartedRoom -= 1
+                    }
                     if self.mode == .active, task.state == .running || task.state == .suspended,
                        let (file, range) = self.parse(task.taskDescription), self.flights[task.taskIdentifier] == nil {
                         self.flights[task.taskIdentifier] = Flight(file: file, range: range, received: task.countOfBytesReceived)
@@ -440,7 +507,8 @@ public final class ModelDownloader: NSObject, URLSessionDownloadDelegate, @unche
             let loose = store.segmentsOnDisk()
             var again = false
             var allVerified = true
-            var room = options.tasksInFlight - flights.count
+            let window = inBackground ? (options.backgroundTasksInFlight ?? options.tasksInFlight) : options.tasksInFlight
+            var room = window - flights.count
             for index in manifest.files.indices {
                 if store.isVerified(index) { continue }
                 allVerified = false
@@ -640,9 +708,9 @@ public final class ModelDownloader: NSObject, URLSessionDownloadDelegate, @unche
     }
 
     public func urlSessionDidFinishEvents(forBackgroundURLSession session: URLSession) {
-        let done = backgroundCompletion
-        backgroundCompletion = nil
-        if let done { DispatchQueue.main.async(execute: done) }
+        let done = backgroundCompletions
+        backgroundCompletions = []
+        for handler in done { DispatchQueue.main.async(execute: handler) }
     }
 
     public func urlSession(_ session: URLSession, didBecomeInvalidWithError error: Error?) {

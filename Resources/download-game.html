@@ -1,0 +1,388 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no, viewport-fit=cover">
+<title>Cache Hit</title>
+<style>
+  html, body { margin: 0; height: 100%; background: #0b0a10; overflow: hidden; touch-action: none;
+    font-family: -apple-system, system-ui, sans-serif; color: #f4f0fa; -webkit-user-select: none; user-select: none; }
+  canvas { display: block; width: 100vw; height: 100vh; }
+  #hud { position: fixed; top: env(safe-area-inset-top, 0); left: 0; right: 0; padding: 12px 16px 0;
+    display: flex; justify-content: space-between; font-size: 15px; pointer-events: none; }
+  #hud b { color: #ff3fb4; }
+  #dl { position: fixed; left: 16px; right: 16px; top: calc(env(safe-area-inset-top, 0px) + 40px); display: none;
+    font-size: 12px; color: #a9a3bb; pointer-events: none; }
+  #dl .bar { height: 4px; border-radius: 2px; background: #2a2636; margin-top: 4px; overflow: hidden; }
+  #dl .fill { height: 100%; width: 0; background: linear-gradient(90deg, #ff3fb4, #9b5cff); }
+  #card { position: fixed; left: 50%; top: 50%; transform: translate(-50%, -50%); width: min(86vw, 350px);
+    background: rgba(22, 20, 31, 0.96); border: 1px solid #3a3450; border-radius: 18px; padding: 22px 20px;
+    text-align: center; }
+  #card h1 { margin: 0 0 6px; font-size: 24px; }
+  #card p { margin: 6px 0 16px; color: #c9c3d8; font-size: 15px; line-height: 1.4; }
+  #card button { font: inherit; font-weight: 600; color: white; border: 0; border-radius: 999px; padding: 12px 26px;
+    background: linear-gradient(90deg, #ff3fb4, #9b5cff); }
+  #card .alt { display: block; margin: 12px auto 0; background: none; color: #a9a3bb; font-weight: 500; padding: 6px; }
+</style>
+</head>
+<body>
+<canvas id="c"></canvas>
+<div id="hud"><span>Level <b id="lv">1</b></span><span id="speed"></span><span id="goal"></span></div>
+<div id="dl"><span id="dltext">Downloading the model</span><div class="bar"><div class="fill" id="dlfill"></div></div></div>
+<div id="card"></div>
+<script>
+// Cache Hit: you are the engine. An answer streams one word at a time and every word needs one expert. RAM holds
+// a few experts; the rest wait on flash, and loading one takes several words' time, one load at a time. The next
+// words are shown ahead, so you can load an expert before its word arrives. A word whose expert is not ready stalls
+// the answer. Keep the speed (tok/s, 20 = never stalled) at or above the level's target. Plays while the model
+// downloads; the app calls window.lfDownload(fraction) with the progress and window.lfReady() when it can be used.
+
+// ---- CORE START (game rules, no drawing: tools/cachehit_tune.js, Tools/ in the iPhone repo, runs this part headless) ----
+const GLYPHS = ['●', '▲', '■', '◆', '★', '✚', '⬢', '✦', '❖', '♥'].map(g => g + '\uFE0E'); // text, not emoji
+const ECOLORS = ['#ff3fb4', '#41d1ff', '#ffd23f', '#5cffa1', '#9b5cff', '#ff7a3f', '#ff5c5c', '#7ab8ff', '#d9ff3f', '#ff9ee8'];
+const SENTENCES = [
+  'Your words stay on this phone and never touch a server.',
+  'Only three billion of the thirty five billion weights wake up for each word.',
+  'The experts wait on flash and the hot ones live in RAM.',
+  'Airplane mode is fine because nothing here needs the cloud.',
+  'A good cache guesses which expert the next word will call.',
+  'Reading the prompt is fast and writing the answer is the hard part.',
+  'Each layer asks a router which eight experts should answer.',
+  'When the phone gets warm the flash slows down so plan ahead.',
+  'Open weights and open code mean anyone can check the work.',
+  'Private by design because the model runs in your hand.',
+];
+
+// Level settings. Tuned with tools/cachehit_tune.js (see its header for the pass rates).
+function levelParams(l) {
+  const hot = l >= 5 && l % 3 === 2;                         // levels 5, 8, 11...: the phone is warm, flash is slower
+  return {
+    experts: Math.min(4 + l, 10),                          // 5, 6, 7 ... up to 10
+    slots: l <= 5 ? 3 : 4,
+    ahead: l <= 3 ? 6 : (l <= 6 ? 5 : (l <= 12 ? 4 : 3)), // words shown ahead
+    beat: Math.max(400, 580 - l * 15),                     // ms per word when nothing stalls
+    loadBeats: 2.3 + Math.min(l, 10) * 0.06 + (hot ? 0.3 : 0), // one load, in words' time
+    words: Math.min(32 + l * 6, 90),
+    goal: 15 + Math.min(l, 6) * 0.15,                       // tok/s needed, of a perfect 20
+    hot,
+  };
+}
+
+// The routing: most words call an expert from a small "topic" set that drifts, like real MoE locality.
+function makeRoute(p, rnd) {
+  const n = p.experts, topicSize = Math.min(p.slots + 1, n - 1);
+  let topic = [];
+  while (topic.length < topicSize) { const e = (rnd() * n) | 0; if (!topic.includes(e)) topic.push(e); }
+  const words = [];
+  let sentence = SENTENCES[(rnd() * SENTENCES.length) | 0].split(' '), si = 0, drift = 6 + ((rnd() * 6) | 0);
+  for (let i = 0; i < p.words; i++) {
+    if (si >= sentence.length) { sentence = SENTENCES[(rnd() * SENTENCES.length) | 0].split(' '); si = 0; }
+    if (--drift <= 0) {                                    // the topic moves on: one expert in it changes
+      let e; do { e = (rnd() * n) | 0; } while (topic.includes(e));
+      topic[(rnd() * topic.length) | 0] = e; drift = 6 + ((rnd() * 6) | 0);
+    }
+    const e = rnd() < 0.8 ? topic[(rnd() * topic.length) | 0] : (rnd() * n) | 0;
+    words.push({ w: sentence[si++], e });
+  }
+  return words;
+}
+
+function newGame(l, rnd) {
+  const p = levelParams(l);
+  const g = { p, words: makeRoute(p, rnd), idx: 0, now: 0, nextAt: 800, flashFree: 0, misses: 0, stallMs: 0, playerLoads: 0,
+              slots: [], selected: -1, done: false, startAt: 800, endAt: 0, log: [] };
+  // RAM starts with the experts the first words need, up to its size, so the start is fair.
+  for (const wd of g.words) {
+    if (g.slots.length >= p.slots) break;
+    if (!g.slots.some(s => s.e === wd.e)) g.slots.push({ e: wd.e, readyAt: 0, loadFrom: 0, used: 0 });
+  }
+  for (let e = 0; g.slots.length < p.slots; e++) if (!g.slots.some(s => s.e === e)) g.slots.push({ e, readyAt: 0, loadFrom: 0, used: 0 });
+  return g;
+}
+
+const loadMs = g => g.p.loadBeats * g.p.beat;
+function slotOf(g, e) { return g.slots.findIndex(s => s.e === e); }
+// The slot a new load goes to: the one the player picked; else the least recently used ready slot whose expert is
+// not among the shown words; else the least recently used ready slot.
+function targetSlot(g) {
+  if (g.selected >= 0) return g.selected;
+  const shown = new Set(g.words.slice(g.idx, g.idx + g.p.ahead).map(w => w.e));
+  let best = -1, bestFree = -1;
+  g.slots.forEach((s, i) => {
+    if (s.readyAt > g.now) return;
+    if (best < 0 || s.used < g.slots[best].used) best = i;
+    if (!shown.has(s.e) && (bestFree < 0 || s.used < g.slots[bestFree].used)) bestFree = i;
+  });
+  return bestFree >= 0 ? bestFree : (best >= 0 ? best : 0);
+}
+// Load expert e from flash into slot i (or the default slot). One load at a time: a second one queues behind.
+// byPlayer is false for the engine's own load after a stall; a level needs at least one load by the player.
+function load(g, e, i, byPlayer = true) {
+  if (g.done || slotOf(g, e) >= 0) return false;
+  if (i === undefined || i < 0) i = targetSlot(g);
+  const from = Math.max(g.now, g.flashFree);
+  g.flashFree = from + loadMs(g);
+  g.slots[i] = { e, readyAt: g.flashFree, loadFrom: from, used: g.now };
+  g.selected = -1;
+  if (byPlayer) g.playerLoads++;
+  return true;
+}
+// Advance the clock by dt ms. Returns events for sound and drawing.
+function tick(g, dt) {
+  const ev = [];
+  g.now += dt;
+  while (!g.done && g.now >= g.nextAt) {
+    const wd = g.words[g.idx];
+    const i = slotOf(g, wd.e);
+    if (i >= 0 && g.slots[i].readyAt <= g.nextAt) {          // hit: the word is written
+      g.slots[i].used = g.nextAt;
+      g.idx++; ev.push({ t: 'hit', e: wd.e, i });
+      g.nextAt += g.p.beat;
+      if (g.idx >= g.words.length) { g.done = true; g.endAt = g.nextAt - g.p.beat; }
+    } else {                                                 // miss: wait for it, loading it now if nobody did
+      if (i < 0) { load(g, wd.e, undefined, false); g.misses++; ev.push({ t: 'miss', e: wd.e }); }
+      const ready = g.slots[slotOf(g, wd.e)].readyAt;
+      g.stallMs += ready - g.nextAt;
+      g.nextAt = ready;
+    }
+  }
+  return ev;
+}
+// The level is cleared at the goal speed, and only if the player loaded something (no clearing by waiting).
+function cleared(g) { return speed(g) >= g.p.goal && g.playerLoads > 0; }
+// Speed so far, in tok/s on a scale where never stalling is 20.
+function speed(g) {
+  const written = g.idx, t = (g.done ? g.endAt : Math.min(g.now, g.nextAt)) - g.startAt;
+  if (written < 2 || t <= 0) return 20;
+  return Math.min(20, 20 * ((written - 1) * g.p.beat) / Math.max(t, (written - 1) * g.p.beat));
+}
+// ---- CORE END ----
+
+const cv = document.getElementById('c'), cx = cv.getContext('2d');
+let W = 0, H = 0, dpr = 1;
+function resize() {
+  dpr = Math.min(window.devicePixelRatio || 1, 3);
+  W = innerWidth; H = innerHeight;
+  cv.width = W * dpr; cv.height = H * dpr; cx.setTransform(dpr, 0, 0, dpr, 0, 0);
+}
+addEventListener('resize', resize); resize();
+
+const store = { get(k, d) { try { return +localStorage.getItem(k) || d; } catch (e) { return d; } },
+                set(k, v) { try { localStorage.setItem(k, v); } catch (e) {} } };
+let best = store.get('cachehit.best', 0);
+let game = null, level = 1, state = 'intro', flashes = [], shake = 0;
+
+// Sound, started by the first tap. A hit plays the expert's note; a stall plays a low thud.
+let ac = null;
+const SCALE = [0, 2, 4, 7, 9, 12, 14, 16, 19, 21];
+function tone(f, vol, len, type) {
+  if (!ac) return;
+  const o = ac.createOscillator(), g = ac.createGain(), t = ac.currentTime;
+  o.type = type || 'sine'; o.frequency.value = f;
+  g.gain.setValueAtTime(vol, t); g.gain.exponentialRampToValueAtTime(0.0005, t + len);
+  o.connect(g); g.connect(ac.destination); o.start(t); o.stop(t + len + 0.05);
+}
+
+// Layout, from the screen size.
+function layout() {
+  const top = 76, pad = 14;
+  const L = { pad, textY: top, textH: Math.max(90, Math.min(H * 0.22, 200)) };
+  L.queueY = L.textY + L.textH + 34; L.chipH = 44;
+  L.ramY = L.queueY + L.chipH + 52; L.ramH = Math.min(120, H * 0.15);
+  L.flashY = L.ramY + L.ramH + 58;
+  const n = game ? game.p.experts : 6, cols = n <= 5 ? n : Math.ceil(n / 2), rows = n <= 5 ? 1 : 2;
+  L.fCols = cols; L.fRows = rows; L.fW = (W - pad * 2 - (cols - 1) * 10) / cols; L.fH = Math.min(84, (H - L.flashY - 60) / rows - 10);
+  return L;
+}
+
+function slotRect(L, i) {
+  const n = game.p.slots, w = (W - L.pad * 2 - (n - 1) * 10) / n;
+  return { x: L.pad + i * (w + 10), y: L.ramY, w, h: L.ramH };
+}
+function flashRect(L, e) {
+  const r = Math.floor(e / L.fCols), c = e % L.fCols;
+  return { x: L.pad + c * (L.fW + 10), y: L.flashY + r * (L.fH + 10), w: L.fW, h: L.fH };
+}
+const inside = (r, x, y) => x >= r.x && x <= r.x + r.w && y >= r.y && y <= r.y + r.h;
+
+cv.addEventListener('pointerdown', ev => {
+  if (!ac) { try { ac = new (window.AudioContext || window.webkitAudioContext)(); } catch (err) {} }
+  if (state !== 'play' || !game) return;
+  const L = layout(), x = ev.clientX, y = ev.clientY;
+  for (let i = 0; i < game.p.slots; i++) {
+    if (inside(slotRect(L, i), x, y)) { game.selected = game.selected === i ? -1 : i; tone(660, 0.03, 0.08); return; }
+  }
+  for (let e = 0; e < game.p.experts; e++) {
+    if (inside(flashRect(L, e), x, y)) {
+      if (load(game, e)) { tone(330, 0.05, 0.15, 'triangle'); flashes.push({ e, t: 1 }); }
+      else tone(180, 0.03, 0.08);
+      return;
+    }
+  }
+});
+
+function rr(x, y, w, h, r) { cx.beginPath(); cx.roundRect ? cx.roundRect(x, y, w, h, r) : cx.rect(x, y, w, h); }
+
+let last = 0;
+function frame(ts) {
+  const dt = last ? Math.min(50, ts - last) : 16; last = ts;
+  if (state === 'play' && game) {
+    for (const e of tick(game, dt)) {
+      if (e.t === 'hit') tone(392 * Math.pow(2, SCALE[e.e] / 12), 0.04, 0.25);
+      else { tone(90, 0.12, 0.3, 'triangle'); shake = 6; }
+    }
+    hud();
+    if (game.done) finish();
+  }
+  draw();
+  requestAnimationFrame(frame);
+}
+
+function hud() {
+  document.getElementById('lv').textContent = level;
+  if (!game) return;
+  const s = speed(game);
+  document.getElementById('speed').innerHTML = `<b>${s.toFixed(1)}</b> tok/s`;
+  document.getElementById('goal').textContent = `goal ${game.p.goal.toFixed(1)}` + (game.p.hot ? ' 🔥' : '');
+}
+
+function draw() {
+  cx.fillStyle = '#0b0a10'; cx.fillRect(0, 0, W, H);
+  if (!game) return;
+  const L = layout(), g = game, p = g.p;
+  const sx = shake ? (Math.random() - 0.5) * shake : 0; shake = Math.max(0, shake - 0.5);
+  cx.save(); cx.translate(sx, 0);
+
+  // The answer so far, like a chat bubble.
+  rr(L.pad, L.textY, W - L.pad * 2, L.textH, 14); cx.fillStyle = '#16141f'; cx.fill();
+  cx.font = '15px -apple-system, system-ui, sans-serif'; cx.fillStyle = '#e8e2f5'; cx.textBaseline = 'top';
+  const words = g.words.slice(0, g.idx).map(w => w.w), lines = [];
+  let line = '';
+  for (const w of words) {
+    const t = line ? line + ' ' + w : w;
+    if (cx.measureText(t).width > W - L.pad * 2 - 24) { lines.push(line); line = w; } else line = t;
+  }
+  lines.push(line + (Math.floor(g.now / 400) % 2 ? '▍' : ''));
+  const maxLines = Math.floor((L.textH - 20) / 20);
+  lines.slice(-maxLines).forEach((t, k) => cx.fillText(t, L.pad + 12, L.textY + 10 + k * 20));
+
+  // The next words, each with the expert it needs. The first one is being written now.
+  cx.font = '12px -apple-system, system-ui, sans-serif'; cx.fillStyle = '#8d87a0';
+  cx.fillText('Next words', L.pad, L.queueY - 18);
+  let x = L.pad;
+  const stalled = !g.done && g.now > g.nextAt - 1 && slotOf(g, g.words[g.idx]?.e) >= 0 && g.slots[slotOf(g, g.words[g.idx].e)].readyAt > g.now;
+  for (let k = 0; k < p.ahead && g.idx + k < g.words.length; k++) {
+    const wd = g.words[g.idx + k];
+    cx.font = '600 14px -apple-system, system-ui, sans-serif';
+    const tw = cx.measureText(wd.w).width, w = tw + 40;
+    if (x + w > W - L.pad) break;
+    rr(x, L.queueY, w, L.chipH, 12);
+    cx.fillStyle = k === 0 ? (stalled ? '#3a1622' : '#2a2238') : '#1b1826'; cx.fill();
+    cx.strokeStyle = ECOLORS[wd.e]; cx.lineWidth = k === 0 ? 2.5 : 1.2; cx.stroke();
+    cx.fillStyle = ECOLORS[wd.e]; cx.font = '16px system-ui'; cx.fillText(GLYPHS[wd.e], x + 9, L.queueY + 13);
+    cx.fillStyle = '#f4f0fa'; cx.font = '600 14px -apple-system, system-ui, sans-serif'; cx.fillText(wd.w, x + 30, L.queueY + 14);
+    x += w + 8;
+  }
+
+  // RAM: the experts ready to use. A loading one fills up; the picked slot has a white outline.
+  cx.font = '12px -apple-system, system-ui, sans-serif'; cx.fillStyle = '#8d87a0';
+  cx.fillText('RAM (fast) · tap a slot to choose what goes', L.pad, L.ramY - 18);
+  const target = targetSlot(g);
+  for (let i = 0; i < p.slots; i++) {
+    const r = slotRect(L, i), s = g.slots[i];
+    rr(r.x, r.y, r.w, r.h, 14); cx.fillStyle = '#1b1826'; cx.fill();
+    const loading = s.readyAt > g.now;
+    if (loading) {
+      const f = Math.max(0, Math.min(1, (g.now - s.loadFrom) / (s.readyAt - s.loadFrom)));
+      cx.save(); rr(r.x, r.y, r.w, r.h, 14); cx.clip();
+      cx.fillStyle = ECOLORS[s.e] + '44'; cx.fillRect(r.x, r.y + r.h * (1 - f), r.w, r.h * f); cx.restore();
+    }
+    cx.strokeStyle = i === g.selected ? '#ffffff' : (i === target ? '#6d6585' : '#2f2a40');
+    cx.lineWidth = i === g.selected ? 2.5 : 1.5; rr(r.x, r.y, r.w, r.h, 14); cx.stroke();
+    cx.globalAlpha = loading ? 0.45 : 1;
+    cx.fillStyle = ECOLORS[s.e]; cx.font = `${Math.min(34, r.h * 0.42)}px system-ui`; cx.textAlign = 'center';
+    cx.fillText(GLYPHS[s.e], r.x + r.w / 2, r.y + r.h / 2 - 16);
+    cx.globalAlpha = 1; cx.textAlign = 'left';
+    if (loading && s.loadFrom > g.now) { cx.fillStyle = '#8d87a0'; cx.font = '11px system-ui'; cx.textAlign = 'center';
+      cx.fillText('queued', r.x + r.w / 2, r.y + r.h - 16); cx.textAlign = 'left'; }
+  }
+
+  // Flash: every expert. Tap one to load it.
+  cx.font = '12px -apple-system, system-ui, sans-serif'; cx.fillStyle = '#8d87a0';
+  cx.fillText(`Flash (slow) · loading takes ${p.loadBeats.toFixed(1)} words` + (p.hot ? ' · phone is hot' : ''), L.pad, L.flashY - 18);
+  for (let e = 0; e < p.experts; e++) {
+    const r = flashRect(L, e), inRam = slotOf(g, e) >= 0;
+    rr(r.x, r.y, r.w, r.h, 12); cx.fillStyle = inRam ? '#121019' : '#1f1b2b'; cx.fill();
+    cx.strokeStyle = inRam ? '#2a2636' : ECOLORS[e] + '88'; cx.lineWidth = 1.2; cx.stroke();
+    cx.globalAlpha = inRam ? 0.3 : 1; cx.fillStyle = ECOLORS[e]; cx.textAlign = 'center';
+    cx.font = `${Math.min(26, r.h * 0.45)}px system-ui`; cx.fillText(GLYPHS[e], r.x + r.w / 2, r.y + r.h / 2 - 12);
+    cx.globalAlpha = 1; cx.textAlign = 'left';
+  }
+  for (const f of flashes) {
+    const r = flashRect(L, f.e); cx.globalAlpha = f.t * 0.5; cx.fillStyle = '#ffffff';
+    rr(r.x, r.y, r.w, r.h, 12); cx.fill(); cx.globalAlpha = 1; f.t -= 0.06;
+  }
+  flashes = flashes.filter(f => f.t > 0);
+  const tipY = flashRect(L, p.experts - 1).y + L.fH + 22;
+  if (tipY < H - 20) {
+    cx.font = '12px -apple-system, system-ui, sans-serif'; cx.fillStyle = '#6d6585'; cx.textAlign = 'center';
+    cx.fillText('The grey-outlined RAM slot is the one a new load replaces.', W / 2, tipY); cx.textAlign = 'left';
+  }
+  cx.restore();
+}
+
+function finish() {
+  const s = speed(game), ok = cleared(game);
+  state = 'card';
+  if (ok) {
+    if (level > best) { best = level; store.set('cachehit.best', best); }
+    const next = levelParams(level + 1);
+    card(`Level ${level} cleared!`, `${s.toFixed(1)} tok/s, ${game.misses} stall${game.misses === 1 ? '' : 's'}.` +
+         ` Next: ${next.experts} experts, ${next.slots} RAM slots` + (next.hot ? ', and the phone is hot.' : '.'),
+         `Level ${level + 1}`, () => start(level + 1));
+  } else {
+    card('Too slow', (game.playerLoads === 0 ? `${s.toFixed(1)} tok/s, but the engine did all the loading. ` : `${s.toFixed(1)} of ${game.p.goal.toFixed(1)} tok/s. `) +
+         'Watch the next words and load their experts before they arrive.',
+         'Try again', () => start(level));
+  }
+}
+
+const cardEl = document.getElementById('card');
+let ready = false;
+function card(title, text, button, action) {
+  state = 'card';
+  cardEl.innerHTML = `<h1>${title}</h1><p>${text}</p><button id="go">${button}</button>` +
+    (ready ? '<button class="alt" id="chat">Start chatting</button>' : '') +
+    (best ? `<p style="margin:12px 0 0;font-size:13px;color:#8d87a0">Best: level ${best}</p>` : '');
+  cardEl.style.display = 'block';
+  document.getElementById('go').onclick = action;
+  const chat = document.getElementById('chat'); if (chat) chat.onclick = openChat;
+}
+function start(l) { cardEl.style.display = 'none'; level = l; game = newGame(l, Math.random); state = 'play'; hud(); }
+function openChat() {
+  // iPhone: a WKScriptMessageHandler named lf; Android: a JavascriptInterface named lfAndroid.
+  try { if (window.lfAndroid) { window.lfAndroid.postMessage('chat'); return; } } catch (e) {}
+  try { window.webkit.messageHandlers.lf.postMessage('chat'); } catch (e) {}
+}
+
+// Hooks for the app
+window.lfDownload = function (f) {
+  const d = document.getElementById('dl'); d.style.display = 'block';
+  const pct = Math.max(0, Math.min(1, f));
+  document.getElementById('dlfill').style.width = (pct * 100).toFixed(1) + '%';
+  document.getElementById('dltext').textContent = `Downloading the model: ${Math.floor(pct * 100)}%`;
+};
+window.lfReady = function () {
+  ready = true;
+  document.getElementById('dltext').textContent = 'Your model is ready. Finish the level, or start chatting.';
+  document.getElementById('dlfill').style.width = '100%';
+};
+
+game = newGame(1, Math.random);
+card('Cache Hit', 'You are the engine. Each word of the answer needs one expert, and only a few fit in RAM. ' +
+     'The next words are shown ahead: tap an expert on flash to load it before its word arrives. Keep the speed up.',
+     'Play', () => start(1));
+requestAnimationFrame(frame);
+</script>
+</body>
+</html>

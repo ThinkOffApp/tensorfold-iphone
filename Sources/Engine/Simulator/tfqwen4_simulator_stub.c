@@ -30,6 +30,17 @@ int tf_qwen4_chat(TFQwen4Session *session, const char *text, size_t text_len, si
     return no_engine(stats);
 }
 
+int tf_qwen4_chat_image(TFQwen4Session *session, const char *text, size_t text_len,
+                        const uint16_t *image_rows_bf16, uint32_t grid_h, uint32_t grid_w,
+                        size_t max_new, float temperature, TFQwen4Piece piece, void *user, TFQwen4Stats *stats) {
+    return no_engine(stats);
+}
+
+int tf_qwen4_tool_result(TFQwen4Session *session, const char *text, size_t text_len, size_t max_new,
+                         float temperature, TFQwen4Piece piece, void *user, TFQwen4Stats *stats) {
+    return no_engine(stats);
+}
+
 int tf_qwen4_prime(TFQwen4Session *session, TFQwen4Stats *stats) { return no_engine(stats); }
 int tf_qwen4_reset(TFQwen4Session *session) { return -1; }
 void tf_qwen4_close(TFQwen4Session *session) {}

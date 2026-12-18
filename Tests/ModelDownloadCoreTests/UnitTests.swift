@@ -7,12 +7,12 @@ final class UnitTests: XCTestCase {
     static let revision = String(repeating: "1", count: 40)
 
     static func manifestJSON(files: String? = nil, total: Int = 30, folder: String = "demo", revision: String = UnitTests.revision,
-                             copies: String = "[]") -> Data {
+                             copies: String = "[]", family: String = "demo") -> Data {
         let list = files ?? """
         [{"path":"config.json","size":10,"sha256":"\(hexA)"},{"path":"sub/big.bin","size":20,"sha256":"\(hexA)"}]
         """
         return Data("""
-        {"schema":1,"family":"demo","name":"Demo","folder":"\(folder)","repo":"owner/name","revision":"\(revision)",
+        {"schema":1,"family":"\(family)","name":"Demo","folder":"\(folder)","repo":"owner/name","revision":"\(revision)",
          "license":{"id":"apache-2.0","name":"Apache License 2.0","url":"https://www.apache.org/licenses/LICENSE-2.0"},
          "attribution":["Made by someone."],"totalBytes":\(total),"files":\(list),"copies":\(copies)}
         """.utf8)
@@ -74,7 +74,12 @@ final class UnitTests: XCTestCase {
         XCTAssertEqual(qwen.folder, "Qwen4-35B-A3B-NVFP4")
         XCTAssertEqual(qwen.repo, "RadixArk/Qwen4-35B-A3B-NVFP4")
         XCTAssertTrue(qwen.isPinned)
-        XCTAssertEqual(qwen.files.filter { $0.path.hasSuffix(".safetensors") }.count, 11)
+        XCTAssertEqual(qwen.files.filter { $0.path.hasSuffix(".safetensors") }.count, 12)
+        // The draft-head shards with Qwen's 8 Dec 2026 MTP update and the draft experts come from our repo.
+        let sourced = qwen.files.filter { $0.repo != nil }
+        XCTAssertEqual(Set(sourced.map(\.path)), ["model-00010-of-00011.safetensors", "model-00011-of-00011.safetensors",
+                                                  "mtp_experts_nvfp4.safetensors"])
+        XCTAssertTrue(sourced.allSatisfy { $0.repo == "ThinkOff/Qwen4-35B-A3B-NVFP4-MTP-Dec8" })
         XCTAssertEqual(qwen.copyList, [.init(path: "tokenizer.json", from: "tokenizer-compat/tokenizer.json")])
         XCTAssertEqual(qwen.hashCheck?["noMetadata"], 0)
         XCTAssertFalse(qwen.files.contains { $0.path.hasSuffix(".py") || $0.path.hasPrefix("test") })
@@ -333,5 +338,102 @@ final class UnitTests: XCTestCase {
         try Data("cable".utf8).write(to: store.finalDir.appendingPathComponent("config.json"))
         XCTAssertThrowsError(try store.promote())
         XCTAssertEqual(try Data(contentsOf: store.finalDir.appendingPathComponent("config.json")), Data("cable".utf8))
+    }
+
+    // MARK: Files with their own source
+
+    func testAFileWithItsOwnSourceIsFetchedFromThere() throws {
+        let rev2 = String(repeating: "2", count: 40)
+        let files = #"[{"path":"config.json","size":10,"sha256":"\#(Self.hexA)"},{"path":"sub/big.bin","size":20,"sha256":"\#(Self.hexA)","repo":"ours/patched","revision":"\#(rev2)"}]"#
+        let m = try ModelManifest.parse(Self.manifestJSON(files: files))
+        XCTAssertTrue(m.isPinned)
+        let base = URL(string: "https://huggingface.co")!
+        XCTAssertEqual(m.url(for: m.files[0], base: base).absoluteString,
+                       "https://huggingface.co/owner/name/resolve/\(Self.revision)/config.json")
+        XCTAssertEqual(m.url(for: m.files[1], base: base).absoluteString,
+                       "https://huggingface.co/ours/patched/resolve/\(rev2)/sub/big.bin")
+        // A repo without its revision, an unpinned revision or a bad repo id is refused.
+        for bad in [#""repo":"ours/patched""#, #""repo":"ours/patched","revision":"main""#,
+                    #""repo":"../x","revision":"\#(rev2)""#] {
+            let list = #"[{"path":"config.json","size":10,"sha256":"\#(Self.hexA)"},{"path":"b","size":20,"sha256":"\#(Self.hexA)",\#(bad)}]"#
+            XCTAssertThrowsError(try ModelManifest.parse(Self.manifestJSON(files: list)), bad)
+        }
+    }
+
+    /// An installed folder whose shard has the new manifest's size but older contents keeps it only when the file
+    /// comes from the manifest's own repo; a file with its own source is checked by hash and fetched again.
+    func testAnOlderCopyOfASourcedFileIsNotKept() throws {
+        let dir = try scratch()
+        let new = Data("new-head".utf8), old = Data("old-head".utf8), plain = Data("cfg".utf8)
+        let h = dir.appendingPathComponent("h"), p = dir.appendingPathComponent("p")
+        try new.write(to: h); try plain.write(to: p)
+        let rev2 = String(repeating: "2", count: 40)
+        let files = #"[{"path":"config.json","size":3,"sha256":"\#(try FileHasher.sha256Hex(of: p)!)"},{"path":"shard","size":8,"sha256":"\#(try FileHasher.sha256Hex(of: h)!)","repo":"ours/patched","revision":"\#(rev2)"}]"#
+        let m = try ModelManifest.parse(Self.manifestJSON(files: files, total: 11))
+        let store = ModelStore(manifest: m, documents: dir)
+        try FileManager.default.createDirectory(at: store.finalDir, withIntermediateDirectories: true)
+        try plain.write(to: store.finalDir.appendingPathComponent("config.json"))
+        try old.write(to: store.finalDir.appendingPathComponent("shard"))
+        // Every size matches, but nothing vouches for the sourced file's contents: not installed.
+        XCTAssertFalse(store.finalComplete)
+        try store.reopenIncompleteFinal()
+        XCTAssertTrue(store.isVerified(0))
+        XCTAssertFalse(store.isVerified(1))
+    }
+
+    /// The same folder with the new contents: Download hashes the sourced file once, keeps it, and the receipt
+    /// written on promote then vouches for it.
+    func testACheckedSourcedFileIsKeptAndVouchedFor() throws {
+        let dir = try scratch()
+        let new = Data("new-head".utf8), plain = Data("cfg".utf8)
+        let h = dir.appendingPathComponent("h"), p = dir.appendingPathComponent("p")
+        try new.write(to: h); try plain.write(to: p)
+        let rev2 = String(repeating: "2", count: 40)
+        let files = #"[{"path":"config.json","size":3,"sha256":"\#(try FileHasher.sha256Hex(of: p)!)"},{"path":"shard","size":8,"sha256":"\#(try FileHasher.sha256Hex(of: h)!)","repo":"ours/patched","revision":"\#(rev2)"}]"#
+        let m = try ModelManifest.parse(Self.manifestJSON(files: files, total: 11))
+        let store = ModelStore(manifest: m, documents: dir)
+        try FileManager.default.createDirectory(at: store.finalDir, withIntermediateDirectories: true)
+        try plain.write(to: store.finalDir.appendingPathComponent("config.json"))
+        try new.write(to: store.finalDir.appendingPathComponent("shard"))
+        XCTAssertFalse(store.finalComplete)
+        try store.reopenIncompleteFinal()
+        XCTAssertTrue(store.isVerified(0))
+        XCTAssertTrue(store.isVerified(1))
+        try store.promote()
+        XCTAssertTrue(store.finalComplete)
+        XCTAssertTrue(ModelStore.sourcedFilesConfirmed(dir: store.finalDir, manifest: m))
+    }
+
+    /// codexmb, 15 Dec 2026: an old manifest kept from the list (or still listed) matches an old folder by size and
+    /// would win over the bundled one that updates the draft-head shards, so the update would never be offered.
+    func testAManifestThatUpdatesSourcedFilesWinsOverTheOldOne() throws {
+        let rev2 = String(repeating: "2", count: 40), hexB = String(repeating: "b", count: 64)
+        let old = try ModelManifest.parse(Self.manifestJSON())
+        let files = #"[{"path":"config.json","size":10,"sha256":"\#(Self.hexA)"},{"path":"sub/big.bin","size":20,"sha256":"\#(hexB)","repo":"ours/patched","revision":"\#(rev2)"}]"#
+        let new = try ModelManifest.parse(Self.manifestJSON(files: files))
+        XCTAssertTrue(new.updatesSourcedFiles(of: old))
+        XCTAssertFalse(old.updatesSourcedFiles(of: new))
+        XCTAssertFalse(new.updatesSourcedFiles(of: new))
+        // Kept or listed old one, old folder matching everything by size: the bundled update is picked.
+        XCTAssertEqual(ModelList.choose(bundled: new, kept: old, listed: old, onDisk: true) { _ in true }, new)
+        // Fresh install with the old one still listed: the update, not the list.
+        XCTAssertEqual(ModelList.choose(bundled: new, kept: nil, listed: old, onDisk: false) { _ in true }, new)
+        // A list entry that is itself the update still wins over an older bundled manifest.
+        XCTAssertEqual(ModelList.choose(bundled: old, kept: nil, listed: new, onDisk: true) { _ in true }, new)
+        // An added sourced file (iPhone's draft experts) is still an update of the old manifest.
+        let withExperts = #"[{"path":"config.json","size":10,"sha256":"\#(Self.hexA)"},{"path":"sub/big.bin","size":20,"sha256":"\#(hexB)","repo":"ours/patched","revision":"\#(rev2)"},{"path":"experts","size":5,"sha256":"\#(hexB)","repo":"ours/patched","revision":"\#(rev2)"}]"#
+        let newer = try ModelManifest.parse(Self.manifestJSON(files: withExperts, total: 35))
+        XCTAssertTrue(newer.updatesSourcedFiles(of: old))
+        XCTAssertEqual(ModelList.choose(bundled: newer, kept: old, listed: nil, onDisk: true) { _ in true }, newer)
+        // An added file from the manifest's own repo is another model version, not this update.
+        let plainAdd = #"[{"path":"config.json","size":10,"sha256":"\#(Self.hexA)"},{"path":"sub/big.bin","size":20,"sha256":"\#(hexB)","repo":"ours/patched","revision":"\#(rev2)"},{"path":"extra","size":5,"sha256":"\#(hexB)"}]"#
+        XCTAssertFalse(try ModelManifest.parse(Self.manifestJSON(files: plainAdd, total: 35)).updatesSourcedFiles(of: old))
+        // Two manifests that both source the file, at other revisions: neither drops the other, so one is picked.
+        let rev3 = String(repeating: "3", count: 40)
+        let other = try ModelManifest.parse(Self.manifestJSON(files: files.replacingOccurrences(of: rev2, with: rev3)))
+        XCTAssertFalse(new.updatesSourcedFiles(of: other))
+        XCTAssertFalse(other.updatesSourcedFiles(of: new))
+        XCTAssertEqual(ModelList.choose(bundled: new, kept: other, listed: nil, onDisk: true) { _ in true }, other)
+        XCTAssertNotNil(ModelList.choose(bundled: new, kept: nil, listed: other, onDisk: false) { _ in false })
     }
 }

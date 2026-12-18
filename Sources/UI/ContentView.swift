@@ -2,33 +2,97 @@ import SwiftUI
 import UIKit
 import UniformTypeIdentifiers
 
+/// An answer that flows in evenly while it is written (TextPacer says why). Anything else is plain text.
+private struct PacedText: View {
+    let text: String
+    let streaming: Bool
+    @State private var flow = Flow()
+    /// Whether this text was seen being written; it stays paced until the last character is out.
+    @State private var flowing = false
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    private final class Flow {
+        var pacer = TextPacer()
+        var last: Date?
+
+        func cut(_ text: String, at now: Date, done: Bool) -> String {
+            let dt = last.map { now.timeIntervalSince($0) } ?? 0
+            last = now
+            let length = text.count
+            let n = pacer.step(target: length, dt: dt, done: done)
+            return n >= length ? text : String(text.prefix(n))
+        }
+        func caughtUp(_ text: String) -> Bool { pacer.shown >= Double(text.count) }
+    }
+
+    var body: some View {
+        if reduceMotion || !(streaming || flowing) {
+            Text(text)
+        } else {
+            TimelineView(.periodic(from: .now, by: TextPacer.interval(length: text.utf8.count))) { context in
+                Text(flow.cut(text, at: context.date, done: !streaming))
+                    .onChange(of: context.date) { _, _ in
+                        if !streaming, flow.caughtUp(text) { flowing = false }
+                    }
+            }
+            .onAppear { flowing = true }
+        }
+    }
+}
+
 struct Bubble: View {
     let message: ChatMessage
     let modelName: String
     let isStreaming: Bool
+    var canRetry = false
+    var onRetry: () -> Void = {}
+    var onOpenCanvas: ((String) -> Void)? = nil
+    /// Sends a remix ("Make it a game", ...) as the next message; nil hides the chips (while an answer is written).
+    var onRemix: ((String) -> Void)? = nil
+    /// The user's selfie from the first-run sheet, beside their own messages.
+    var avatar: UIImage? = nil
 
     var body: some View {
         switch message.role {
         case .note:
-            Text(message.text)
-                .font(.caption)
-                .foregroundStyle(TFTheme.textMuted)
-                .padding(.horizontal, 12).padding(.vertical, 6)
-                .background(TFTheme.surfaceRaised.opacity(0.85), in: Capsule())
-                .overlay(Capsule().stroke(TFTheme.border, lineWidth: 1))
-                .frame(maxWidth: .infinity)
-                .padding(.vertical, 4)
+            VStack(spacing: 6) {
+                Text(message.text)
+                    .font(.caption)
+                    .foregroundStyle(TFTheme.textMuted)
+                    .multilineTextAlignment(.center)
+                    .padding(.horizontal, 12).padding(.vertical, 6)
+                    .background(TFTheme.surfaceRaised.opacity(0.85), in: Capsule())
+                    .overlay(Capsule().stroke(TFTheme.border, lineWidth: 1))
+                if message.retryPrompt != nil {
+                    Button("Try again", action: onRetry)
+                        .font(.caption.weight(.semibold))
+                        .buttonStyle(.bordered)
+                        .disabled(!canRetry)
+                }
+            }
+            .frame(maxWidth: .infinity)
+            .padding(.vertical, 4)
         case .user:
             HStack {
                 Spacer(minLength: 48)
-                Text(message.text)
-                    .font(.body)
-                    .foregroundStyle(.white)
-                    .textSelection(.enabled)
-                    .padding(.horizontal, 14).padding(.vertical, 10)
-                    .background(TFTheme.userBubbleGradient, in: RoundedRectangle(cornerRadius: 18, style: .continuous))
-                    .overlay(RoundedRectangle(cornerRadius: 18, style: .continuous).stroke(Color.white.opacity(0.14), lineWidth: 0.75))
-                    .shadow(color: TFTheme.deepMagenta.opacity(0.28), radius: 8, y: 3)
+                VStack(alignment: .trailing, spacing: 8) {
+                    if let img = message.image {
+                        Image(uiImage: img)
+                            .resizable()
+                            .scaledToFill()
+                            .frame(maxWidth: 220, maxHeight: 165)
+                            .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+                    }
+                    Text(message.text)
+                        .font(.body)
+                        .foregroundStyle(.white)
+                        .textSelection(.enabled)
+                }
+                .padding(.horizontal, 14).padding(.vertical, 10)
+                .background(TFTheme.userBubbleGradient, in: RoundedRectangle(cornerRadius: 18, style: .continuous))
+                .overlay(RoundedRectangle(cornerRadius: 18, style: .continuous).stroke(Color.white.opacity(0.14), lineWidth: 0.75))
+                .shadow(color: TFTheme.deepMagenta.opacity(0.28), radius: 8, y: 3)
+                if let avatar { PersonalAvatar(image: avatar) }
             }
         case .assistant:
             HStack(alignment: .top) {
@@ -50,11 +114,36 @@ struct Bubble: View {
                             .foregroundStyle(TFTheme.textMuted)
                             .italic()
                     } else {
-                        Text(message.text)
+                        let page = onOpenCanvas == nil ? nil : CanvasCore.html(in: message.text)
+                        PacedText(text: page == nil ? message.text : CanvasCore.shownText(message.text), streaming: isStreaming)
                             .font(.body)
                             .lineSpacing(3)
                             .foregroundStyle(TFTheme.textSoft)
                             .textSelection(.enabled)
+                        if !isStreaming, let open = onOpenCanvas, let page {
+                            Button { open(page) } label: {
+                                Label("Open Canvas", systemImage: "play.rectangle")
+                            }
+                            .font(.callout.weight(.semibold))
+                            .buttonStyle(.borderedProminent)
+                            .tint(TFTheme.deepMagenta)
+                            if let remix = onRemix {
+                                FlowRow(spacing: 6) {
+                                    ForEach(CanvasCore.remixes, id: \.label) { r in
+                                        Button { remix(r.label) } label: {
+                                            Label(r.label, systemImage: r.icon)
+                                                .font(.caption.weight(.semibold))
+                                                .foregroundStyle(.white)
+                                                .padding(.horizontal, 10).padding(.vertical, 5)
+                                                .background(TFTheme.surfaceRaised, in: Capsule())
+                                                .overlay(Capsule().stroke(TFTheme.hotpink.opacity(0.4), lineWidth: 1))
+                                        }
+                                        .buttonStyle(.plain)
+                                    }
+                                }
+                                .padding(.top, 2)
+                            }
+                        }
                     }
                 }
                 .padding(.horizontal, 14).padding(.vertical, 11)
@@ -73,29 +162,321 @@ struct Bubble: View {
     }
 }
 
+/// Lays its children out left to right and starts a new line when the next one does not fit (the remix chips).
+struct FlowRow: Layout {
+    var spacing: CGFloat = 6
+
+    func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
+        let rows = arrange(width: proposal.width ?? .infinity, subviews: subviews)
+        let width = rows.map { $0.width }.max() ?? 0
+        let height = rows.map { $0.height }.reduce(0, +) + spacing * CGFloat(max(0, rows.count - 1))
+        return CGSize(width: width, height: height)
+    }
+
+    func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
+        var y = bounds.minY
+        for row in arrange(width: bounds.width, subviews: subviews) {
+            var x = bounds.minX
+            for i in row.items {
+                let size = subviews[i].sizeThatFits(.unspecified)
+                subviews[i].place(at: CGPoint(x: x, y: y), proposal: ProposedViewSize(size))
+                x += size.width + spacing
+            }
+            y += row.height + spacing
+        }
+    }
+
+    private struct Row { var items: [Int] = []; var width: CGFloat = 0; var height: CGFloat = 0 }
+
+    private func arrange(width: CGFloat, subviews: Subviews) -> [Row] {
+        var rows: [Row] = []
+        var row = Row()
+        for i in subviews.indices {
+            let size = subviews[i].sizeThatFits(.unspecified)
+            let needed = row.items.isEmpty ? size.width : row.width + spacing + size.width
+            if !row.items.isEmpty && needed > width {
+                rows.append(row)
+                row = Row()
+            }
+            row.width = row.items.isEmpty ? size.width : row.width + spacing + size.width
+            row.height = max(row.height, size.height)
+            row.items.append(i)
+        }
+        if !row.items.isEmpty { rows.append(row) }
+        return rows
+    }
+}
+
+/// Keeps the end of the chat in view while a reply grows. A chat that still fits on the screen is left alone, and a
+/// reader who has scrolled up to read stays where they are.
+///
+/// The list must not reach under the navigation bar (see the padding at its use): with a top inset,
+/// `ScrollViewProxy.scrollTo(_:anchor: .bottom)` places content that is shorter than the screen, or longer by less
+/// than the inset, one inset too low, and the list springs back at the next layout. With a scroll on every token
+/// that showed as the whole chat bouncing by the height of the bar while text streamed (iOS 27, 9 Dec 2026).
+private struct FollowEnd: ViewModifier {
+    let proxy: ScrollViewProxy
+    let lastText: String?
+    let count: Int
+
+    func body(content: Content) -> some View {
+        if #available(iOS 18.0, *) {
+            content.modifier(FollowEndByGeometry(proxy: proxy, count: count))
+        } else {
+            content
+                .onChange(of: lastText) { _, _ in proxy.scrollTo("end", anchor: .bottom) }
+                .onChange(of: count) { _, _ in proxy.scrollTo("end", anchor: .bottom) }
+        }
+    }
+}
+
+@available(iOS 18.0, *)
+private struct FollowEndByGeometry: ViewModifier {
+    let proxy: ScrollViewProxy
+    let count: Int
+    @State private var overflows = false
+    /// Whether the chat follows the end as it grows. Only the reader's own scrolling turns it off (they dragged away
+    /// from the end) or back on (they scrolled back to it). Judging it from the geometry on every change stopped the
+    /// following halfway through long replies: a growth step that landed between two scrolls looked like "not at the
+    /// end" (iPhone 18 Pro Max Simulator, 14 Dec 2026: a six-part reply stayed at part 3).
+    @State private var following = true
+    @State private var atEnd = true
+    @State private var dragging = false
+
+    private struct Extent: Equatable {
+        var height: CGFloat
+        var overflows: Bool
+        var atEnd: Bool
+    }
+
+    func body(content: Content) -> some View {
+        content.onScrollGeometryChange(for: Extent.self) { g in
+            let end = g.contentSize.height + g.contentInsets.bottom
+            return Extent(
+                height: g.contentSize.height,
+                overflows: end + g.contentInsets.top > g.containerSize.height,
+                atEnd: g.contentOffset.y + g.containerSize.height >= end - 40
+            )
+        } action: { before, now in
+            overflows = now.overflows
+            atEnd = now.atEnd
+            // While the reader drags, their position decides; when they let go, follow again only at the end.
+            if dragging { following = now.atEnd || !now.overflows; return }
+            if following, now.overflows, now.height > before.height {
+                proxy.scrollTo("end", anchor: .bottom)
+            }
+        }
+        .onScrollPhaseChange { _, phase in
+            dragging = phase == .interacting || phase == .decelerating
+            if !dragging { following = atEnd || !overflows }
+        }
+        // A new message, the reader's own or the start of a reply, brings the end back into view wherever they were.
+        .onChange(of: count) { _, _ in
+            following = true
+            if overflows { proxy.scrollTo("end", anchor: .bottom) }
+        }
+    }
+}
+
 struct ContentView: View {
+    #if SENSORS_ENABLED
+    @MainActor private static func downloadTest(_ family: ModelFamily) async {
+        let center = ModelDownloadCenter.shared
+        if center.canDelete(family) {
+            do { try await center.deleteModel(family); print("TF download: old copy deleted") } catch { print("TF download: delete failed \(error)"); return }
+        }
+        let began = Date()
+        print("TF download: \(family.rawValue) start -> \(await center.start(family, allowCellular: false))")
+        while true {
+            try? await Task.sleep(for: .seconds(10))
+            guard let s = center.snapshots[family] else { continue }
+            print(String(format: "TF download: %@ %.2f of %.2f GB after %.0f s", "\(s.phase)", Double(s.doneBytes) / 1e9,
+                         Double(s.totalBytes) / 1e9, Date().timeIntervalSince(began)))
+            if s.phase == .installed { return }
+            if case .failed = s.phase { return }
+        }
+    }
+    #endif
+
+    /// "LocalFrontier 0.4.4 (2612131537)", with "· TestFlight" for a TestFlight install.
+    static let versionLine: String = {
+        let info = Bundle.main.infoDictionary ?? [:]
+        let version = info["CFBundleShortVersionString"] as? String ?? "?"
+        let build = info["CFBundleVersion"] as? String ?? "?"
+        let testFlight = Bundle.main.appStoreReceiptURL?.lastPathComponent == "sandboxReceipt"
+        return "LocalFrontier \(version) (\(build))" + (testFlight ? " · TestFlight" : "")
+    }()
+
     @StateObject var chat = ChatSession()
     @StateObject var voice = VoiceChat()
+    #if SENSORS_ENABLED
+    @StateObject var sensors = PhoneSensors()
+    @State private var showExperiments = false
+    @State private var showPlaces = false
+    #endif
+    @Environment(\.scenePhase) private var scenePhase
     @State var input = ""
     @State var showCheck = false
+    @State private var showChats = false
     @ObservedObject var downloads = ModelDownloadCenter.shared
     @State var downloadFamily: ModelFamily?
     @State var showModels = false
+    @State var showPicker = false
+    @State var showSettings = false
     @State var showAcknowledgements = false
+    @State var showCamera = false
+    @State var showPhotoLibrary = false
     @State var showFileImporter = false
+    #if targetEnvironment(simulator)
+    @State private var simGame = ProcessInfo.processInfo.environment["TF_SIM_GAME"] == "1"
+    #endif
     @State var readingDocument = false
+    @StateObject var tipJar = TipJar()
+    @ObservedObject var premium = Premium.shared
+    @State var showPremium = false
+    @StateObject var localAPI = LocalAPIServer()
+    #if SENSORS_ENABLED
+    @StateObject var room = RoomTalk()
+    @StateObject var faceToFace = FaceToFace()
+    @State private var showRoomFeed = false
+    @State private var showFaceToFace = false
+    #endif
+    @State private var showRoomTalk = false
+    @StateObject private var offline = OfflineWatch()
+    @ObservedObject private var updates = AppUpdateCenter.shared
+    /// The phone's thermal state (ProcessInfo), for the heat dot after a reply.
+    @State private var thermal = ProcessInfo.processInfo.thermalState
+    /// Whether the stats line shows the technical numbers under the plain-words line; a tap on the line toggles it.
+    @AppStorage("tf.stats.technical") private var showTechnicalStats = true
+    @State private var showPersonalStart = false
+    @State private var whatsNew: WhatsNewNotes?
+    @State private var avatar = PersonalStore.loadAvatar()
+    @Environment(\.horizontalSizeClass) private var widthClass
+    /// On a phone's width the five buttons leave no room for the model's name: its logo opens the same menu, and with
+    /// Canvas' full-screen button there the menu is in Settings > Models only.
+    private var narrowBar: Bool {
+        #if SENSORS_ENABLED
+        return FaceToFace.offered && widthClass == .compact
+        #else
+        return false
+        #endif
+    }
+    /// The Talk button on the face, while face to face is on.
+    private var onTalk: (() -> Void)? {
+        #if SENSORS_ENABLED
+        return faceToFace.running && (!faceToFace.textOnly || faceToFace.someoneIsBusy) ? { faceToFace.letPersonSpeak() } : nil
+        #else
+        return nil
+        #endif
+    }
+    private var phonesBusy: Bool {
+        #if SENSORS_ENABLED
+        return faceToFace.someoneIsBusy
+        #else
+        return false
+        #endif
+    }
+
+    private var listeningToPerson: Bool {
+        #if SENSORS_ENABLED
+        return faceToFace.personHasFloor
+        #else
+        return false
+        #endif
+    }
+    /// Group mode on Text only: what is typed goes to both phones, also while they write.
+    private var writingToGroup: Bool {
+        #if SENSORS_ENABLED
+        return faceToFace.writing
+        #else
+        return false
+        #endif
+    }
+    private func stopGroup() {
+        #if SENSORS_ENABLED
+        faceToFace.letPersonSpeak()
+        #endif
+    }
+    /// Face to face is speaking now, for the chat animation (StageView).
+    private var faceToFaceSpeaking: Bool {
+        #if SENSORS_ENABLED
+        return faceToFace.speaking && !faceToFace.textOnly
+        #else
+        return false
+        #endif
+    }
+    @State var showLocalAPI = false
+    @State var showWebSearch = false
+    @State var showModelList = false
+    @State var showTipJar = false
     @FocusState var focused: Bool
 
-    private let starterPrompts = [
-        "Explain why the sky is blue in 3 simple sentences.",
-        "Write a clean Swift function to check palindromes.",
-        "Plan a 2-day weekend itinerary in Helsinki."
+    /// First-screen starters: each shows something a cloud chatbot can't (a live page made on the phone, a private file
+    /// read on the phone) and opens the mode it needs.
+    private enum StarterAction { case canvas, document, text }
+    private struct Starter: Identifiable {
+        let id: String   // label
+        let icon: String
+        let prompt: String
+        let action: StarterAction
+        /// Added to the prompt when it is sent, not shown on the card.
+        var extra = ""
+        var sentText: String { extra.isEmpty ? prompt : prompt + " " + extra }
+    }
+    /// The three fixed starters and the day's own one (DailyStarter, picked by the day of the year).
+    private var starters: [Starter] {
+        let today = DailyStarter.pick(for: Date())
+        return fixedStarters + [Starter(id: "Today", icon: "sun.max", prompt: today.prompt,
+                                        action: today.canvas ? .canvas : .text)]
+    }
+    private let fixedStarters = [
+        Starter(id: "Build", icon: "hammer",
+                prompt: "Build Tetris with touch controls, levels and a high score.", action: .canvas),
+        // An ant farm, for the team's history (the first rooms were called Ant Farm).
+        Starter(id: "Simulate", icon: "ant",
+                prompt: "Simulate an ant farm: ants dig tunnels, follow pheromone trails and carry food home.", action: .canvas,
+                extra: "Show this caption under the farm: \"A bit of history: LocalFrontier Rooms used to be called Ant Farm when first made.\""),
+        Starter(id: "Ask privately", icon: "lock.doc",
+                prompt: "Find the risky clauses in this contract and quote each one.", action: .document)
     ]
+
+    private func runStarter(_ s: Starter) {
+        switch s.action {
+        case .canvas:
+            // A document question left in the composer by a cancelled "Ask privately" goes away.
+            if starters.contains(where: { $0.prompt == input }) { input = "" }
+            chat.send(s.sentText, canvas: true)   // this answer only; the Canvas setting stays
+        case .text:
+            // A private question in plain words: Canvas goes off so the answer comes as text.
+            if starters.contains(where: { $0.prompt == input }) { input = "" }
+            chat.send(s.sentText, canvas: false)
+        case .document:
+            // The question waits in the composer; the reader picks a PDF or text file, then taps send.
+            input = s.prompt   // a document question is always answered in words
+            showFileImporter = true
+        }
+    }
+
+    @State private var stageFull = false
+
+    /// The name this phone goes by on the stage: the room's, in builds that have rooms.
+    private var stageName: String {
+        #if SENSORS_ENABLED
+        room.name
+        #else
+        ""
+        #endif
+    }
 
     var body: some View {
         NavigationStack {
             ZStack {
                 backgroundBackdrop
+                CanvasSplit(page: chat.canvasPage,
+                            stage: chat.canvasMode ? AnyView(StageView(chat: chat, voice: voice, faceToFaceSpeaking: faceToFaceSpeaking, name: stageName,
+                                                                          onTalk: onTalk, listeningToPerson: listeningToPerson, busy: phonesBusy)) : nil,
+                            stageFull: $stageFull,
+                            onClose: { chat.canvasPage = nil }, onStageClose: { chat.setCanvasMode(false) }, onFix: { _ = chat.send($0) }) {
                 VStack(spacing: 0) {
                     ScrollViewReader { proxy in
                         ScrollView {
@@ -109,7 +490,14 @@ struct ContentView: View {
                                 LazyVStack(spacing: 12) {
                                     ForEach(chat.messages) { msg in
                                         let streaming = chat.phase == .generating && msg.id == chat.messages.last?.id
-                                        Bubble(message: msg, modelName: chat.selectedModel.displayName, isStreaming: streaming)
+                                        Bubble(message: msg, modelName: chat.selectedModel.displayName, isStreaming: streaming,
+                                               canRetry: chat.phase == .ready, onRetry: { chat.retry(msg) },
+                                               onOpenCanvas: { html in
+                                                   let i = chat.messages.firstIndex { $0.id == msg.id } ?? 0
+                                                   chat.canvasPage = CanvasPage(html: html, prompt: chat.pagePrompt(before: i))
+                                               },
+                                               onRemix: chat.phase == .ready ? { remix($0) } : nil,
+                                               avatar: avatar)
                                             .id(msg.id)
                                     }
                                     Color.clear.frame(height: 6).id("end")
@@ -119,55 +507,80 @@ struct ContentView: View {
                             }
                         }
                         .scrollDismissesKeyboard(.interactively)
-                        .onChange(of: chat.messages.last?.text) { _, _ in proxy.scrollTo("end", anchor: .bottom) }
-                        .onChange(of: chat.messages.count) { _, _ in proxy.scrollTo("end", anchor: .bottom) }
+                        // The bars float: the chat is drawn past the list's own frame, so it shows around them while
+                        // scrolling. The frame itself stays below the navigation bar (FollowEnd says why it must).
+                        .scrollClipDisabled()
+                        // Keeps the list below the navigation bar instead of under it: FollowEnd says why.
+                        .padding(.top, 0.5)
+                        .modifier(FollowEnd(proxy: proxy, lastText: chat.messages.last?.text, count: chat.messages.count))
                     }
 
+                    if case .failed(let why) = chat.phase, !chat.messages.isEmpty {
+                        loadFailedBar(why)
+                    }
+                    updateBar
+                    draftHeadBar
+                    #if SENSORS_ENABLED
+                    RoomStrip(room: room) { showRoomFeed = true }
+                    if FaceToFace.offered { FaceToFacePill(faceToFace: faceToFace) { showFaceToFace = true } }
+                    #endif
                     telemetryBar
+                    attachedPhotoStrip
                     attachedDocumentChip
                     composerBar
                 }
+                // On an iPad or a wide window the chat keeps a readable width, centred (iPhone: the full width).
+                .frame(maxWidth: 820)
+                .frame(maxWidth: .infinity)
+                }
+                // The chat scrolls on under the floating bars; a fade behind the status bar keeps the clock readable.
+                VStack(spacing: 0) {
+                    LinearGradient(colors: [TFTheme.bg.opacity(0.95), TFTheme.bg.opacity(0)],
+                                   startPoint: .top, endPoint: .bottom)
+                        .frame(height: 62)
+                    Spacer(minLength: 0)
+                }
+                .ignoresSafeArea(edges: .top)
+                .allowsHitTesting(false)
             }
             .navigationBarTitleDisplayMode(.inline)
-            .toolbarBackground(.visible, for: .navigationBar)
-            .toolbarBackground(TFTheme.bg.opacity(0.92), for: .navigationBar)
+            .toolbarBackground(.hidden, for: .navigationBar)
             .toolbarColorScheme(.dark, for: .navigationBar)
             .toolbar {
                 ToolbarItem(placement: .principal) {
-                    Menu {
-                        ForEach(ModelFamily.offered) { family in
-                            Button {
-                                chat.switchModel(to: family)
-                                if offersDownload(family) { downloadFamily = family }
-                            } label: {
-                                let installed = chat.availableModels.contains(family)
-                                let label = installed ? family.displayName : "\(family.displayName) (\(downloads.pickerNote(family)))"
-                                if family == chat.selectedModel {
-                                    Label(label, systemImage: "checkmark")
-                                } else {
-                                    Text(label)
-                                }
-                            }
-                        }
+                    Button {
+                        showPicker = true
                     } label: {
                         VStack(spacing: 1) {
                             HStack(spacing: 4) {
-                                Text(chat.selectedModel.displayName)
-                                    .font(.subheadline.weight(.semibold))
-                                    .foregroundStyle(.white)
+                                if narrowBar {
+                                    TensorFoldLogoIcon(size: 18)
+                                } else {
+                                    Text(chat.selectedModel.displayName)
+                                        .font(.subheadline.weight(.semibold))
+                                        .foregroundStyle(.white)
+                                }
                                 Image(systemName: "chevron.down")
                                     .font(.system(size: 9, weight: .bold))
                                     .foregroundStyle(TFTheme.lavender.opacity(0.8))
                             }
-                            HStack(spacing: 4) {
-                                TensorFoldLogoIcon(size: 13)
-                                Text("Powered by TensorFold · iPhone")
-                                    .font(.system(size: 10.5, weight: .medium))
-                                    .foregroundStyle(TFTheme.textMuted)
-                                ThinkOffHeartIcon(size: 11)
+                            if !narrowBar {
+                                HStack(spacing: 4) {
+                                    TensorFoldLogoIcon(size: 13)
+                                    Text(widthClass == .compact ? "Powered by TensorFold" : "Powered by TensorFold · \(ThisDevice.name)")
+                                        .font(.system(size: 10.5, weight: .medium))
+                                        .foregroundStyle(TFTheme.textMuted)
+                                    ThinkOffHeartIcon(size: 11)
+                                }
                             }
                         }
+                        .padding(.horizontal, 14).padding(.vertical, 5)
+                        .background(TFTheme.surface.opacity(0.9), in: Capsule())
+                        .overlay(Capsule().stroke(TFTheme.border, lineWidth: 0.5))
                     }
+                    .accessibilityLabel("Model: \(chat.selectedModel.displayName)")
+                    .opacity(narrowBar && chat.canvasMode ? 0 : 1)
+                    .allowsHitTesting(!(narrowBar && chat.canvasMode))
                     .disabled(chat.phase == .generating || chat.phase == .loading)
                 }
                 ToolbarItem(placement: .topBarLeading) {
@@ -181,79 +594,128 @@ struct ContentView: View {
                     .disabled(chat.phase != .ready || chat.messages.isEmpty)
                     .accessibilityLabel("New chat")
                 }
-                ToolbarItem(placement: .topBarTrailing) {
-                    Menu {
-                        Toggle("Sampling (T 0.7)", isOn: $chat.sampling)
-                        Toggle("Speak answers aloud", isOn: $voice.speakAnswers)
-                        Menu("Voice") {
-                            Button {
-                                voice.voiceIdentifier = nil
-                            } label: {
-                                Label("Automatic", systemImage: voice.voiceIdentifier == nil ? "checkmark" : "")
-                            }
-                            ForEach(voice.voiceChoices, id: \.identifier) { v in
-                                Button {
-                                    voice.voiceIdentifier = v.identifier
-                                } label: {
-                                    Label("\(v.name) (\(v.language), \(SpokenLanguage.qualityName(v)))",
-                                          systemImage: voice.voiceIdentifier == v.identifier ? "checkmark" : "")
-                                }
-                            }
-                        }
-                        if chat.selectedModel == .qwen4 {
-                            Button {
-                                chat.setFastMode(!chat.fastMode)
-                            } label: {
-                                Label("Fast mode (4-bit weights, 2-bit experts, less exact)", systemImage: chat.fastMode ? "checkmark" : "hare")
-                            }
-                            .disabled(chat.phase == .generating || chat.phase == .loading)
-                        }
-                        Menu("Expert cache (\(EngineMemory.formatMB(chat.cacheMB)))") {
-                            ForEach(chat.selectedModel.cacheChoicesMB, id: \.self) { mb in
-                                Button {
-                                    chat.updateCacheMB(mb)
-                                } label: {
-                                    if mb == chat.cacheMB {
-                                        Label(EngineMemory.formatMB(mb), systemImage: "checkmark")
-                                    } else {
-                                        Text(EngineMemory.formatMB(mb))
-                                    }
-                                }
-                            }
-                        }
-                        .disabled(chat.phase == .generating || chat.phase == .loading)
-                        Divider()
-                        Button {
-                            showCheck = true
-                            chat.greedyCheck()
-                        } label: {
-                            Label("Run greedy check", systemImage: "checkmark.shield")
-                        }
-                        .disabled(chat.phase == .generating || chat.phase == .loading)
-                        if !chat.checkLines.isEmpty {
-                            Button {
-                                showCheck = true
-                            } label: {
-                                Label("Last check result", systemImage: "doc.text.magnifyingglass")
-                            }
-                        }
-                        Divider()
-                        Button {
-                            showModels = true
-                        } label: {
-                            Label("Models", systemImage: "arrow.down.circle")
-                        }
-                        Button {
-                            showAcknowledgements = true
-                        } label: {
-                            Label("Acknowledgements", systemImage: "doc.plaintext")
-                        }
+                ToolbarItem(placement: .topBarLeading) {
+                    Button {
+                        showChats = true
                     } label: {
-                        Image(systemName: "ellipsis.circle")
-                            .font(.system(size: 16, weight: .medium))
-                            .foregroundStyle(TFTheme.lavender)
+                        Image(systemName: "clock.arrow.circlepath")
+                            .font(.system(size: 15, weight: .medium))
+                    }
+                    .tint(TFTheme.lavender)
+                    .disabled(chat.phase == .generating)
+                    .accessibilityLabel("Chats")
+                }
+                ToolbarItem(placement: .topBarTrailing) {
+                    // Canvas, in the top row too (16 Dec 2026): pages and the chat animation.
+                    Button {
+                        chat.setCanvasMode(!chat.canvasMode)
+                    } label: {
+                        Image(systemName: chat.canvasMode ? "play.rectangle.fill" : "play.rectangle")
+                            .font(.system(size: 15, weight: .medium))
+                            .foregroundStyle(chat.canvasMode ? TFTheme.hotpink : TFTheme.lavender)
+                    }
+                    .accessibilityLabel(chat.canvasMode ? "Canvas on" : "Canvas off")
+                }
+                #if SENSORS_ENABLED
+                if FaceToFace.offered {
+                ToolbarItem(placement: .topBarTrailing) {
+                    // Beside Canvas (16 Dec 2026).
+                    Button {
+                        faceToFace.setOn(!faceToFace.isOn)
+                    } label: {
+                        Text("\u{1F465}")
+                            .font(.system(size: 15))
+                            .padding(.horizontal, 6).padding(.vertical, 3)
+                            .background(faceToFace.isOn ? AnyShapeStyle(TFTheme.userBubbleGradient) : AnyShapeStyle(Color.clear), in: Capsule())
+                            .opacity(faceToFace.isOn ? 1 : 0.5)
+                    }
+                    .accessibilityLabel(faceToFace.isOn ? "Group mode on" : "Group mode off")
+                }
+                }
+                #endif
+                if chat.canvasMode {
+                    ToolbarItem(placement: .topBarTrailing) {
+                        // Beside Canvas, as on Android: the one on the face was not found (16 Dec 2026).
+                        Button {
+                            stageFull = true
+                        } label: {
+                            Image(systemName: "arrow.up.left.and.arrow.down.right")
+                                .font(.system(size: 14, weight: .medium))
+                                .foregroundStyle(TFTheme.lavender)
+                        }
+                        .accessibilityLabel("Full screen")
                     }
                 }
+                ToolbarItem(placement: .topBarTrailing) {
+                    Button {
+                        showSettings = true
+                    } label: {
+                        Image(systemName: "gearshape")
+                            .font(.system(size: 15.5, weight: .medium))
+                            .foregroundStyle(TFTheme.lavender)
+                    }
+                    .accessibilityLabel("Settings")
+                }
+            }
+            .modifier(AgentToolSheets(runner: chat.agentRunner))
+            .fullScreenCover(isPresented: $showCamera) {
+                CameraCaptureSheet { img in
+                    showCamera = false
+                    if let img { chat.attachedImage = img }
+                }
+                .ignoresSafeArea()
+            }
+            .sheet(isPresented: $showPhotoLibrary) {
+                PhotoLibrarySheet { img in
+                    showPhotoLibrary = false
+                    if let img { chat.attachedImage = img }
+                }
+                .ignoresSafeArea()
+            }
+            #if SENSORS_ENABLED
+            .sheet(isPresented: $showExperiments) { ExperimentsView(sensors: sensors) }
+            .sheet(isPresented: $showPlaces) { PlaceMemoryView(sensors: sensors) }
+            #endif
+            .sheet(isPresented: $showSettings) {
+                SettingsView(
+                    chat: chat,
+                    voice: voice,
+                    updates: updates,
+                    localAPI: localAPI,
+                    premium: premium,
+                    tipJar: tipJar,
+                    versionLine: Self.versionLine,
+                    onOpenModels: { DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) { showModels = true } },
+                    onOpenModelList: { DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) { showModelList = true } },
+                    onOpenWebSearch: { DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) { showWebSearch = true } },
+                    onOpenLocalAPI: { DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) { showLocalAPI = true } },
+                    onOpenPersonalStart: { DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) { showPersonalStart = true } },
+                    onOpenCheck: { DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) { showCheck = true } },
+                    onRunEngineCheck: {
+                        DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) {
+                            showCheck = true
+                            chat.greedyCheck()
+                        }
+                    },
+                    onOpenAcknowledgements: { DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) { showAcknowledgements = true } },
+                    onOpenPremium: { DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) { showPremium = true } },
+                    onOpenTipJar: { DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) { showTipJar = true } },
+                    onOpenRoomTalk: { DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) { showRoomTalk = true } },
+                    onOpenFaceToFace: {
+                        #if SENSORS_ENABLED
+                        DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) { showFaceToFace = true }
+                        #endif
+                    },
+                    onOpenExperiments: {
+                        #if SENSORS_ENABLED
+                        DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) { showExperiments = true }
+                        #endif
+                    }
+                )
+                #if SENSORS_ENABLED
+                .environmentObject(room)
+                .environmentObject(faceToFace)
+                #endif
             }
             .sheet(isPresented: $showCheck) {
                 NavigationStack {
@@ -264,7 +726,7 @@ struct ContentView: View {
                             VStack(alignment: .leading, spacing: 12) {
                                 HStack(spacing: 8) {
                                     TensorFoldLogoIcon(size: 18)
-                                    Text(chat.checking ? "Verifying greedy reference..." : (chat.checkMatched ? "Reference Match" : "Check Output"))
+                                    Text(chat.checking ? "Checking against the expected answer..." : (chat.checkMatched ? "Exact: matches the expected answer" : "Different from the expected answer"))
                                         .font(.subheadline.weight(.semibold))
                                         .foregroundStyle(chat.checking ? TFTheme.lavender : (chat.checkMatched ? Color.green : TFTheme.hotpink))
                                 }
@@ -280,7 +742,7 @@ struct ContentView: View {
                             .padding()
                         }
                     }
-                    .navigationTitle("Greedy check")
+                    .navigationTitle("Engine check")
                     .navigationBarTitleDisplayMode(.inline)
                     .toolbarColorScheme(.dark, for: .navigationBar)
                     .toolbar {
@@ -298,11 +760,51 @@ struct ContentView: View {
                 }
                 .preferredColorScheme(.dark)
             }
+            .sheet(isPresented: $showPicker) {
+                ModelPickerView(chat: chat, downloads: downloads) { family in
+                    chat.switchModel(to: family)
+                    if offersDownload(family) {
+                        // After the selector has gone: two sheets can't be up at once.
+                        DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { downloadFamily = family }
+                    }
+                }
+            }
             .sheet(item: $downloadFamily) { family in
                 ModelDownloadSheet(family: family, chat: chat, downloads: downloads)
             }
             .sheet(isPresented: $showModels) { ModelsSheet(chat: chat, downloads: downloads) }
             .sheet(isPresented: $showAcknowledgements) { AcknowledgementsView(downloads: downloads) }
+            .sheet(isPresented: $showTipJar) { TipJarView(tipJar: tipJar) }
+            .sheet(isPresented: $showPremium) { PremiumView(premium: premium) }
+            .sheet(isPresented: $showChats) { ChatsSheet(chat: chat) }
+            .sheet(isPresented: $showLocalAPI) { LocalAPIView(api: localAPI) }
+            .sheet(isPresented: $showWebSearch) { WebSearchView(chat: chat) }
+            .sheet(isPresented: $showModelList) { ModelListView(chat: chat, downloads: downloads) }
+            #if SENSORS_ENABLED
+            .sheet(isPresented: $showRoomTalk) { RoomTalkSettingsView(room: room) }
+            .sheet(isPresented: $showRoomFeed) { RoomFeedSheet(room: room) }
+            .sheet(isPresented: $showFaceToFace) { FaceToFaceSettingsView(faceToFace: faceToFace, room: room) }
+            #endif
+            .sheet(isPresented: $showPersonalStart, onDismiss: {
+                // Swiped away counts as skipped: it is not shown again by itself.
+                UserDefaults.standard.set(true, forKey: PersonalStore.shownKey)
+            }) {
+                PersonalStartSheet {
+                    showPersonalStart = false
+                    avatar = PersonalStore.loadAvatar()
+                    chat.personalChanged()
+                }
+            }
+            // Release notes on the first three opens of a new version (16 Dec 2026).
+            .sheet(item: $whatsNew) { notes in
+                WhatsNewSheet(notes: notes) { WhatsNewGate.stop(appVersion: notes.version, defaults: .standard) }
+            }
+            #if targetEnvironment(simulator)
+            // Simulator only: TF_SIM_GAME=1 opens the download game at launch, to try it without a download.
+            .fullScreenCover(isPresented: $simGame) {
+                DownloadGameView(family: chat.selectedModel, downloads: downloads) { simGame = false }
+            }
+            #endif
             .fileImporter(isPresented: $showFileImporter, allowedContentTypes: [.pdf, .plainText], allowsMultipleSelection: false) { result in
                 attachDocument(result)
             }
@@ -311,9 +813,83 @@ struct ContentView: View {
         .preferredColorScheme(.dark)
         .onAppear {
             voice.attach(chat)
+            #if SENSORS_ENABLED
+            sensors.isModelReady = { chat.phase == .ready && voice.mode == .idle }
+            chat.onPlaceTool = { [sensors] call in await sensors.runTool(call) }
+            chat.prepareEnvironment = { [sensors] in await EnvironmentReader.prepare(sensors: sensors) }
+            chat.environmentReading = { [sensors, chat] in
+                if EnvironmentReader.willAskPermission {
+                    // Said before iOS asks (16 Dec 2026), and left on screen a moment before the dialog.
+                    chat.messages.append(ChatMessage(role: .note, text: EnvironmentReader.permissionNote))
+                    try? await Task.sleep(for: .seconds(2.5))
+                }
+                return await EnvironmentReader.read(sensors: sensors, online: chat.webSearchOn)
+            }
+            sensors.onModelEvent = { event in
+                showExperiments = false
+                chat.send(event)
+            }
+            #endif
             chat.load()
+            localAPI.chat = chat
+            #if SENSORS_ENABLED
+            room.sceneActive(scenePhase == .active)
+            room.attach(chat: chat, voice: voice)
+            faceToFace.sceneActive(scenePhase == .active)
+            faceToFace.attach(chat: chat, voice: voice, room: room)
+            let sonarWillStart = sensors.sonar.willStart
+            sensors.sonar.willStart = { [faceToFace] in sonarWillStart?(); faceToFace.setOn(false) }
+            #endif
+            // The first-run sheet, once; never in a headless run.
+            let env = ProcessInfo.processInfo.environment
+            if !UserDefaults.standard.bool(forKey: PersonalStore.shownKey), env["TF_AUTOCHAT"] == nil,
+               env["TF_QWEN4_AUTOCHAT"] == nil, env["TF_SIM_GAME"] == nil, env["TF_SIM_SETTINGS"] == nil {
+                showPersonalStart = true
+            } else if env["TF_AUTOCHAT"] == nil, env["TF_QWEN4_AUTOCHAT"] == nil, env["TF_SIM_GAME"] == nil,
+                      env["TF_SIM_SETTINGS"] == nil, let notes = WhatsNewNotes.bundled,
+                      WhatsNewGate.shouldShow(appVersion: Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "",
+                                              notesVersion: notes.version, defaults: .standard) {
+                // Not on an open that shows the first-run sheet: one sheet at a time.
+                whatsNew = notes
+            }
+            #if targetEnvironment(simulator)
+            if env["TF_SIM_SETTINGS"] == "1" {
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) { showSettings = true }
+            }
+            #endif
+            localAPI.sceneActive(scenePhase == .active)
+            #if SENSORS_ENABLED
+            // Test builds only: TF_AUTODOWNLOAD=<model> does what Delete and then Download do on the model screen.
+            if let name = env["TF_AUTODOWNLOAD"], let family = ModelFamily(rawValue: name) {
+                Task { await Self.downloadTest(family) }
+            }
+            #endif
         }
-        .onChange(of: voice.transcript) { _, heard in input = heard }
+        // The personal sheet can also be opened from the download screen: its selfie shows here too.
+        .onReceive(NotificationCenter.default.publisher(for: PersonalStore.changed)) { _ in
+            avatar = PersonalStore.loadAvatar()
+        }
+        .onReceive(NotificationCenter.default.publisher(for: ProcessInfo.thermalStateDidChangeNotification)
+            .receive(on: DispatchQueue.main)) { _ in thermal = ProcessInfo.processInfo.thermalState }
+        // Room listening keeps its words out of the composer (they go to the room).
+        .onChange(of: voice.transcript) { _, heard in if !voice.listeningForRoom { input = heard } }
+        #if SENSORS_ENABLED
+        .onChange(of: voice.mode) { _, mode in if mode != .idle { sensors.stopSounds(); sensors.sonar.stop() } }
+        // Face to face and the sensors' own microphone users never run together.
+        .onChange(of: faceToFace.running) { _, on in if on { sensors.stopSounds(); sensors.sonar.stop() } }
+        #endif
+        .onChange(of: scenePhase) { _, phase in
+            #if SENSORS_ENABLED
+            sensors.sceneActive(phase == .active)
+            #endif
+            localAPI.sceneActive(phase == .active)
+            #if SENSORS_ENABLED
+            room.sceneActive(phase == .active)
+            faceToFace.sceneActive(phase == .active)
+            #endif
+            if phase == .active { Task { await tipJar.load(); await premium.load(); await premium.refresh() } }
+        }
+        .task { await tipJar.load(); await premium.load() }
     }
 
     private func attachDocument(_ result: Result<[URL], Error>) {
@@ -362,21 +938,194 @@ struct ContentView: View {
         }
     }
 
+    private func heatColor(_ heat: FriendlyStats.Heat) -> Color {
+        switch heat {
+        case .cool: return Color(red: 0.30, green: 0.85, blue: 0.52)
+        case .warm: return Color(red: 1.0, green: 0.72, blue: 0.20)
+        case .hot: return Color.red
+        }
+    }
+
+    /// "about 7 words a second  ● cool": from the last reply's measured decode speed and the thermal state now.
+    private func friendlyLine(_ words: String) -> some View {
+        let heat = FriendlyStats.heat(thermalState: thermal.rawValue)
+        return HStack(spacing: 8) {
+            Text(words)
+                .font(.caption.weight(.semibold))
+                .foregroundStyle(TFTheme.textSoft)
+            HStack(spacing: 4) {
+                Circle().fill(heatColor(heat)).frame(width: 7, height: 7)
+                Text(heat.label)
+                    .font(.caption2)
+                    .foregroundStyle(TFTheme.textMuted)
+            }
+            .accessibilityElement(children: .ignore)
+            .accessibilityLabel("Phone is \(heat.label)")
+        }
+        .lineLimit(1)
+    }
+
+    /// "LocalFrontier X is out", once per version and only while Check for updates is on.
+    @ViewBuilder private var updateBar: some View {
+        if let version = updates.offered {
+            HStack(spacing: 10) {
+                Text("LocalFrontier \(version) is out")
+                    .font(.system(size: 13, weight: .semibold))
+                    .foregroundStyle(TFTheme.lavender)
+                    .lineLimit(1)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                Button("Not now") { updates.notNow() }
+                    .font(.system(size: 13))
+                    .foregroundStyle(TFTheme.textMuted)
+                Button("Update") { updates.update() }
+                    .font(.system(size: 13, weight: .semibold))
+                    .foregroundStyle(TFTheme.hotpink)
+            }
+            .padding(.horizontal, 12).padding(.vertical, 8)
+            .background(TFTheme.surface, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+            .overlay(RoundedRectangle(cornerRadius: 14, style: .continuous).stroke(TFTheme.border, lineWidth: 0.5))
+            .padding(.horizontal, 12).padding(.top, 6)
+            .accessibilityElement(children: .contain)
+        }
+    }
+
+    /// The model works but lacks the current MTP draft head: an optional download that makes replies faster.
+    @ViewBuilder private var draftHeadBar: some View {
+        let family = chat.selectedModel
+        let snap = downloads.snapshot(family)
+        if let bytes = chat.draftHeadUpdateBytes {
+            HStack(spacing: 10) {
+                Text(snap.isBusy
+                     ? "Updating: \(PlainFormat.bytes(max(0, snap.doneBytes - (snap.totalBytes - bytes)))) of \(PlainFormat.bytes(bytes))"
+                     : "Update available: \(PlainFormat.bytes(bytes)) download, makes replies faster")
+                    .font(.system(size: 13, weight: .semibold))
+                    .foregroundStyle(TFTheme.lavender)
+                    .lineLimit(2)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                if !snap.isBusy {
+                    Button("Not now") { chat.dismissDraftHeadUpdate() }
+                        .font(.system(size: 13))
+                        .foregroundStyle(TFTheme.textMuted)
+                    Button("Update") { Task { _ = await downloads.start(family, allowCellular: snap.allowCellular) } }
+                        .font(.system(size: 13, weight: .semibold))
+                        .foregroundStyle(TFTheme.hotpink)
+                }
+            }
+            .padding(.horizontal, 12).padding(.vertical, 8)
+            .background(TFTheme.surface, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+            .overlay(RoundedRectangle(cornerRadius: 14, style: .continuous).stroke(TFTheme.border, lineWidth: 0.5))
+            .padding(.horizontal, 12).padding(.top, 6)
+            .accessibilityElement(children: .contain)
+        }
+    }
+
     @ViewBuilder private var telemetryBar: some View {
         if !chat.status.isEmpty {
+            let words = chat.phase == .ready ? chat.lastDecodeTokPerSec.flatMap { FriendlyStats.wordsLine(decodeTokPerSec: $0) } : nil
             HStack(spacing: 7) {
                 Circle()
                     .fill(statusDotColor)
                     .frame(width: 6, height: 6)
                     .shadow(color: statusDotColor.opacity(0.7), radius: 3)
-                Text(chat.status)
-                    .font(.system(size: 10.5, design: .monospaced))
-                    .foregroundStyle(TFTheme.textMuted)
-                    .lineLimit(2)
-                    .frame(maxWidth: .infinity, alignment: .leading)
+                VStack(alignment: .leading, spacing: 2) {
+                    if let words { friendlyLine(words) }
+                    if words == nil || showTechnicalStats {
+                        Text(chat.status)
+                            .font(.system(size: 10.5, design: .monospaced))
+                            .foregroundStyle(TFTheme.textMuted)
+                            .lineLimit(3)
+                    }
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .contentShape(Rectangle())
+                .onTapGesture { if words != nil { showTechnicalStats.toggle() } }
+                if offline.isOffline {
+                    Text("✈️ No internet needed")
+                        .font(.system(size: 10.5, weight: .semibold))
+                        .foregroundStyle(TFTheme.lavender)
+                        .lineLimit(1)
+                        .fixedSize()
+                        .padding(.horizontal, 7).padding(.vertical, 2)
+                        .background(TFTheme.surfaceRaised, in: Capsule())
+                        .accessibilityLabel("Offline: no internet needed")
+                }
             }
             .padding(.horizontal, 12).padding(.vertical, 6)
-            .background(TFTheme.surface.opacity(0.82))
+            .background(TFTheme.surface, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+            .overlay(RoundedRectangle(cornerRadius: 14, style: .continuous).stroke(TFTheme.border, lineWidth: 0.5))
+            .shadow(color: .black.opacity(0.35), radius: 8, y: 2)
+            .padding(.horizontal, 12).padding(.top, 6)
+        }
+    }
+
+    @ViewBuilder private var attachedPhotoStrip: some View {
+        if let photo = chat.attachedImage {
+            VStack(alignment: .leading, spacing: 8) {
+                HStack(spacing: 10) {
+                    ZStack(alignment: .topTrailing) {
+                        Image(uiImage: photo)
+                            .resizable()
+                            .scaledToFill()
+                            .frame(width: 52, height: 52)
+                            .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+                            .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).stroke(TFTheme.hotpink.opacity(0.45), lineWidth: 1))
+                        Button {
+                            chat.attachedImage = nil
+                        } label: {
+                            Image(systemName: "xmark.circle.fill")
+                                .font(.system(size: 16))
+                                .foregroundStyle(.white, Color.black.opacity(0.75))
+                        }
+                        .offset(x: 6, y: -6)
+                        .accessibilityLabel("Remove photo")
+                    }
+
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text("Point & Act — tap an action, speak, or type")
+                            .font(.caption2.weight(.semibold))
+                            .foregroundStyle(TFTheme.lavender)
+                        HStack(spacing: 6) {
+                            ForEach(VisionResolutionPreset.allCases) { preset in
+                                let selected = chat.visionPreset == preset
+                                Button {
+                                    chat.visionPreset = preset
+                                } label: {
+                                    Text(preset.label)
+                                        .font(.caption2.weight(.semibold))
+                                        .foregroundStyle(selected ? .white : TFTheme.textMuted)
+                                        .padding(.horizontal, 8).padding(.vertical, 3)
+                                        .background(selected ? TFTheme.deepMagenta : TFTheme.surfaceRaised, in: Capsule())
+                                }
+                                .buttonStyle(.plain)
+                            }
+                        }
+                    }
+                    Spacer()
+                }
+
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 8) {
+                        ForEach(QuickPhotoAction.defaults) { action in
+                            Button {
+                                focused = false
+                                input = ""
+                                chat.send(action.prompt)
+                            } label: {
+                                Label(action.title, systemImage: action.icon)
+                                    .font(.caption.weight(.semibold))
+                                    .foregroundStyle(.white)
+                                    .padding(.horizontal, 11).padding(.vertical, 6)
+                                    .background(TFTheme.surfaceRaised, in: Capsule())
+                                    .overlay(Capsule().stroke(TFTheme.hotpink.opacity(0.4), lineWidth: 1))
+                            }
+                            .buttonStyle(.plain)
+                            .disabled(chat.phase != .ready)
+                        }
+                    }
+                }
+            }
+            .padding(.horizontal, 14).padding(.vertical, 9)
+            .background(TFTheme.surface.opacity(0.95))
             .overlay(alignment: .top) { Rectangle().fill(TFTheme.border).frame(height: 0.5) }
         }
     }
@@ -416,7 +1165,6 @@ struct ContentView: View {
             .overlay(RoundedRectangle(cornerRadius: 14, style: .continuous).stroke(TFTheme.hotpink.opacity(0.4), lineWidth: 1))
             .padding(.horizontal, 12)
             .padding(.top, 8)
-            .background(TFTheme.bg.opacity(0.95))
         } else if readingDocument {
             HStack(spacing: 8) {
                 ProgressView().controlSize(.small).tint(TFTheme.hotpink)
@@ -445,13 +1193,65 @@ struct ContentView: View {
         n < 1000 ? "\(n)" : String(format: "%.1fK", Double(n) / 1000)
     }
 
-    private var composerPlaceholder: String {
-        chat.attachedDocument != nil ? "Ask about it, or send to summarize..." : "Message \(chat.selectedModel.shortName)..."
+    /// The load error and Retry over the composer, for a chat that already has messages (the empty chat shows them
+    /// in its placeholder).
+    private func loadFailedBar(_ why: String) -> some View {
+        HStack(spacing: 10) {
+            Text(why)
+                .font(.footnote)
+                .foregroundStyle(TFTheme.textSoft)
+                .lineLimit(3)
+            Spacer(minLength: 4)
+            Button {
+                chat.load()
+            } label: {
+                Text("Retry")
+                    .font(.subheadline.weight(.semibold))
+                    .foregroundStyle(.white)
+                    .padding(.horizontal, 16).padding(.vertical, 7)
+                    .background(TFTheme.userBubbleGradient, in: Capsule())
+            }
+        }
+        .padding(.horizontal, 14).padding(.vertical, 10)
+        .background(TFTheme.surface, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+        .overlay(RoundedRectangle(cornerRadius: 14, style: .continuous).stroke(Color.red.opacity(0.35), lineWidth: 1))
+        .padding(.horizontal, 12).padding(.bottom, 6)
     }
 
     private var composerBar: some View {
-        HStack(alignment: .bottom, spacing: 10) {
-            Button { showFileImporter = true } label: {
+        HStack(alignment: .bottom, spacing: 8) {
+            // The small models read text only.
+            if !chat.selectedModel.isPlain {
+            Menu {
+                Button {
+                    showCamera = true
+                } label: {
+                    Label("Take Photo", systemImage: "camera")
+                }
+                Button {
+                    showPhotoLibrary = true
+                } label: {
+                    Label("Choose Photo", systemImage: "photo.on.rectangle")
+                }
+            } label: {
+                Image(systemName: chat.attachedImage != nil ? "camera.fill" : "camera")
+                    .font(.system(size: 16, weight: .semibold))
+                    .foregroundStyle(chat.attachedImage != nil ? TFTheme.hotpink : TFTheme.lavender)
+                    .frame(width: 34, height: 34)
+                    .background(TFTheme.surfaceRaised, in: Circle())
+            }
+            .disabled(chat.phase != .ready)
+            .padding(.leading, 6)
+            .padding(.vertical, 4)
+            .accessibilityLabel("Add photo")
+            }
+
+            Menu {
+                Button { showFileImporter = true } label: { Label("Attach PDF or text file", systemImage: "doc") }
+                #if SENSORS_ENABLED
+                Button { showPlaces = true } label: { Label("Place memory", systemImage: "mappin.and.ellipse") }
+                #endif
+            } label: {
                 Image(systemName: "paperclip")
                     .font(.system(size: 16, weight: .semibold))
                     .foregroundStyle(chat.attachedDocument != nil ? TFTheme.hotpink : TFTheme.lavender)
@@ -459,9 +1259,7 @@ struct ContentView: View {
             }
             .disabled(chat.phase == .generating || readingDocument)
             .padding(.vertical, 4)
-            .padding(.leading, 6)
-            .padding(.trailing, -10)
-            .accessibilityLabel("Attach PDF")
+            .accessibilityLabel("Attach")
 
             TextField(composerPlaceholder, text: $input, axis: .vertical)
                 .lineLimit(1...5)
@@ -469,17 +1267,18 @@ struct ContentView: View {
                 .foregroundStyle(.white)
                 .tint(TFTheme.hotpink)
                 .focused($focused)
-                .disabled(chat.phase != .ready)
+                .disabled(chat.phase != .ready && !(writingToGroup && chat.phase == .generating))
                 .onSubmit(send)
                 .padding(.vertical, 8)
-                .padding(.leading, 14)
+                .padding(.leading, 4)
 
             VoiceMicButton(voice: voice, canListen: chat.phase == .ready)
                 .padding(.vertical, -1)
                 .padding(.trailing, -6)
 
-            if chat.phase == .generating {
-                Button { if chat.stop() { voice.stopSpeaking() } } label: {
+            let typedToGroup = writingToGroup && !input.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            if writingToGroup ? phonesBusy && !typedToGroup : chat.phase == .generating {
+                Button { if writingToGroup { stopGroup() } else if chat.stop() { voice.stopSpeaking() } } label: {
                     Image(systemName: "stop.fill")
                         .font(.system(size: 13, weight: .bold))
                         .foregroundStyle(.white)
@@ -490,7 +1289,7 @@ struct ContentView: View {
                 .padding(4)
                 .accessibilityLabel("Stop generating")
             } else {
-                let canSend = chat.phase == .ready && (!input.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || chat.attachedDocument != nil)
+                let canSend = typedToGroup && chat.phase == .generating || chat.phase == .ready && (!input.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || chat.attachedImage != nil || chat.attachedDocument != nil)
                 Button(action: send) {
                     Image(systemName: "arrow.up")
                         .font(.system(size: 15, weight: .bold))
@@ -514,10 +1313,31 @@ struct ContentView: View {
             RoundedRectangle(cornerRadius: 22, style: .continuous)
                 .stroke(focused ? TFTheme.hotpink.opacity(0.55) : TFTheme.border, lineWidth: 1)
         )
+        .shadow(color: .black.opacity(0.4), radius: 10, y: 3)
         .padding(.horizontal, 12)
         .padding(.top, 8)
         .padding(.bottom, 10)
-        .background(TFTheme.bg.opacity(0.95))
+    }
+
+    /// Opens the model selector from an empty chat.
+    private var chooseModelButton: some View {
+        Button { showPicker = true } label: {
+            Text("Choose another model")
+                .font(.subheadline.weight(.semibold))
+                .foregroundStyle(TFTheme.lavender)
+                .padding(.horizontal, 16).padding(.vertical, 9)
+                .background(TFTheme.surface, in: Capsule())
+                .overlay(Capsule().stroke(TFTheme.border, lineWidth: 1))
+        }
+        .buttonStyle(.plain)
+        .accessibilityIdentifier("choose-model")
+    }
+
+    private var composerPlaceholder: String {
+        if writingToGroup { return "Write to the group..." }
+        if chat.attachedDocument != nil { return "Ask about it, or send to summarize..." }
+        if chat.attachedImage != nil { return "Ask about this photo..." }
+        return "Message \(chat.selectedModel.shortName)..."
     }
 
     @ViewBuilder var placeholder: some View {
@@ -541,7 +1361,7 @@ struct ContentView: View {
 
                 HStack(spacing: 6) {
                     TensorFoldLogoIcon(size: 15)
-                    Text("Powered by TensorFold, iPhone edition")
+                    Text("Powered by TensorFold, \(ThisDevice.name) edition")
                         .font(.caption.weight(.semibold))
                         .foregroundStyle(TFTheme.lavender)
                     ThinkOffHeartIcon(size: 12)
@@ -550,36 +1370,24 @@ struct ContentView: View {
                 .background(TFTheme.surfaceRaised, in: Capsule())
                 .overlay(Capsule().stroke(TFTheme.hotpink.opacity(0.32), lineWidth: 1))
 
-                Text("\(chat.selectedModel.specSubtitle) · Cache \(EngineMemory.formatMB(chat.cacheMB))")
+                Text(chat.selectedModel.isSmall ? chat.selectedModel.specSubtitle
+                     : "\(chat.selectedModel.specSubtitle) · Cache \(EngineMemory.formatMB(chat.cacheMB))")
                     .font(.caption)
                     .foregroundStyle(TFTheme.textMuted)
                     .padding(.top, 2)
-            }
 
-            // Quick model switcher pills
-            HStack(spacing: 8) {
-                ForEach(ModelFamily.offered) { family in
-                    let selected = family == chat.selectedModel
-                    Button {
-                        chat.switchModel(to: family)
-                    } label: {
-                        Text(family.displayName)
-                            .font(.caption.weight(.semibold))
-                            .foregroundStyle(selected ? .white : TFTheme.textMuted)
-                            .padding(.horizontal, 12).padding(.vertical, 7)
-                            .background {
-                                if selected {
-                                    Capsule().fill(TFTheme.userBubbleGradient)
-                                } else {
-                                    Capsule().fill(TFTheme.surface)
-                                }
-                            }
-                            .overlay(Capsule().stroke(selected ? Color.white.opacity(0.2) : TFTheme.border, lineWidth: 1))
-                    }
-                    .buttonStyle(.plain)
-                    .disabled(chat.phase == .loading || chat.phase == .generating)
+                if chat.selectedModel.isQwen4 {
+                    Text(chat.fastMode
+                         ? "Fast mode is on: faster, a little less exact. Exact mode is in Settings."
+                         : "Exact mode is on. Fast mode (faster, a little less exact) is in Settings.")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(chat.fastMode ? TFTheme.hotpink : TFTheme.lavender)
+                        .multilineTextAlignment(.center)
+                        .padding(.top, 2)
                 }
             }
+
+            chooseModelButton
 
             switch chat.phase {
             case .idle, .loading:
@@ -627,17 +1435,26 @@ struct ContentView: View {
 
             case .ready:
                 VStack(spacing: 8) {
-                    ForEach(starterPrompts, id: \.self) { prompt in
+                    ForEach(starters) { starter in
                         Button {
-                            chat.send(prompt)
+                            runStarter(starter)
                         } label: {
                             HStack(spacing: 10) {
-                                Text(prompt)
-                                    .font(.subheadline)
-                                    .foregroundStyle(TFTheme.textSoft)
-                                    .multilineTextAlignment(.leading)
-                                    .frame(maxWidth: .infinity, alignment: .leading)
-                                Image(systemName: "arrow.up.right")
+                                Image(systemName: starter.icon)
+                                    .font(.subheadline.weight(.semibold))
+                                    .foregroundStyle(TFTheme.hotpink)
+                                    .frame(width: 22)
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text(starter.id)
+                                        .font(.subheadline.weight(.semibold))
+                                        .foregroundStyle(.white)
+                                    Text(starter.prompt)
+                                        .font(.footnote)
+                                        .foregroundStyle(TFTheme.textSoft)
+                                        .multilineTextAlignment(.leading)
+                                }
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                                Image(systemName: starter.action == .document ? "doc.badge.plus" : "arrow.up.right")
                                     .font(.caption.weight(.semibold))
                                     .foregroundStyle(TFTheme.hotpink.opacity(0.85))
                             }
@@ -656,15 +1473,84 @@ struct ContentView: View {
         }
     }
 
+    /// A remix chip under a page: sent as the next message in this chat, as if typed, with Canvas on.
+    private func remix(_ text: String) {
+        guard chat.phase == .ready else { return }
+        focused = false
+        chat.send(text, canvas: true)
+    }
+
     func send() {
+        #if SENSORS_ENABLED
+        if faceToFace.writing {
+            if chat.phase == .ready || chat.phase == .generating, faceToFace.typed(input) { input = "" }
+            return
+        }
+        #endif
         guard chat.phase == .ready else { return }
         // Sending while the mic is still listening is a spoken question: let the voice layer send it,
         // so the microphone is released and the answer is read aloud like any other voice turn.
-        if voice.mode == .listening {
+        if voice.mode == .listening && !voice.listeningForRoom {
             voice.micTapped()
             return
         }
-        chat.send(input)
-        input = ""
+        if chat.send(input) { input = "" }
     }
+}
+
+/// The saved chats, newest first: tap one to open it, swipe to delete it.
+struct ChatsSheet: View {
+    @ObservedObject var chat: ChatSession
+    @Environment(\.dismiss) private var dismiss
+
+    var body: some View {
+        NavigationStack {
+            Group {
+                if chat.savedChats.isEmpty {
+                    Text("No saved chats yet. Every chat is kept here, also after you start a new one.")
+                        .font(.footnote)
+                        .foregroundStyle(TFTheme.textMuted)
+                        .multilineTextAlignment(.center)
+                        .padding(24)
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                } else {
+                    List {
+                        ForEach(chat.savedChats) { c in
+                            Button {
+                                chat.openChat(c.id)
+                                dismiss()
+                            } label: {
+                                VStack(alignment: .leading, spacing: 3) {
+                                    Text(c.title)
+                                        .font(.subheadline.weight(.semibold))
+                                        .foregroundStyle(TFTheme.textSoft)
+                                        .lineLimit(2)
+                                    Text(c.updated.formatted(date: .abbreviated, time: .shortened))
+                                        .font(.caption)
+                                        .foregroundStyle(TFTheme.textMuted)
+                                }
+                            }
+                            .disabled(chat.phase != .ready)
+                            .listRowBackground(TFTheme.surface)
+                        }
+                        .onDelete { rows in
+                            for i in rows { chat.deleteChat(chat.savedChats[i].id) }
+                        }
+                    }
+                    .scrollContentBackground(.hidden)
+                }
+            }
+            .background(TFTheme.bg)
+            .navigationTitle("Chats")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .confirmationAction) { Button("Done") { dismiss() } }
+            }
+        }
+        .presentationDetents([.medium, .large])
+    }
+}
+
+extension WhatsNewNotes: Identifiable {
+    public var id: String { version }
 }

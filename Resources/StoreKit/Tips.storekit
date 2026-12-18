@@ -1,0 +1,96 @@
+{
+  "identifier": "C2F86ADC-8A91-40AB-8B35-AB1028811841",
+  "nonRenewingSubscriptions": [],
+  "products": [
+    {
+      "displayPrice": "3.00",
+      "familyShareable": false,
+      "internalID": "64525ECF-83AA-4163-88C6-9D9CEBF0A4B8",
+      "localizations": [
+        {
+          "description": "A coffee for the developer",
+          "displayName": "Small tip",
+          "locale": "en_US"
+        }
+      ],
+      "productID": "app.localfrontier.ios.tip.small",
+      "referenceName": "Tip small",
+      "type": "Consumable"
+    },
+    {
+      "displayPrice": "10.00",
+      "familyShareable": false,
+      "internalID": "0D74B062-7B32-4FEB-B942-4F2DF976ED3D",
+      "localizations": [
+        {
+          "description": "Helps pay for a test phone",
+          "displayName": "Medium tip",
+          "locale": "en_US"
+        }
+      ],
+      "productID": "app.localfrontier.ios.tip.medium",
+      "referenceName": "Tip medium",
+      "type": "Consumable"
+    },
+    {
+      "displayPrice": "20.00",
+      "familyShareable": false,
+      "internalID": "1D78EA56-C62D-43C0-87B1-6ACF8D47F3A3",
+      "localizations": [
+        {
+          "description": "Keeps the compute running",
+          "displayName": "Large tip",
+          "locale": "en_US"
+        }
+      ],
+      "productID": "app.localfrontier.ios.tip.large",
+      "referenceName": "Tip large",
+      "type": "Consumable"
+    }
+  ],
+  "settings": {
+    "_failTransactionsEnabled": false,
+    "_locale": "en_US",
+    "_storefront": "USA",
+    "_storeKitErrors": []
+  },
+  "subscriptionGroups": [
+    {
+      "id": "5A1C2E70-7B3D-4E61-9C2A-2F0D1B6E9A41",
+      "localizations": [],
+      "name": "LocalFrontier Premium",
+      "subscriptions": [
+        {
+          "adHocOffers": [],
+          "codeOffers": [],
+          "displayPrice": "8.00",
+          "familyShareable": false,
+          "groupNumber": 1,
+          "internalID": "9E3B6C21-4D8A-4F0B-8C7E-1A2B3C4D5E6F",
+          "introductoryOffer": {
+            "internalID": "7C1D2E3F-5A6B-4C7D-8E9F-0A1B2C3D4E5F",
+            "paymentMode": "free",
+            "subscriptionPeriod": "P3D"
+          },
+          "localizations": [
+            {
+              "description": "Agent tools, notes memory and new features first",
+              "displayName": "LocalFrontier Premium",
+              "locale": "en_US"
+            }
+          ],
+          "productID": "app.localfrontier.ios.premium.monthly",
+          "recurringSubscriptionPeriod": "P1M",
+          "referenceName": "Premium monthly",
+          "subscriptionGroupID": "5A1C2E70-7B3D-4E61-9C2A-2F0D1B6E9A41",
+          "type": "RecurringSubscription",
+          "winbackOffers": []
+        }
+      ]
+    }
+  ],
+  "version": {
+    "major": 4,
+    "minor": 0
+  }
+}

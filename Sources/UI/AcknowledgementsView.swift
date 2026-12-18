@@ -19,7 +19,7 @@ struct AcknowledgementsView: View {
                 ScrollView {
                     VStack(spacing: 14) {
                         TFCard(title: "TensorFold engine") {
-                            Text("The engine that runs the models on this iPhone is TensorFold, used under the Apache License 2.0.")
+                            Text("The engine that runs the models on this \(ThisDevice.name) is TensorFold, used under the Apache License 2.0.")
                                 .font(.footnote)
                                 .foregroundStyle(TFTheme.textSoft)
                                 .fixedSize(horizontal: false, vertical: true)
@@ -41,10 +41,21 @@ struct AcknowledgementsView: View {
                                 .buttonStyle(.plain)
                             }
                         }
+                        TFCard(title: "Caramel 2 voice by Cloudy") {
+                            Text("Caramel-2 model weights and inference code by Cloudy Softwares Inc. (cloudy.so), under Apache License 2.0. Distilled from VoxCPM2 by OpenBMB.")
+                                .font(.footnote).foregroundStyle(TFTheme.textSoft)
+                            Link("Cloudy", destination: URL(string: "https://cloudy.so")!)
+                            NavigationLink("Licence (Apache License 2.0)") {
+                                BundledTextView(title: "Caramel licence", resource: "Caramel-LICENSE", ext: "txt")
+                            }
+                            NavigationLink("Notice") {
+                                BundledTextView(title: "Caramel notice", resource: "Caramel-NOTICE", ext: "txt")
+                            }
+                        }
                         ForEach(downloads.manifests, id: \.family) { manifest in
                             ModelCreditsCard(manifest: manifest)
                         }
-                        Text("The models are downloaded from huggingface.co, from the makers' own pages. They are not part of the app.")
+                        Text("Models and voices are downloaded separately from the sources listed in their credits. Their weights are not part of the app.")
                             .font(.caption)
                             .foregroundStyle(TFTheme.textMuted)
                             .frame(maxWidth: .infinity, alignment: .leading)

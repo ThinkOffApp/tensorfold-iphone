@@ -4,14 +4,16 @@
   <img src="Resources/thinkoff-heart.png" alt="ThinkOff logo" height="104">
 </p>
 
-<h1 align="center">TensorFold for iPhone</h1>
+<h1 align="center">LocalFrontier for iPhone</h1>
 
 <p align="center">
-  <strong>Offline voice and text chat for iPhone running Qwen4-35B-A3B (NVFP4) completely on device</strong>
+  <strong>Offline voice and text chat on iPhone. Choose from five AI models, up to Qwen4-35B, all running on the phone</strong><br>
+  Powered by TensorFold
 </p>
 
 <p align="center">
-  <a href="#demo-video">Watch the Offline Demo</a> ·
+  <a href="#models">Models</a> ·
+  <a href="#demo-video">Demo</a> ·
   <a href="#measured-numbers">Measured Numbers</a> ·
   <a href="#build-from-source">Build from Source</a> ·
   <a href="#getting-a-model-without-a-cable">Model Download</a> ·
@@ -20,13 +22,38 @@
 
 <p align="center">
   <strong>Two licences:</strong> the app in this repository (UI, voice, model download) is <a href="LICENSE">AGPL-3.0</a>.<br>
-  The <a href="https://github.com/ThinkOffApp/TensorFold/tree/phone-preview">TensorFold engine</a> that runs the model is <a href="https://github.com/ThinkOffApp/TensorFold/blob/phone-preview/LICENSE">Apache 2.0</a> and lives in its own repository. <a href="#licences">Details</a>
+  The <a href="https://github.com/ThinkOffApp/TensorFold/tree/phone-0.6">TensorFold engine</a> that runs the model is <a href="https://github.com/ThinkOffApp/TensorFold/blob/phone-0.6/LICENSE">Apache 2.0</a> and lives in its own repository. <a href="#licences">Details</a>
 </p>
 
 ---
 
 > [!NOTE]
-> **Preview release.** The Qwen4 numbers below were measured on an **iPhone 16 Pro Max** only (8 GB RAM); Inkling 2 Mini was measured on an iPhone Duo only. This app links the `phone-preview` branch of [ThinkOffApp/TensorFold](https://github.com/ThinkOffApp/TensorFold/blob/phone-preview/docs/ios-phone.md) (pinned in [`ENGINE_PINS.json`](ENGINE_PINS.json)). The public app + public engine commit pair compiles, signs and passes all 34 macOS unit tests, and this pair ran on the iPhone 16 Pro Max on 9 Dec 2026 (the short benchmark, model already on the phone; see Scope & caveats). An earlier pin ran three short spoken turns there on 8 Dec 2026 at 5.2 to 5.8 tok/s. The demo video and the table below come from builds of the same code in our working tree.
+> **Version 0.6, the models release (preview).** Tested on an **iPhone Duo** and, for Qwen4, also on an **iPhone 16 Pro Max** and an **iPhone 18 Pro**. Other iPhones will differ. The engine commits this version is built with are pinned in [`ENGINE_PINS.json`](ENGINE_PINS.json).
+
+**Get it:** [join the TestFlight beta](https://localfrontier.app), or [build it yourself](#build-from-source). Version 0.6 reaches the public TestFlight group when Apple has reviewed it; until then the beta has 0.5.
+
+## Models
+
+Tap the model's name at the top of the chat to choose. Each card shows the size, what the model is good for and whether it is already on your phone. Every file is checked by SHA-256 before the model is used.
+
+| Model | Download | Good for |
+| --- | ---: | --- |
+| **LFM3-1.7B** | 3.5 GB | Short questions and quick drafts |
+| **MiniCPM5-2B** | 5.0 GB | Short questions and everyday text |
+| **MiniCPM5-15B-A2.5B** | 10.5 GB | More knowledge than the small ones |
+| **Inkling 2 Mini** (EXL3) | 11.1 GB | In between, with a smaller download than Qwen4 |
+| **Qwen4-35B-A3B** | about 47 GB | The hardest questions, code, Canvas, photos and tools |
+
+The small models are quick, but they get more facts wrong than Qwen4. Photos, Canvas and tools work with Qwen4 only.
+
+## What It Can Do
+
+- **Chat by text or voice, offline.** Spoken replies use Apple's voices, or **Caramel 2**, a natural English voice that runs on the iPhone (1.4 GB, downloaded once).
+- **Photos:** ask about a picture. Qwen4's own image part reads it on the phone.
+- **Canvas:** Qwen4 writes a small web page or game, and it runs beside the chat.
+- **Tools:** calendar, reminders and notes. You confirm each action.
+- **Web search, only if you want it:** off until you add your own Brave or Tavily key. Then the search words go to that service. Everything else stays on the phone.
+- **Your own model list:** Settings can take the address of a list made by someone else. Off until you add one.
 
 ## Demo Video
 
@@ -51,16 +78,37 @@ A spoken, hands-free conversation with the phone in airplane mode, recorded on a
 No server and no cloud calls: the 35B language model, speech recognition, and spoken replies all run locally on your iPhone.
 
 - **On-device voice chat (`Sources/Voice/`):** `SpeechCapture` streams microphone input through Apple's on-device `SFSpeechRecognizer` (network disabled). `SentenceChunker` splits streamed tokens into speakable sentences, `SpokenLanguage` picks a natural on-device voice per sentence, and `VoiceChat` speaks answers aloud via `AVSpeechSynthesizer` while the model is still generating. A spoken question starts a hands-free conversation: after each answer has been read out the microphone opens again by itself, until nothing is said for 10 seconds. Tap the mic button or Stop to interrupt.
-- **Flash-streamed 35B engine (`Sources/Engine/`):** `Qwen4Engine` adapts the prebuilt `libtfqwen4.a` Metal engine through a clean Swift protocol (`load`, `generate`, `reset`, `close`, `greedyCheck`, memory telemetry). Only the active routed experts are streamed from flash into a bounded expert cache (`1536 MB`), keeping peak memory around `4.3 GiB`.
+- **Flash-streamed 35B engine (`Sources/Engine/`):** `Qwen4Engine` adapts the prebuilt `libtfqwen4.a` Metal engine through a clean Swift protocol (`load`, `generate`, `reset`, `close`, `greedyCheck`, memory telemetry). Only the active routed experts are streamed from flash into a bounded expert cache (sized to the memory iOS gives the app).
 - **In-app model management (`Sources/Models/`):** Pinned Hugging Face manifests with SHA-256 verification and resumable Wi-Fi background downloads, or copy the model folder over USB.
 
 ---
 
 ## Measured Numbers
 
-![Measured Footprint and Throughput on iPhone 16 Pro Max](docs/img/iphone-metrics.png)
+Tokens per second; a token is a little less than a word. Single runs, not averages, so expect differences from run to run. A warm phone is slower.
 
-Measured on an **iPhone 16 Pro Max** on **8 and 9 Dec 2026** (see [docs/ios-phone.md](https://github.com/ThinkOffApp/TensorFold/blob/phone-preview/docs/ios-phone.md) for the full switch list):
+**Version 0.6 on an iPhone Duo** (17 Dec 2026):
+
+| Model | Writing |
+| --- | ---: |
+| LFM3-1.7B | 54.6 to 55.4 |
+| MiniCPM5-2B | 41.4 |
+| MiniCPM5-15B-A2.5B | 10.4 to 11.4, and 7.6 to 8.9 on a warm phone |
+| Inkling 2 Mini | 14.7 at best, 9.5 to 9.8 on a warm phone |
+| Qwen4-35B-A3B | 25.9 to 27.8, and 13 to 19 on a warm phone |
+
+**Qwen4-35B-A3B in Fast mode, best runs** (11 to 15 Dec 2026, earlier versions):
+
+| Phone | Writing | Reading a long prompt |
+| --- | ---: | ---: |
+| iPhone Duo | 37.1 | 379.6 |
+
+Fast mode is the default. It keeps the always-loaded weights in 4 bits instead of 8, which is faster and less exact: on one 192-token test it chose the same next token as the full-precision weights in 87% of the steps, against 97% for exact mode. You can switch it off in Settings.
+
+<details>
+<summary>Older measurements: Qwen4 in exact mode on the iPhone 16 Pro Max, 8 and 9 Dec 2026</summary>
+
+Measured on an **iPhone 16 Pro Max** on **8 and 9 Dec 2026** (see [docs/ios-phone.md](https://github.com/ThinkOffApp/TensorFold/blob/phone-0.6/docs/ios-phone.md) for the full switch list):
 
 | Metric | Measured Result | Notes |
 | --- | --- | --- |
@@ -74,24 +122,12 @@ Measured on an **iPhone 16 Pro Max** on **8 and 9 Dec 2026** (see [docs/ios-phon
 | **Peak app memory** | **~2.1 GiB counted, ~4.3 GiB in use** | `1536 MB` expert cache. With the weights file iOS counts 2.05 GiB against the app, because the 2.3 GB of mapped weights are file pages; the phone still needs that memory. Without the file the app's own peak is ~4.3 GiB |
 | **Reply verification** | **Reference-identical (short benchmarks)** | Short benchmark replies identical to the engine's own reference for this 8-bit profile |
 
+</details>
+
 > [!IMPORTANT]
-> **Scope & caveats:**
-> - Tested on **iPhone 16 Pro Max** only.
-> - Prompt reading: a prompt longer than 16 tokens is now read layer by layer, so each layer's experts come off flash once for the whole prompt instead of once per 16-token step. On the 163-token prompt above that is 1.8x faster with the same reply word for word. The two prompt-reading rows were measured with this engine code in a build of our working tree; the pinned public engine commit was checked on a Mac with the phone's settings (reference replies identical, and about 7x fewer flash reads on a 1,162-token prompt) and compiled for iOS, but this exact public pair has not been run on the phone. Prompts of many hundreds of tokens have not been timed on the phone yet.
-> - Large shared matrices are stored at 8-bit (`RESIDENT_Q8`) to fit in 8 GB RAM; no formal quality benchmark of that step has been run yet.
-> - Weights file: on its first load the app writes the 8-bit matrices to `tf-resident-q8.bin` in the model folder (2.3 GB more storage; skipped when less than 4 GB is free) and maps them from there afterwards. The reply to the short benchmark is identical with and without the file. This app and engine commit pair ran on the iPhone 16 Pro Max on 9 Dec 2026 with the phone already warm (thermal state serious): load 4.8 s with the file and 13.1 s without, the same reply both ways, and 4.1 and 4.0 tok/s in that heat. The cool-phone rows above come from builds of the same code in our working tree.
-> - Expert cache sizes above `2048 MB` are no longer offered: on this 8 GB phone `3072 MB` ran the whole phone out of memory and `2560 MB` was slower than `1536 MB`, with or without the weights file.
-> - Building and running with the `1536 MB` expert cache (~4.3 GiB peak) requires Apple's `com.apple.developer.kernel.increased-memory-limit` entitlement (paid Apple Developer account).
-
----
-
-## Inkling 2 Mini
-
-The app can also run **Inkling 2 Mini** (Thinking Machines) in turboderp's EXL3 `sc_3.10bpw` version: an 11.1 GB download, against 46.9 GB for Qwen4. Pick it in the model menu or under **Models**; switching closes one model and loads the other.
-
-- **Engine:** Metal EXL3, in its own library (`libtfinkling2.a`) from the [`phone-inkling2`](https://github.com/ThinkOffApp/TensorFold/tree/phone-inkling2) engine branch.
-- **Speed:** 13.0 to 15.2 tokens per second writing on an **iPhone Duo** (14 Dec 2026, the engine's test app; 15.2 with a 3840 MB expert cache, 5.65 GiB peak).
-- **Not measured yet:** any other iPhone. On a phone with less free memory the app picks a smaller cache by itself. The public app and engine pair below compiles, signs and passes the macOS unit tests, but has not been run on a phone.
+> - The app needs Apple's `com.apple.developer.kernel.increased-memory-limit` entitlement for Qwen4's full speed (paid Apple Developer account). With less memory it picks a smaller expert cache by itself and is slower.
+> - On its first load Qwen4 writes helper files beside the model, so that later loads take seconds. In Fast mode they take about 9 GB of extra storage.
+> - A question and its answer share 4,096 tokens.
 
 ---
 
@@ -116,11 +152,11 @@ The app can also run **Inkling 2 Mini** (Thinking Machines) in turboderp's EXL3 
 - **Zig 0.17.0** (matching `.zig-version` in the engine repo)
 - **`xcodegen`** (`brew install xcodegen`)
 - **Apple Developer account** with a provisioning profile granting `com.apple.developer.kernel.increased-memory-limit`
-- **iPhone** with 8 GB RAM and about **47 GB** of free storage (measured on iPhone 16 Pro Max)
+- **iPhone** with 8 GB RAM, and free storage for the model you choose: from 3.5 GB, and for Qwen4 about 47 GB plus 9 GB for its helper files
 
-### Step 1: Build the iOS Engine Static Library (`libtfqwen4.a`)
+### Step 1: Build the iOS Engine Libraries
 
-Clone [ThinkOffApp/TensorFold](https://github.com/ThinkOffApp/TensorFold/tree/phone-preview), check out the `phone-preview` branch, and run the two build steps from its [`docs/ios-phone.md`](https://github.com/ThinkOffApp/TensorFold/blob/phone-preview/docs/ios-phone.md):
+Clone [ThinkOffApp/TensorFold](https://github.com/ThinkOffApp/TensorFold/tree/phone-0.6), check out the `phone-0.6` branch, and run the two build steps from its [`docs/ios-phone.md`](https://github.com/ThinkOffApp/TensorFold/blob/phone-0.6/docs/ios-phone.md):
 
 ```sh
 ZIG=/path/to/zig-0.17.0/zig
@@ -128,7 +164,7 @@ LIB=$("$ZIG" env | sed -n 's/.*\.lib_dir = "\(.*\)".*/\1/p')
 tools/ios/zig_lib_ios.sh "$LIB" /tmp/zig-lib-ios
 
 "$ZIG" build qwen4-app-lib -Dios-zig-lib=/tmp/zig-lib-ios
-# Produces zig-out/ios/libtfqwen4.a and tools/ios/tfqwen4.h
+# Produces zig-out/ios/libtfqwen4.a (Qwen4, LFM3 and both MiniCPM5 models) and tools/ios/tfqwen4.h
 ```
 
 Then build the Inkling library from a second checkout, on the `phone-inkling2` branch:
@@ -148,6 +184,7 @@ QWEN_REPO=/path/to/TensorFold INKLING_REPO=/path/to/TensorFold-inkling BUNDLE_ID
 
 - The signing team is read from your provisioning profile. Omit `[PROFILE]` to let the script pick an installed development profile matching `BUNDLE_ID` (or a wildcard profile).
 - Output is a signed `OUT_DIR/TensorFold.app`.
+- This standard build speaks with Apple's voices. The Caramel 2 voice needs the project made from `project-caramel.yml`, whose first lines say what it needs.
 
 ### Step 3: Run the macOS Unit Tests
 
@@ -159,24 +196,19 @@ swift test
 
 ### Step 4: Install and Load the Model
 
-> [!NOTE]
-> Installing with `xcrun devicectl` and loading a model folder copied over USB is the path we ran on a phone from this public cut. The in-app download is described from the app code: the downloader has passed all 34 macOS unit tests against a local server and a small-file fetch test against Hugging Face, and has not yet been run end-to-end on an iPhone.
-
 1. Install `OUT_DIR/TensorFold.app` onto your iPhone with Xcode (**Window -> Devices and Simulators**) or `xcrun devicectl`.
-2. Get `Qwen4-35B-A3B-NVFP4` (about **47 GB** free storage required) onto the phone in either of two ways:
+2. Get a model onto the phone in either of two ways:
    - **In-app download:** open **Models** in the app menu to download over Wi-Fi with SHA-256 verification.
-   - **Over USB cable:** copy the `Qwen4-35B-A3B-NVFP4` folder (containing `config.json` and the `.safetensors` shards) into the app's **Documents** folder using Finder or the iOS Files app.
+   - **Over USB cable:** copy the model's folder, for example `Qwen4-35B-A3B-NVFP4` (containing `config.json` and the `.safetensors` shards) into the app's **Documents** folder using Finder or the iOS Files app.
 3. Open the app once while the phone is online. iOS has to verify the developer certificate of a freshly installed development build and shows "Unable to Verify App" in airplane mode. After that first launch the app runs fully offline.
 
 ---
 
 ## Getting a Model Without a Cable
 
-*(Described from the code; macOS unit tests pass, end-to-end iPhone download test pending.)*
-
 A model that is not already in **Documents** can be downloaded inside the app (model picker, or **Models** in the menu). The app displays the download size, available free space, model licence, and attribution first, downloads over Wi-Fi in the background, verifies every file by SHA-256, and only makes the folder visible once every check passes. A folder copied by cable continues to work as before.
 
-- `Resources/Models/qwen4.manifest.json` and `inkling2-exl3.manifest.json`: pinned Hugging Face repo, full commit revision, licence, attribution, and per-file size and SHA-256 (generated by `scripts/make_manifest.py`). A manifest without a full commit hash is refused.
+- `Resources/Models/*.manifest.json`, one per model: pinned Hugging Face repo, full commit revision, licence, attribution, and per-file size and SHA-256 (generated by `scripts/make_manifest.py`). A manifest without a full commit hash is refused.
 - `Sources/Models/Core`: resumable HTTP Range downloader writing into `<folder>.partial` until every file passes verification.
 - `Sources/Models/ModelDownloadCenter.swift`: background `URLSession` manager and app delegate hook.
 
@@ -189,9 +221,10 @@ Two different licences apply to what ends up on the phone. GitHub's sidebar only
 | Part | Licence | Where it lives |
 | --- | --- | --- |
 | **The app** (UI, voice, model download, build scripts) | **AGPL-3.0-only** | This repository, [`LICENSE`](LICENSE) |
-| **The TensorFold engine** (runs the model) | **Apache License 2.0** | [ThinkOffApp/TensorFold, `phone-preview` branch](https://github.com/ThinkOffApp/TensorFold/tree/phone-preview), a fork of [ashhart/TensorFold](https://github.com/ashhart/TensorFold). Its licence and notices are copied in [`Resources/Acknowledgements/`](Resources/Acknowledgements) and shown in the app |
+| **The TensorFold engine** (runs the model) | **Apache License 2.0** | [ThinkOffApp/TensorFold, `phone-0.6` branch](https://github.com/ThinkOffApp/TensorFold/tree/phone-0.6), a fork of [ashhart/TensorFold](https://github.com/ashhart/TensorFold). Its licence and notices are copied in [`Resources/Acknowledgements/`](Resources/Acknowledgements) and shown in the app |
 | **The model** (`Qwen4-35B-A3B-NVFP4`) | Apache License 2.0, by its authors | [Hugging Face](https://huggingface.co/RadixArk/Qwen4-35B-A3B-NVFP4), downloaded separately, never stored here |
 | **Inkling 2 Mini** (EXL3) | Apache License 2.0, by its authors | [Hugging Face](https://huggingface.co/turboderp/Inkling-2-Mini-exl3), downloaded separately, never stored here |
+| **LFM3-1.7B, MiniCPM5-2B, MiniCPM5-15B, Caramel 2** | Their authors' licences, shown in the app before the download | Hugging Face, downloaded separately, never stored here |
 | **Names and logos** | Not licensed | [`TRADEMARKS.md`](TRADEMARKS.md) |
 
 The app code in this repository (everything under `Sources/` and `scripts/`, and the project files) is licensed under the

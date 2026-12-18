@@ -1,0 +1,69 @@
+{
+  "schema": 1,
+  "family": "lfm3-1.7b",
+  "name": "LFM3-1.7B",
+  "folder": "LFM3-1.7B",
+  "repo": "LiquidAI/LFM3-1.7B",
+  "revision": "f382538cba9c99c6706a608e91c567c7b530b751",
+  "revisionSource": "Hugging Face API, main at 16 Dec 2026",
+  "license": {
+    "id": "lfm-open-license-v1.0",
+    "name": "LFM Open License v1.0",
+    "url": "https://huggingface.co/LiquidAI/LFM3-1.7B/blob/main/LICENSE"
+  },
+  "attribution": [
+    "LFM3-1.7B is a model by Liquid AI (huggingface.co/LiquidAI/LFM3-1.7B), under the LFM Open License v1.0, whose text is downloaded with it (LICENSE).",
+    "The app quantizes its BF16 weights to 8 bits on the phone when it loads them."
+  ],
+  "totalBytes": 3475570205,
+  "files": [
+    {
+      "path": "config.json",
+      "size": 1454,
+      "sha256": "8c6ae8b8f6d88c87cfb98cf4b5e34e943d0ee07e24215c4121b3159a46e1399d"
+    },
+    {
+      "path": "generation_config.json",
+      "size": 328,
+      "sha256": "0095ba7158e938b1e2d3082d412f00d8be85e42cbbd7608b63866f7a081cf270"
+    },
+    {
+      "path": "tokenizer.json",
+      "size": 17908635,
+      "sha256": "7e226e34bface23ccf6e495d157bf77186c1c30a7659880e1a8994db528c3701"
+    },
+    {
+      "path": "tokenizer_config.json",
+      "size": 1545,
+      "sha256": "bf028f813efc6137bc07ed045cafe71820df9a5e26a38e39954706ed1e30a457"
+    },
+    {
+      "path": "special_tokens_map.json",
+      "size": 92,
+      "sha256": "7946f864cbfb62a1b041bda937244210a1a87f4a6cab3a48b791131b2cd57f88"
+    },
+    {
+      "path": "chat_template.jinja",
+      "size": 12129,
+      "sha256": "f45005c50cd2a97329722bf3a2dee9f16c04cdf825a589b280fb7e99e6827818"
+    },
+    {
+      "path": "LICENSE",
+      "size": 10574,
+      "sha256": "4d28ca14dedc0b3d0fcc2b3339f0e79931faa33874f3d24f522183a8fc70068c"
+    },
+    {
+      "path": "model.safetensors",
+      "size": 3457635448,
+      "sha256": "135922caef64e81e52af88ede8b7c3ddaa9d6da220a9737fb3065275dbfb4330"
+    }
+  ],
+  "copies": [],
+  "notes": [
+    "The weights file's size and SHA-256 are Hugging Face's LFS metadata for this revision; the small files were downloaded at this revision and their SHA-256 computed from them (16 Dec 2026). tokenizer.json's SHA-256 equals Hugging Face's LFS hash.",
+    "The weights file was not downloaded to check it end to end.",
+    "LICENSE is downloaded with the model: the licence asks that recipients get a copy (section 4(a)).",
+    "Left out: README.md, .gitattributes, the eval results, the images and the Python files (configuration_lfm3.py, modeling_lfm3.py, lfm3_conv.py), which the engine does not read."
+  ],
+  "branch": "main"
+}

@@ -1,0 +1,68 @@
+{
+  "schema": 1,
+  "family": "minicpm5-2b",
+  "name": "MiniCPM5-2B",
+  "folder": "MiniCPM5-2B",
+  "repo": "openbmb/MiniCPM5-2B",
+  "revision": "42433e90dad95123ab87729fd7011e7110629556",
+  "revisionSource": "Hugging Face API, main at 16 Dec 2026",
+  "license": {
+    "id": "apache-2.0",
+    "name": "Apache License 2.0",
+    "url": "https://www.apache.org/licenses/LICENSE-2.0"
+  },
+  "attribution": [
+    "MiniCPM5-2B is a model by OpenBMB (huggingface.co/openbmb/MiniCPM5-2B).",
+    "The app quantizes its BF16 weights to 8 bits on the phone when it loads them."
+  ],
+  "totalBytes": 5043584039,
+  "files": [
+    {
+      "path": "config.json",
+      "size": 704,
+      "sha256": "59613157e5357d62bcb121e04cb90f2170b43d789b142380c12c3d4277d95180"
+    },
+    {
+      "path": "generation_config.json",
+      "size": 213,
+      "sha256": "9ac4f32e5f32358697a9f438a3ea89ef80e6ba786c72c49e932f9f21c122fdb1"
+    },
+    {
+      "path": "tokenizer.json",
+      "size": 9894271,
+      "sha256": "3e065a558a034185fe299917b398685c1facd0169a9eea1e629eb30c171fed81"
+    },
+    {
+      "path": "tokenizer_config.json",
+      "size": 94391,
+      "sha256": "e9b1064649e771d7a8e15637c68b2d2749724877ba3648bd74a4ece31c26303b"
+    },
+    {
+      "path": "special_tokens_map.json",
+      "size": 551,
+      "sha256": "82d96d7a9e6ced037f12394b7ea6a5b02e6ca87e0d11edaa8d60d9be857ce7db"
+    },
+    {
+      "path": "chat_template.jinja",
+      "size": 5435,
+      "sha256": "bc1f78ef8a86b6bdf64a056cf89dd0ac506db4f198ab363d85168e2500ab44dd"
+    },
+    {
+      "path": "model.safetensors.index.json",
+      "size": 31378,
+      "sha256": "6d839cd76e8395de548a0e6cc310386f66d1ecbb2c75d198a8dfd3d70892b756"
+    },
+    {
+      "path": "model-00000-of-00001.safetensors",
+      "size": 5033557096,
+      "sha256": "14fb8e7f0a18d53d1f239773758bf581cee7e456a4523a54622c3a245b64402c"
+    }
+  ],
+  "copies": [],
+  "notes": [
+    "The weights file's size and SHA-256 are Hugging Face's LFS metadata for this revision; the small files were downloaded at this revision, their git blob hashes equal Hugging Face's, and their SHA-256 were computed from them (16 Dec 2026).",
+    "The weights file was not downloaded to check it end to end.",
+    "Left out: README.md, README-cn.md and .gitattributes, which the engine does not read. The repository has no LICENSE file; its model card names Apache 2.0."
+  ],
+  "branch": "main"
+}
