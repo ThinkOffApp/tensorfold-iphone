@@ -463,4 +463,44 @@ final class UnitTests: XCTestCase {
         XCTAssertEqual(ModelList.choose(bundled: new, kept: other, listed: nil, onDisk: true) { _ in true }, other)
         XCTAssertNotNil(ModelList.choose(bundled: new, kept: nil, listed: other, onDisk: false) { _ in false })
     }
+
+    /// An older Qwen4 install that does not have the optional MTP draft-head file yet must still pass `InstalledModel.check`,
+    /// while a present-but-modified draft-head file (or a missing file on another family) is still rejected.
+    func testInstalledModelAllowsMissingDraftHeadFile() throws {
+        let dir = try scratch()
+        let cfg = Data(#"{"a":1}"#.utf8)
+        let draft = Data("draft-experts".utf8)
+        let cfgTmp = dir.appendingPathComponent("c"), draftTmp = dir.appendingPathComponent("d")
+        try cfg.write(to: cfgTmp); try draft.write(to: draftTmp)
+        let cfgHash = try FileHasher.sha256Hex(of: cfgTmp)!
+        let draftHash = try FileHasher.sha256Hex(of: draftTmp)!
+        let rev2 = String(repeating: "2", count: 40)
+        let files = """
+        [{"path":"config.json","size":\(cfg.count),"sha256":"\(cfgHash)"},
+         {"path":"\(ModelManifest.draftHeadFile)","size":\(draft.count),"sha256":"\(draftHash)",
+          "repo":"\(ModelManifest.draftHeadRepo)","revision":"\(rev2)"}]
+        """
+        let qwen = try ModelManifest.parse(Self.manifestJSON(files: files, total: cfg.count + draft.count, family: "qwen4"))
+        let other = try ModelManifest.parse(Self.manifestJSON(files: files, total: cfg.count + draft.count, family: "demo"))
+
+        let folder = dir.appendingPathComponent("demo")
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        try cfg.write(to: folder.appendingPathComponent("config.json"))
+        try Data(#"{"repo":"owner/name","revision":"\#(Self.revision)"}"#.utf8)
+            .write(to: folder.appendingPathComponent(ModelStore.receiptName))
+
+        // Absent optional draft-head file on Qwen4: allowed so pre-draft-head installs still load.
+        XCTAssertEqual(InstalledModel.check(manifest: qwen, dir: folder), .verified)
+        // Same missing file on a non-Qwen4 family is NOT exempted.
+        XCTAssertEqual(InstalledModel.check(manifest: other, dir: folder), .changed(ModelManifest.draftHeadFile))
+
+        // Present draft-head file: verified when intact, rejected if tampered (same size or wrong size).
+        let draftURL = folder.appendingPathComponent(ModelManifest.draftHeadFile)
+        try draft.write(to: draftURL)
+        XCTAssertEqual(InstalledModel.check(manifest: qwen, dir: folder), .verified)
+        try Data("DRAFT-experts".utf8).write(to: draftURL)
+        XCTAssertEqual(InstalledModel.check(manifest: qwen, dir: folder), .changed(ModelManifest.draftHeadFile))
+        try Data("short".utf8).write(to: draftURL)
+        XCTAssertEqual(InstalledModel.check(manifest: qwen, dir: folder), .changed(ModelManifest.draftHeadFile))
+    }
 }
