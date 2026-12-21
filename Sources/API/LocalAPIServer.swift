@@ -12,6 +12,7 @@ final class LocalAPIServer: ObservableObject {
     static let port: UInt16 = 8080
     private static let enabledKey = "tf.localAPI.enabled"
     private static let serverModeKey = "tf.localAPI.serverMode"
+    private static let tailscaleKey = "tf.localAPI.tailscale"
 
     @Published private(set) var enabled = UserDefaults.standard.bool(forKey: LocalAPIServer.enabledKey)
     @Published private(set) var listening = false
@@ -22,6 +23,8 @@ final class LocalAPIServer: ObservableObject {
     /// Server mode: while the API is on and the iPhone is charging, the screen stays awake so iOS keeps the app (and the
     /// listener) running. iOS stops a listener in the background, so the app has to stay open on the charger.
     @Published private(set) var serverMode = UserDefaults.standard.bool(forKey: LocalAPIServer.serverModeKey)
+    /// Also answer the user's own devices on Tailscale, away from home (off by default; the key is still needed).
+    @Published private(set) var allowTailscale = UserDefaults.standard.bool(forKey: LocalAPIServer.tailscaleKey)
     @Published private(set) var charging = false
     @Published private(set) var lastTokensPerSecond: Double = 0
     private var active = false
@@ -36,6 +39,11 @@ final class LocalAPIServer: ObservableObject {
         UserDefaults.standard.set(on, forKey: Self.enabledKey)
         if on { start() } else { stop() }
         updateIdleTimer()
+    }
+
+    func setAllowTailscale(_ on: Bool) {
+        allowTailscale = on
+        UserDefaults.standard.set(on, forKey: Self.tailscaleKey)
     }
 
     func setServerMode(_ on: Bool) {
@@ -78,6 +86,8 @@ final class LocalAPIServer: ObservableObject {
     }
 
     var address: String? { WiFiAddress.current().map { "http://\($0):\(Self.port)/v1" } }
+    /// The address for devices on Tailscale, or nil when Tailscale is not running on this phone.
+    var tailscaleAddress: String? { TailscaleAddress.current().first.map { "http://\($0):\(Self.port)/v1" } }
 
     func start() {
         guard listener == nil else { return }
@@ -131,8 +141,11 @@ final class LocalAPIServer: ObservableObject {
 
     private func accept(_ conn: NWConnection) {
         let host = Self.host(of: conn.endpoint)
-        guard let host, LocalAPICore.isLocal(host) else {
-            EventLog.add("local API refused a caller that is not on the local network")
+        // A Tailscale caller only with Allow Tailscale on and Tailscale running on this phone: a carrier's 100.64
+        // address on mobile data is not the user's own device.
+        let tailnet = host.map { allowTailscale && LocalAPICore.isTailscale($0) && !TailscaleAddress.current().isEmpty } ?? false
+        guard let host, LocalAPICore.isLocal(host) || tailnet else {
+            EventLog.add("local API refused a caller that is not on the local network or Tailscale")
             conn.cancel()
             return
         }
@@ -310,6 +323,28 @@ private enum KeychainKey {
         q[kSecValueData as String] = Data(key.utf8)
         q[kSecAttrAccessible as String] = kSecAttrAccessibleWhenUnlockedThisDeviceOnly
         SecItemAdd(q as CFDictionary, nil)
+    }
+}
+
+/// This iPhone's own Tailscale IPv4 addresses (on a VPN interface, utun), empty when Tailscale is not running.
+enum TailscaleAddress {
+    static func current() -> [String] {
+        var list: UnsafeMutablePointer<ifaddrs>?
+        guard getifaddrs(&list) == 0, let first = list else { return [] }
+        defer { freeifaddrs(list) }
+        var out: [String] = []
+        var p: UnsafeMutablePointer<ifaddrs>? = first
+        while let ifa = p {
+            defer { p = ifa.pointee.ifa_next }
+            guard let addr = ifa.pointee.ifa_addr, addr.pointee.sa_family == UInt8(AF_INET),
+                  String(cString: ifa.pointee.ifa_name).hasPrefix("utun") else { continue }
+            var host = [CChar](repeating: 0, count: Int(NI_MAXHOST))
+            if getnameinfo(addr, socklen_t(addr.pointee.sa_len), &host, socklen_t(host.count), nil, 0, NI_NUMERICHOST) == 0 {
+                let a = String(cString: host)
+                if LocalAPICore.isTailscale(a) { out.append(a) }
+            }
+        }
+        return out
     }
 }
 

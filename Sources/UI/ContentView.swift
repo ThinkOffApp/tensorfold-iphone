@@ -47,6 +47,8 @@ struct Bubble: View {
     var canRetry = false
     var onRetry: () -> Void = {}
     var onOpenCanvas: ((String) -> Void)? = nil
+    /// Opens a reply's 3D scene in Canvas.
+    var onOpenScene: ((HologramScene) -> Void)? = nil
     /// Sends a remix ("Make it a game", ...) as the next message; nil hides the chips (while an answer is written).
     var onRemix: ((String) -> Void)? = nil
     /// The user's selfie from the first-run sheet, beside their own messages.
@@ -115,11 +117,21 @@ struct Bubble: View {
                             .italic()
                     } else {
                         let page = onOpenCanvas == nil ? nil : CanvasCore.html(in: message.text)
-                        PacedText(text: page == nil ? message.text : CanvasCore.shownText(message.text), streaming: isStreaming)
+                        let scene = page != nil || onOpenScene == nil ? nil : HologramCore.scene(in: message.text)
+                        PacedText(text: page != nil ? CanvasCore.shownText(message.text)
+                                    : (scene != nil ? HologramCore.shownText(message.text) : message.text), streaming: isStreaming)
                             .font(.body)
                             .lineSpacing(3)
                             .foregroundStyle(TFTheme.textSoft)
                             .textSelection(.enabled)
+                        if !isStreaming, let open = onOpenScene, let scene {
+                            Button { open(scene) } label: {
+                                Label("Open in 3D", systemImage: "cube")
+                            }
+                            .font(.callout.weight(.semibold))
+                            .buttonStyle(.borderedProminent)
+                            .tint(TFTheme.deepMagenta)
+                        }
                         if !isStreaming, let open = onOpenCanvas, let page {
                             Button { open(page) } label: {
                                 Label("Open Canvas", systemImage: "play.rectangle")
@@ -369,6 +381,17 @@ struct ContentView: View {
         return nil
         #endif
     }
+    /// HAL or the lobster; while the phones share a job, the co-work stage over it (Group mode builds only).
+    private var stage: AnyView {
+        let face = StageView(chat: chat, voice: voice, faceToFaceSpeaking: faceToFaceSpeaking, name: stageName,
+                             onTalk: onTalk, listeningToPerson: listeningToPerson, busy: phonesBusy)
+        #if SENSORS_ENABLED
+        return AnyView(face.overlay { CoWorkOverlay(controller: faceToFace.coWorkStage) })
+        #else
+        return AnyView(face)
+        #endif
+    }
+
     private var phonesBusy: Bool {
         #if SENSORS_ENABLED
         return faceToFace.someoneIsBusy
@@ -407,6 +430,11 @@ struct ContentView: View {
     }
     @State var showLocalAPI = false
     @State var showWebSearch = false
+    @State var showSlack = false
+    @State var showPendant = false
+    /// The Google service sheet open now (Gmail, Google Calendar or Google Drive), if any.
+    @State var showGoogle: GoogleService?
+    @State var showOutlook = false
     @State var showModelList = false
     @State var showTipJar = false
     @FocusState var focused: Bool
@@ -473,8 +501,7 @@ struct ContentView: View {
             ZStack {
                 backgroundBackdrop
                 CanvasSplit(page: chat.canvasPage,
-                            stage: chat.canvasMode ? AnyView(StageView(chat: chat, voice: voice, faceToFaceSpeaking: faceToFaceSpeaking, name: stageName,
-                                                                          onTalk: onTalk, listeningToPerson: listeningToPerson, busy: phonesBusy)) : nil,
+                            stage: chat.canvasMode ? stage : nil,
                             stageFull: $stageFull,
                             onClose: { chat.canvasPage = nil }, onStageClose: { chat.setCanvasMode(false) }, onFix: { _ = chat.send($0) }) {
                 VStack(spacing: 0) {
@@ -495,6 +522,10 @@ struct ContentView: View {
                                                onOpenCanvas: { html in
                                                    let i = chat.messages.firstIndex { $0.id == msg.id } ?? 0
                                                    chat.canvasPage = CanvasPage(html: html, prompt: chat.pagePrompt(before: i))
+                                               },
+                                               onOpenScene: { scene in
+                                                   let i = chat.messages.firstIndex { $0.id == msg.id } ?? 0
+                                                   chat.canvasPage = CanvasPage(html: "", prompt: chat.pagePrompt(before: i), threeD: .scene(scene))
                                                },
                                                onRemix: chat.phase == .ready ? { remix($0) } : nil,
                                                avatar: avatar)
@@ -635,6 +666,10 @@ struct ContentView: View {
                 #endif
                 if chat.canvasMode {
                     ToolbarItem(placement: .topBarTrailing) {
+                        // 3D samples and opening a 3D file, shown in Canvas (in the fold when half folded).
+                        Hologram3DMenu { chat.canvasPage = $0 }
+                    }
+                    ToolbarItem(placement: .topBarTrailing) {
                         // Beside Canvas, as on Android: the one on the face was not found (16 Dec 2026).
                         Button {
                             stageFull = true
@@ -688,6 +723,10 @@ struct ContentView: View {
                     onOpenModels: { DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) { showModels = true } },
                     onOpenModelList: { DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) { showModelList = true } },
                     onOpenWebSearch: { DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) { showWebSearch = true } },
+                    onOpenSlack: { DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) { showSlack = true } },
+                    onOpenPendant: { DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) { showPendant = true } },
+                    onOpenGoogle: { service in DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) { showGoogle = service } },
+                    onOpenOutlook: { DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) { showOutlook = true } },
                     onOpenLocalAPI: { DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) { showLocalAPI = true } },
                     onOpenPersonalStart: { DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) { showPersonalStart = true } },
                     onOpenCheck: { DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) { showCheck = true } },
@@ -779,6 +818,10 @@ struct ContentView: View {
             .sheet(isPresented: $showChats) { ChatsSheet(chat: chat) }
             .sheet(isPresented: $showLocalAPI) { LocalAPIView(api: localAPI) }
             .sheet(isPresented: $showWebSearch) { WebSearchView(chat: chat) }
+            .sheet(isPresented: $showSlack) { SlackView(chat: chat) }
+            .sheet(isPresented: $showPendant) { PendantHIDView(chat: chat) }
+            .sheet(item: $showGoogle) { GoogleServiceView(chat: chat, service: $0) }
+            .sheet(isPresented: $showOutlook) { OutlookView(chat: chat) }
             .sheet(isPresented: $showModelList) { ModelListView(chat: chat, downloads: downloads) }
             #if SENSORS_ENABLED
             .sheet(isPresented: $showRoomTalk) { RoomTalkSettingsView(room: room) }
@@ -824,6 +867,9 @@ struct ContentView: View {
                     try? await Task.sleep(for: .seconds(2.5))
                 }
                 return await EnvironmentReader.read(sensors: sensors, online: chat.webSearchOn)
+            }
+            chat.phoneStatusReading = { [faceToFace] in
+                faceToFace.phoneStatusSummary()
             }
             sensors.onModelEvent = { event in
                 showExperiments = false

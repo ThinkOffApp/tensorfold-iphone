@@ -147,15 +147,19 @@ struct RoomMe: Equatable {
     var listensForPeople = false
     /// "Phones in this room", as `RoomPhones.parse` gives them: handles or names, lowercased, without "@".
     var otherPhones: [String] = []
+    /// Other names this phone answers to: the name the user gave the assistant at first start ("Ada"), so "@Ada" in
+    /// a room reaches it (20 Dec 2026: "does tagging @name in Rooms work? make it work").
+    var aliases: [String] = []
 
     func owns(_ handle: String) -> Bool { RoomText.handleKey(handle) == RoomText.handleKey(self.handle) }
 
     /// The text names this phone: by its speaking name or its handle.
-    func isNamed(in text: String) -> Bool { RoomText.names(text, [name, handle]) }
+    func isNamed(in text: String) -> Bool { RoomText.names(text, [name, handle] + aliases) }
 
     /// The text names one of the other listed phones (an entry that is this phone's own name or handle is skipped).
     func namesOtherPhone(in text: String) -> Bool {
-        let own: Set<String> = [RoomText.handleKey(handle), name.trimmingCharacters(in: .whitespaces).lowercased()]
+        let own = Set([RoomText.handleKey(handle), name.trimmingCharacters(in: .whitespaces).lowercased()]
+                      + aliases.map { RoomText.handleKey($0) })
         return RoomText.names(text, otherPhones.filter { !own.contains($0) })
     }
 

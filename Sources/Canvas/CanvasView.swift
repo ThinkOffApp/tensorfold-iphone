@@ -39,7 +39,9 @@ struct CanvasSplit<Chat: View>: View {
     var body: some View {
         GeometryReader { geo in
             let pose = pose(geo)
-            let shown = page != nil || stage != nil
+            // 3D content, half folded across the screen: it takes both panels, over the chat (which keeps its state).
+            let fold3D = page?.threeD != nil && fullScreen == nil && pose.division.map { $0.width > $0.height } == true
+            let shown = !fold3D && (page != nil || stage != nil)
             let half = picked == .half && page == nil && stage != nil
             let shape = CanvasPartition(size: geo.size, division: pose.division, manualHalf: half)
             let wide = shape.sideBySide
@@ -57,6 +59,16 @@ struct CanvasSplit<Chat: View>: View {
             }
             .environment(\.stageLayout, picked ?? pose.layout)
             .onChange(of: pose.layout) { _, _ in picked = nil }
+            .overlay {
+                if fold3D, let page, let threeD = page.threeD {
+                    // The scene takes the whole window; its own buttons stay below the app's top bar, which is drawn
+                    // over it and took their taps.
+                    HologramCanvasView(content: threeD, onClose: onClose, fullWindow: true,
+                                       topInset: geo.safeAreaInsets.top, bottomInset: geo.safeAreaInsets.bottom)
+                        .id(page.id)
+                        .ignoresSafeArea()
+                }
+            }
         }
         .fullScreenCover(item: $fullScreen) { CanvasView(page: $0, onFix: onFix) }
         .fullScreenCover(isPresented: $stageFull) { if let stage { StageFullScreen(content: stage) } }
@@ -218,6 +230,15 @@ struct CanvasView: View {
     }
 
     var body: some View {
+        if let threeD = page.threeD {
+            HologramCanvasView(content: threeD, onClose: { if let onClose { onClose() } else { dismiss() } },
+                               onExpand: onExpand, fullWindow: onClose == nil)
+        } else {
+            pageBody
+        }
+    }
+
+    private var pageBody: some View {
         // The buttons sit in their own strip above the page, so they never cover what the page draws in its corner.
         VStack(spacing: 0) {
             HStack(spacing: 8) {

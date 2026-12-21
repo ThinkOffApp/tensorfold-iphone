@@ -52,6 +52,14 @@ struct AcknowledgementsView: View {
                                 BundledTextView(title: "Caramel notice", resource: "Caramel-NOTICE", ext: "txt")
                             }
                         }
+                        TFCard(title: "Ghostlight") {
+                            Text("The 3D Canvas's fold stage (panel geometry, off-axis projection, eye smoothing and camera placement) is adapted from Ghostlight by Nyllon LLC, under the MIT License.")
+                                .font(.footnote).foregroundStyle(TFTheme.textSoft)
+                                .fixedSize(horizontal: false, vertical: true)
+                            NavigationLink("Licence (MIT License)") {
+                                BundledTextView(title: "Ghostlight licence", resource: "Ghostlight-LICENSE", ext: "txt")
+                            }
+                        }
                         ForEach(downloads.manifests, id: \.family) { manifest in
                             ModelCreditsCard(manifest: manifest)
                         }

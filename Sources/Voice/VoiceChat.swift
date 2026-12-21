@@ -67,23 +67,48 @@ final class VoiceChat: NSObject, ObservableObject {
     private var phaseWatch: AnyCancellable?
     private final class CaramelToken {}
 
-    private var caramelChosen: Bool {
-        caramel.ready && (voiceIdentifier ?? CaramelVoice.prefix).hasPrefix(CaramelVoice.prefix)
+    private var caramelChosen: Bool { caramel.ready && !systemVoicePicked }
+    /// A system voice the user picked and Settings can show. A saved one that is no longer on offer (Settings shows
+    /// "Automatic" for it) does not count: it kept Caramel silent with nothing on screen saying why (Duo, 20 Dec 2026).
+    private var systemVoicePicked: Bool {
+        guard let id = voiceIdentifier, !id.hasPrefix(CaramelVoice.prefix) else { return false }
+        return voiceChoices.contains { $0.identifier == id }
     }
-    /// The lobster has the female voice, HAL the male one.
+    /// The lobster has the female voice, HAL the male one. An assistant the user named at first start ("Ada") speaks
+    /// with the female voice whatever the face (20 Dec 2026: "the voice needs to match", "female when named").
     private var caramelMale: Bool {
         switch voiceIdentifier {
         case "caramel-male": return true
         case "caramel-female": return false
-        default: return StageAvatar.saved == .hal
+        default: return PersonalStore.answers.agent.isEmpty && StageAvatar.saved == .hal
         }
     }
-    private func caramelSpeaks(_ sentence: String) -> Bool {
+    private func caramelSpeaks(_ sentence: String, group: Bool) -> Bool {
         guard caramelChosen else { return false }
-        if let code = SpokenLanguage.detect(sentence) { return SpokenLanguage.base(code) == "en" }
-        // Too short to tell: the language of the conversation.
-        return voice.map { SpokenLanguage.base($0.language) == "en" } ?? (SpokenLanguage.base(Locale.current.identifier) == "en" || !spokenOther)
+        // The app's own sentences (a card read out, a note) are English whatever names or quoted words they carry.
+        if ownSentences.contains(sentence) { return true }
+        // One voice for a whole answer (20 Dec 2026: "stop language switches"): a name or a quoted word in
+        // another language must not hand a sentence to another voice in the middle of it.
+        if !group, let decided = answerEnglish { return decided }
+        let english: Bool
+        if let code = SpokenLanguage.detect(sentence) {
+            english = SpokenLanguage.base(code) == "en"
+        } else {
+            // Too short to tell: the language of the conversation.
+            english = voice.map { SpokenLanguage.base($0.language) == "en" } ?? (SpokenLanguage.base(Locale.current.identifier) == "en" || !spokenOther)
+        }
+        if !group { answerEnglish = english }
+        return english
     }
+    /// Whether this answer is spoken in English (by Caramel when it is chosen). A spoken question settles it by the
+    /// language it was spoken in; a typed one by the answer's first sentence. nil: not settled yet.
+    private var answerEnglish: Bool?
+    /// The system voice of this answer, settled the same way.
+    private var answerVoice: AVSpeechSynthesisVoice?
+    private var answerVoiceSet = false
+    private var answerSpoken = false
+    /// Sentences the app itself wrote that wait to be spoken (sayAside).
+    private var ownSentences = Set<String>()
     /// This answer already had a sentence in another language.
     private var spokenOther = false
 
@@ -183,6 +208,8 @@ final class VoiceChat: NSObject, ObservableObject {
     private var pending = Set<ObjectIdentifier>() // utterances queued or being spoken
     private var sentByVoice = false               // the prompt being sent right now was spoken
     private var handsFree = false                 // listen again when the current answer has been read out
+    private var cardWaits = 0                     // silent listens in a row while a card waits for a yes or no
+    private var asideMuted = false                // a card dropped for a new request: its "Cancelled." is not said
     private var resumeScheduled = false           // a listen-again check is already waiting
 
     // Room talk (RoomTalk sets these). While `roomListen` is on, the microphone stays open whenever this phone is
@@ -272,6 +299,11 @@ final class VoiceChat: NSObject, ObservableObject {
         chat.onAssistantPiece = { [weak self] piece in self?.answerPiece(piece) }
         chat.onAssistantDone = { [weak self] in self?.answerFinished() }
         chat.onTurnStart = { [weak self] in self?.turnStarted() }
+        // The calendar editor, Messages or a Send card was up when the answer ended: listening waited for it to close.
+        chat.agentRunner.onAllClosed = { [weak self] in self?.listenAgainIfHandsFree() }
+        // All talk: a card's question and what came of it are said aloud, and "send" or "store the event" answers it.
+        chat.agentRunner.onAsk = { [weak self] question in self?.sayAside(question) }
+        chat.onToolNote = { [weak self] note in self?.sayAside(note) }
         chat.onVoiceSetting = { [weak self] name, value in
             self?.applySetting(name, value) ?? .refused("voice is not ready")
         }
@@ -302,6 +334,10 @@ final class VoiceChat: NSObject, ObservableObject {
         voiceTurn = true
         spokenOther = false
         answerMoodSet = false
+        answerSpoken = sentByVoice
+        answerSentences = 0
+        answerEnglish = sentByVoice ? voice.map { SpokenLanguage.base($0.language) == "en" } : nil
+        answerVoiceSet = false
         turnBegan = Date()
         handsFree = sentByVoice   // a typed question does not open the microphone afterwards
         if speakAnswers, caramelChosen, mode == .idle {
@@ -442,6 +478,40 @@ final class VoiceChat: NSObject, ObservableObject {
             if send, !prompt.isEmpty { onRoomHeard?(prompt) }
             return
         }
+        // A card is asking (send this Slack message? store this event?): a short yes or no answers it by voice.
+        if let chat, chat.agentRunner.pendingConfirm != nil, handsFree {
+            if send, !prompt.isEmpty {
+                cardWaits = 0
+                switch VoiceConfirm.reading(prompt, button: chat.agentRunner.pendingConfirm?.confirmLabel) {
+                case .yes:
+                    EventLog.add("voice: card confirmed by voice")
+                    chat.agentRunner.confirmCurrent()
+                    listenSoonUnlessSpeaking()
+                    return
+                case .no:
+                    EventLog.add("voice: card cancelled by voice")
+                    chat.agentRunner.cancelCurrent()
+                    listenSoonUnlessSpeaking()
+                    return
+                case .other where prompt.split(separator: " ").count <= 2:
+                    // One or two words the app does not know are not a new request: the card stays and asks again.
+                    EventLog.add("voice: card kept, the answer was not understood (\(VoiceConfirm.shape(prompt)))")
+                    sayAside("Say yes, or cancel.")
+                    return
+                case .other:
+                    // Something else was asked: the card is dropped without a spoken word and the request goes on.
+                    EventLog.add("voice: card dropped, a new request was spoken (\(VoiceConfirm.shape(prompt)))")
+                    asideMuted = true
+                    chat.agentRunner.cancelCurrent()
+                    asideMuted = false
+                }
+            } else if why == "nothing said", cardWaits < 5 {
+                // The card still waits for a word: keep the conversation going, for about a minute.
+                cardWaits += 1
+                listenAgainIfHandsFree()
+                return
+            }
+        }
         // Nothing sent (silence, an empty tap, an interruption): the hands-free conversation ends here.
         guard send, !prompt.isEmpty, let chat, chat.phase == .ready else { handsFree = false; return }
         sentByVoice = true
@@ -449,10 +519,40 @@ final class VoiceChat: NSObject, ObservableObject {
         sentByVoice = false
     }
 
+    /// After a spoken yes or no: what came of it is usually said aloud (and listening follows that); if nothing is
+    /// said within 3 s, listen again anyway.
+    private func listenSoonUnlessSpeaking() {
+        Task { [weak self] in
+            try? await Task.sleep(for: .seconds(3))
+            self?.listenAgainIfHandsFree()
+        }
+    }
+
+    /// Said outside an answer in a hands-free conversation: a card's question, or what a tool did after a yes or no.
+    /// The microphone is closed while it is said and opens again afterwards.
+    private func sayAside(_ text: String) {
+        guard handsFree, speakAnswers, !asideMuted, !listeningForRoom else { return }
+        let words = VoiceConfirm.spoken(text)
+        guard !words.isEmpty else { return }
+        if mode == .listening {
+            finishListening(send: false, why: "the app speaks")
+            handsFree = true
+        }
+        bargedIn = false
+        ownSentences.insert(words)
+        speak(words)
+    }
+
     /// Hands-free: when the answer to a spoken question is over and has been read out (or cut), listen again.
     /// The microphone opens only after the voice has fallen silent, so it never hears the answer itself.
     private func listenAgainIfHandsFree() {
         guard handsFree, !resumeScheduled, answerDone, pending.isEmpty, mode == .idle, !synthesizer.isSpeaking else { return }
+        // A tool's sheet is up (the Duo, 20 Dec 2026: the calendar editor opened, the microphone listened behind it,
+        // heard nothing for 10 s and the conversation ended). Wait: onAllClosed calls this again.
+        if chat?.agentRunner.showingSheet == true {
+            EventLog.add("voice: listening waits for the open sheet")
+            return
+        }
         resumeScheduled = true
         let turn = turnID
         Task { [weak self] in
@@ -460,21 +560,34 @@ final class VoiceChat: NSObject, ObservableObject {
             guard let self else { return }
             self.resumeScheduled = false
             guard self.handsFree, turn == self.turnID, self.answerDone, self.pending.isEmpty, self.mode == .idle,
-                  !self.synthesizer.isSpeaking else { return }
+                  !self.synthesizer.isSpeaking, self.chat?.agentRunner.showingSheet != true else { return }
             await self.startListening(auto: true)
         }
     }
 
     // MARK: Speaking
 
+    /// In a spoken conversation the voice reads the start of an answer and the screen has all of it (20 Dec
+    /// 2026: "it's talking these long replies when answer already shows on screen").
+    private static let spokenSentences = 2
+    private var answerSentences = 0
+    private func speakAnswer(_ sentence: String) {
+        answerSentences += 1
+        if answerSpoken, answerSentences > Self.spokenSentences {
+            if answerSentences == Self.spokenSentences + 1 { EventLog.add("voice: the rest of the answer is on screen only") }
+            return
+        }
+        speak(sentence)
+    }
+
     private func answerPiece(_ piece: String) {
         guard voiceTurn else { return }
-        for sentence in chunker.push(piece) { speak(sentence) }
+        for sentence in chunker.push(piece) { speakAnswer(sentence) }
     }
 
     private func answerFinished() {
         guard voiceTurn else { return }
-        if let rest = chunker.flush() { speak(rest) }
+        if let rest = chunker.flush() { speakAnswer(rest) }
         EventLog.add("voice: answer done, \(queuedCount) sentences queued, \(startedCount) started, speak switch \(speakAnswers), cut \(bargedIn)")
         voiceTurn = false
         answerDone = true
@@ -507,9 +620,10 @@ final class VoiceChat: NSObject, ObservableObject {
     /// Hands the waiting sentences to their voices, in order: a change of voice waits until the other one is silent.
     private func sayWaiting() {
         while let (sentence, group, levels) = waiting.first {
-            let byCaramel = caramelSpeaks(sentence)
+            let byCaramel = caramelSpeaks(sentence, group: group)
             guard pending.isEmpty || byCaramel == !caramelTokens.isEmpty else { return }
             waiting.removeFirst()
+            let own = ownSentences.remove(sentence) != nil
             if byCaramel {
                 caramelCount += 1
                 let token = CaramelToken()
@@ -530,8 +644,13 @@ final class VoiceChat: NSObject, ObservableObject {
                 }
                 caramel.say(caramelCount, sentence, male: caramelMale, tone: answerMood.rawValue, levels: levels)
             } else {
+                if !group, queuedCount == 1 {
+                    // Why this answer is not in the Caramel voice (no words of the answer, only the detected language).
+                    let setting = systemVoicePicked ? "a system voice" : "automatic or caramel"
+                    EventLog.add("voice: system voice for this answer: Caramel files \(CaramelVoice.installed), loaded \(caramel.ready), voice setting \(setting), sentence language \(SpokenLanguage.detect(sentence) ?? "not clear")")
+                }
                 if !group { spokenOther = true }
-                sayWithSystemVoice(sentence, group: group, levels: levels)
+                sayWithSystemVoice(sentence, group: group, levels: levels, own: own)
             }
         }
     }
@@ -553,9 +672,20 @@ final class VoiceChat: NSObject, ObservableObject {
         if ChatSession.voiceTest { print("TF " + line) }
     }
 
-    private func sayWithSystemVoice(_ sentence: String, group: Bool, levels: Bool) {
+    private func sayWithSystemVoice(_ sentence: String, group: Bool, levels: Bool, own: Bool = false) {
         let utterance = AVSpeechUtterance(string: sentence)
-        utterance.voice = spokenLanguage.voice(for: sentence, fallback: voice)
+        if group {
+            utterance.voice = spokenLanguage.voice(for: sentence, fallback: voice)
+        } else if answerVoiceSet {
+            utterance.voice = answerVoice
+        } else if own {
+            utterance.voice = spokenLanguage.voice(for: "", fallback: voice)   // the app's own words: no guessing
+        } else {
+            // One voice for the whole answer: the spoken language's for a spoken question, else by its first sentence.
+            answerVoice = spokenLanguage.voice(for: answerSpoken ? "" : sentence, fallback: voice)
+            answerVoiceSet = true
+            utterance.voice = answerVoice
+        }
         utterance.pitchMultiplier = 1.08   // a touch brighter than the flat default
         if CaramelVoice.muted { utterance.volume = 0 }
         pending.insert(ObjectIdentifier(utterance))

@@ -16,11 +16,24 @@ final class Premium: ObservableObject {
     static let monthlyID = "app.localfrontier.ios.premium.monthly"
     static let productIDs = [monthlyID]
 
-    private static let cacheKey = "premium.entitledUntil"
+    nonisolated private static let cacheKey = "premium.entitledUntil"
     /// Days past the vouched-for expiry that an offline phone keeps Premium, for a renewal it could not yet see.
-    private static let offlineGraceDays = 3.0
+    nonisolated private static let offlineGraceDays = 3.0
 
-    @Published private(set) var isPremium = false
+    /// Test builds only: Premium counts as active so the Premium-only bridges can be tried before the subscription
+    /// exists. Needs the TEST_PREMIUM flag, which only scripts/build_ios.sh sets and only with TEST_PREMIUM=1 (the
+    /// store archive never does), and it is off in the store app's own bundle id whatever the flag says.
+    nonisolated static let testUnlock: Bool = {
+        #if TEST_PREMIUM
+        return Bundle.main.bundleIdentifier != "app.localfrontier.ios"
+        #else
+        return false
+        #endif
+    }()
+
+    @Published private(set) var isPremium = Premium.testUnlock {
+        didSet { if Self.testUnlock && !isPremium { isPremium = true } }
+    }
     @Published private(set) var products: [Product] = []
     @Published private(set) var trialEligible = false
     @Published private(set) var busy = false
@@ -49,6 +62,21 @@ final class Premium: ObservableObject {
     deinit { updates?.cancel() }
 
     var monthly: Product? { products.first { $0.id == Self.monthlyID } }
+    /// Premium as last vouched for by the App Store (the saved period plus the offline grace days), readable off the
+    /// main actor: the engine and the tool runner use it to offer Premium-only tools such as Gmail, Calendar and Drive.
+    nonisolated static var cachedActive: Bool {
+        if testUnlock { return true }
+        guard let until = UserDefaults.standard.object(forKey: cacheKey) as? Date else { return false }
+        return until.addingTimeInterval(offlineGraceDays * 86_400) > Date()
+    }
+    /// The account bridges (Gmail, Google Calendar, Google Drive, Slack, Outlook) are free while the app is in
+    /// testing (TestFlight, a tester 21 Dec 2026). Set this to false before the public App Store release: they are
+    /// Premium there.
+    nonisolated static let bridgesFree = true
+    /// Whether the bridges may be used, off the main actor (engine, tool runner).
+    nonisolated static var bridgesOpen: Bool { bridgesFree || cachedActive }
+    /// Whether the bridges may be used, for the views (follows isPremium).
+    var bridgesOpen: Bool { Self.bridgesFree || isPremium }
     /// True once the App Store has returned the product: the menu row and the paywall show only then.
     var isAvailable: Bool { monthly != nil }
 
@@ -206,6 +234,11 @@ struct PremiumView: View {
     /// What Premium adds. Free stays free: chat, voice, Live Canvas, Connect and model downloads.
     static let features: [(icon: String, title: String, detail: String)] = [
         ("wand.and.stars", "Agent tools", "Calendar, reminders, timers and messages, each confirmed by you."),
+        ("number", "Slack (read-only)", "Find and read Slack messages with your workspace’s permission."),
+        ("envelope", "Gmail (read-only)", "The model searches and reads your mail when you ask, straight from Google to this iPhone."),
+        ("calendar", "Google Calendar (read-only)", "The model looks up your events when you ask, straight from Google to this iPhone."),
+        ("doc.text", "Google Drive (read-only)", "The model finds and reads your documents when you ask, straight from Google to this iPhone."),
+        ("envelope.badge", "Outlook (read-only)", "The model searches your Outlook mail and reads upcoming calendar events when you ask, straight from Microsoft to this iPhone."),
         ("note.text", "Notes memory", "The chat remembers what you asked it to keep, on this phone only."),
         ("sparkles", "New features first", "Group chats, colour themes and layouts for new iPhones as they land."),
     ]

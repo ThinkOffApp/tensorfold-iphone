@@ -15,14 +15,20 @@ public struct PersonalStart: Equatable, Sendable {
     public static let workLimit = 120
     /// Longest "Answer in" kept, in characters.
     public static let languageLimit = 30
+    /// Longest name for the assistant kept, in characters.
+    public static let agentLimit = 30
 
     public var name: String
     public var work: String
     public var help: [String]
     public var style: String
     public var language: String
+    /// What the user calls the assistant ("Ada"); blank: no name.
+    public var agent: String
 
-    public init(name: String = "", work: String = "", help: [String] = [], style: String = "", language: String = "") {
+    public init(name: String = "", work: String = "", help: [String] = [], style: String = "", language: String = "",
+                agent: String = "") {
+        self.agent = agent
         self.name = name
         self.work = work
         self.help = help
@@ -55,6 +61,11 @@ public struct PersonalStart: Equatable, Sendable {
         cleanLine(raw, limit: languageLimit)
     }
 
+    /// The assistant's name as kept: one line, at most `agentLimit` characters.
+    public static func cleanAgent(_ raw: String) -> String {
+        cleanLine(raw, limit: agentLimit)
+    }
+
     /// The help choices as kept: only the offered ones, each once, in the offered order. Answers saved by older
     /// versions (Ideas, Work, Fun) are not offered any more and so are dropped here.
     public static func cleanHelp(_ raw: [String]) -> [String] {
@@ -69,7 +80,15 @@ public struct PersonalStart: Equatable, Sendable {
     /// This with every answer cleaned.
     public var cleaned: PersonalStart {
         PersonalStart(name: Self.cleanName(name), work: Self.cleanWork(work), help: Self.cleanHelp(help),
-                      style: Self.cleanStyle(style), language: Self.cleanLanguage(language))
+                      style: Self.cleanStyle(style), language: Self.cleanLanguage(language), agent: Self.cleanAgent(agent))
+    }
+
+    /// What is stored, as labelled lines for the About you sheet's first page, in the order asked. Empty: nothing.
+    public var stored: [(label: String, value: String)] {
+        let c = cleaned
+        return [("Your name", c.name), ("Assistant's name", c.agent), ("You work on", c.work),
+                ("Help with", c.help.joined(separator: ", ")), ("Answers", c.style), ("Answer in", c.language)]
+            .filter { !$0.1.isEmpty }.map { (label: $0.0, value: $0.1) }
     }
 
     /// "The user is Ana, who works on iOS apps in Swift; they want help with coding and hardware. Answer in Finnish and
@@ -96,6 +115,8 @@ public struct PersonalStart: Equatable, Sendable {
         let answers = how.joined(separator: " and ")
 
         var sentences: [String] = []
+        let a = Self.trimEnd(Self.cleanAgent(agent))
+        if !a.isEmpty { sentences.append("Your name is \(a).") }
         if !who.isEmpty { sentences.append(who + ".") }
         if !answers.isEmpty { sentences.append(answers.prefix(1).uppercased() + answers.dropFirst() + ".") }
         return sentences.isEmpty ? nil : sentences.joined(separator: " ")
@@ -104,7 +125,8 @@ public struct PersonalStart: Equatable, Sendable {
     /// "Ana · iOS apps in Swift · Coding, Hardware · Short · Finnish", for the download screen. Nil: nothing.
     public var summary: String? {
         let parts = [Self.cleanName(name), Self.cleanWork(work), Self.cleanHelp(help).joined(separator: ", "),
-                     Self.cleanStyle(style), Self.cleanLanguage(language)].filter { !$0.isEmpty }
+                     Self.cleanStyle(style), Self.cleanLanguage(language),
+                     Self.cleanAgent(agent).isEmpty ? "" : "Assistant: " + Self.cleanAgent(agent)].filter { !$0.isEmpty }
         return parts.isEmpty ? nil : parts.joined(separator: " · ")
     }
 

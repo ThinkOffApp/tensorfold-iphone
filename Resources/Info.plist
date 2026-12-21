@@ -2,6 +2,10 @@
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
 <dict>
+	<key>SLACK_CLIENT_ID</key>
+	<string>$(SLACK_CLIENT_ID)</string>
+	<key>GMAIL_OAUTH_CLIENT_ID</key>
+	<string>$(GMAIL_OAUTH_CLIENT_ID)</string>
 	<!-- iOS 27.2: Game Mode raises the per-app memory limit from 6 to 8 GiB (measured on the iPhone Duo, 14 Dec 2026). -->
 	<key>LSSupportsGameMode</key>
 	<true/>
@@ -20,7 +24,7 @@
 	<key>CFBundlePackageType</key>
 	<string>APPL</string>
 	<key>CFBundleShortVersionString</key>
-	<string>0.6</string>
+	<string>0.7</string>
 	<key>CFBundleVersion</key>
 	<string>$(CURRENT_PROJECT_VERSION)</string>
 	<key>ITSAppUsesNonExemptEncryption</key>
@@ -31,6 +35,12 @@
 	<true/>
 	<key>NSLocalNetworkUsageDescription</key>
 	<string>Only when you turn on Connect: other devices on your Wi-Fi can then send questions to the model on this iPhone, with the key shown in the app.</string>
+	<key>NSBluetoothAlwaysUsageDescription</key>
+	<string>LocalFrontier connects directly over Bluetooth to your offline LocalFrontier HID pendant so the on-device model can move the pointer, tap, and type on this iPhone with no cloud.</string>
+	<key>UIBackgroundModes</key>
+	<array>
+		<string>bluetooth-central</string>
+	</array>
 	<key>NSMicrophoneUsageDescription</key>
 	<string>LocalFrontier listens to your voice so you can talk to the model. Audio is transcribed on this iPhone and never leaves it.</string>
 	<key>NSSpeechRecognitionUsageDescription</key>
@@ -42,7 +52,7 @@
 	<key>NSCalendarsUsageDescription</key>
 	<string>LocalFrontier pre-fills calendar events you ask for so you can review and save them.</string>
 	<key>NSCameraUsageDescription</key>
-	<string>LocalFrontier uses the camera so you can point at signs, posters, receipts, or objects and ask about them completely offline.</string>
+	<string>LocalFrontier uses the camera so you can point at signs, posters, receipts, or objects and ask about them completely offline, and to follow where your eyes are so a 3D Canvas looks solid in the fold. Nothing from the camera is stored or sent.</string>
 	<key>NSPhotoLibraryUsageDescription</key>
 	<string>LocalFrontier lets you pick a photo to ask about completely offline on this iPhone.</string>
 	<key>LSApplicationQueriesSchemes</key>

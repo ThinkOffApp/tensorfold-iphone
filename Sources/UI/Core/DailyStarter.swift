@@ -35,7 +35,7 @@ public struct DailyStarter: Equatable, Sendable {
         .init(prompt: "Find the bug: def avg(xs): return sum(xs) / len(xs)", canvas: false),
         .init(prompt: "A tiny neural net learning XOR, drawing its decision boundary live.", canvas: true),
         .init(prompt: "Write a regex for IPv4 addresses and test it on tricky cases.", canvas: false),
-        .init(prompt: "A Voronoi diagram that updates as I drag its points.", canvas: true),
+        .init(prompt: "Voronoi diagram: colour 4-pixel squares by nearest point; drag points by finger.", canvas: true),
         .init(prompt: "How does Signal's double ratchet protect old messages if a key leaks?", canvas: false),
         .init(prompt: "An L-system tree with sliders for angle, length and depth.", canvas: true),
         .init(prompt: "Explain the CAP theorem using a real outage as the example.", canvas: false),

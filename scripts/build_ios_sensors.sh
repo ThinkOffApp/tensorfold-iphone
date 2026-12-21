@@ -37,6 +37,8 @@ pl=$app/Info.plist
 # The barometer (air pressure for "how is your environment") asks for Motion & Fitness.
 /usr/libexec/PlistBuddy -c 'Delete :NSMotionUsageDescription' "$pl" 2>/dev/null || true
 /usr/libexec/PlistBuddy -c 'Add :NSMotionUsageDescription string LocalFrontier reads the air pressure when you ask about its surroundings. It stays on this iPhone.' "$pl"
+# The camera also reads the other phone's pairing code in Group mode.
+/usr/libexec/PlistBuddy -c 'Set :NSCameraUsageDescription LocalFrontier uses the camera so you can point at signs, posters, receipts, or objects and ask about them completely offline, and to read the pairing code of the other phone in Group mode.' "$pl"
 # Face to face's Wi-Fi link (FaceLink): the other phone is found with Bonjour.
 /usr/libexec/PlistBuddy -c 'Delete :NSBonjourServices' "$pl" 2>/dev/null || true
 /usr/libexec/PlistBuddy -c 'Add :NSBonjourServices array' -c 'Add :NSBonjourServices:0 string _lf-f2f._tcp' "$pl"

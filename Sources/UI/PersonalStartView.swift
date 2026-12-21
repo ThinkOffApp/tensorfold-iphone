@@ -11,6 +11,7 @@ enum PersonalStore {
     private static let helpKey = "tf.personal.help"
     private static let styleKey = "tf.personal.style"
     private static let languageKey = "tf.personal.language"
+    private static let agentKey = "tf.personal.agent"
     /// Posted after the sheet saved, so other screens (the chat's selfie) can catch up.
     static let changed = Notification.Name("tf.personal.changed")
 
@@ -20,7 +21,7 @@ enum PersonalStore {
             let d = UserDefaults.standard
             return PersonalStart(name: d.string(forKey: nameKey) ?? "", work: d.string(forKey: workKey) ?? "",
                                  help: d.stringArray(forKey: helpKey) ?? [], style: d.string(forKey: styleKey) ?? "",
-                                 language: d.string(forKey: languageKey) ?? "").cleaned
+                                 language: d.string(forKey: languageKey) ?? "", agent: d.string(forKey: agentKey) ?? "").cleaned
         }
         set {
             let kept = newValue.cleaned
@@ -30,6 +31,7 @@ enum PersonalStore {
             d.set(kept.help, forKey: helpKey)
             d.set(kept.style, forKey: styleKey)
             d.set(kept.language, forKey: languageKey)
+            d.set(kept.agent, forKey: agentKey)
         }
     }
 
@@ -105,12 +107,15 @@ struct PersonalStartSheet: View {
     @State private var help = Set(PersonalStore.answers.help)
     @State private var style = PersonalStore.answers.style
     @State private var language = PersonalStore.answers.language
+    @State private var agent = PersonalStore.answers.agent
+    /// What was stored when the sheet opened: shown on the first page instead of the welcome.
+    private let storedAtOpen = PersonalStore.answers.stored
     @State private var selfie = PersonalStore.loadAvatar()
     @State private var selfieChanged = false
     @State private var showCamera = false
     @FocusState private var focused: Field?
 
-    private enum Field { case name, work, language }
+    private enum Field { case name, agent, work, language }
 
     private let lastStep = 5
 
@@ -148,7 +153,7 @@ struct PersonalStartSheet: View {
             .toolbarColorScheme(.dark, for: .navigationBar)
             .toolbar {
                 ToolbarItem(placement: .topBarTrailing) {
-                    Button("Skip") { finish() }
+                    Button(step == 0 && !storedAtOpen.isEmpty ? "Done" : "Skip") { finish() }
                         .tint(TFTheme.lavender)
                 }
                 if step > 0 {
@@ -175,8 +180,8 @@ struct PersonalStartSheet: View {
 
     private var nextLabel: String {
         switch step {
-        case 0: return "Start"
-        case 1: return PersonalStart.cleanName(name).isEmpty ? "Skip this" : "Next"
+        case 0: return storedAtOpen.isEmpty ? "Start" : "Change"
+        case 1: return PersonalStart.cleanName(name).isEmpty && PersonalStart.cleanAgent(agent).isEmpty ? "Skip this" : "Next"
         case 2: return PersonalStart.cleanWork(work).isEmpty ? "Skip this" : "Next"
         case 3: return help.isEmpty ? "Skip this" : "Next"
         case 4: return style.isEmpty && PersonalStart.cleanLanguage(language).isEmpty ? "Skip this" : "Next"
@@ -186,6 +191,28 @@ struct PersonalStartSheet: View {
 
     @ViewBuilder private var stepContent: some View {
         switch step {
+        case 0 where !storedAtOpen.isEmpty:
+            // Opened again: what is stored comes first; Change goes through the questions with these filled in.
+            VStack(alignment: .leading, spacing: 14) {
+                question("What I know about you", note: "Stored only on this \(ThisDevice.name). Only the model here uses it.")
+                VStack(alignment: .leading, spacing: 10) {
+                    ForEach(storedAtOpen, id: \.label) { row in
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text(row.label)
+                                .font(.caption)
+                                .foregroundStyle(TFTheme.textMuted)
+                            Text(row.value)
+                                .font(.body.weight(.semibold))
+                                .foregroundStyle(.white)
+                        }
+                        .accessibilityElement(children: .combine)
+                    }
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(14)
+                .background(TFTheme.surface, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+                .overlay(RoundedRectangle(cornerRadius: 14, style: .continuous).stroke(TFTheme.border, lineWidth: 1))
+            }
         case 0:
             VStack(alignment: .leading, spacing: 16) {
                 Image(systemName: "lock.iphone")
@@ -207,6 +234,12 @@ struct PersonalStartSheet: View {
                 question("What should I call you?", note: "Only the model on this phone uses it.")
                 typed("Your name", text: $name, field: .name, limit: PersonalStart.nameLimit)
                     .textContentType(.givenName)
+                Text("And what do you call me?")
+                    .font(.headline)
+                    .foregroundStyle(.white)
+                    .padding(.top, 8)
+                typed("The assistant's name, e.g. Ada", text: $agent, field: .agent, limit: PersonalStart.agentLimit)
+                    .textInputAutocapitalization(.words)
             }
         case 2:
             VStack(alignment: .leading, spacing: 14) {
@@ -338,7 +371,8 @@ struct PersonalStartSheet: View {
 
     /// Keeps what was answered (a cleared field clears it) and closes.
     private func finish() {
-        PersonalStore.answers = PersonalStart(name: name, work: work, help: Array(help), style: style, language: language)
+        PersonalStore.answers = PersonalStart(name: name, work: work, help: Array(help), style: style, language: language,
+                                              agent: agent)
         if selfieChanged { PersonalStore.saveAvatar(selfie) }
         UserDefaults.standard.set(true, forKey: PersonalStore.shownKey)
         NotificationCenter.default.post(name: PersonalStore.changed, object: nil)

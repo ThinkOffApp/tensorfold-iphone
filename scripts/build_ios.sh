@@ -12,6 +12,16 @@ set -eu
 repo=${0:A:h:h}
 out=${1:?OUT_DIR}; profile=${2:-}
 bundle_id=${BUNDLE_ID:-com.thinkoff.tfqwen4test}
+# GMAIL_OAUTH_CLIENT_ID: the public Google iOS OAuth Client ID for this bundle ID; without it the Google sheets ask for one.
+# SLACK_CLIENT_ID: the public Slack Client ID (docs/slack/README.md); without it Slack reports setup pending.
+# TEST_PREMIUM=1: Premium counts as active in this test build (never with the store bundle id).
+default_test_premium=$([ "$bundle_id" = app.localfrontier.ios ] && echo 0 || echo 1)
+test_premium_flag=
+if [ "${TEST_PREMIUM:-$default_test_premium}" = 1 ]; then
+  [ "$bundle_id" = app.localfrontier.ios ] && { echo "TEST_PREMIUM is for test bundle ids, not the store app" >&2; exit 1; }
+  echo "TEST_PREMIUM=1 (test bundles only)"
+  test_premium_flag=OTHER_SWIFT_FLAGS=-DTEST_PREMIUM
+fi
 qwen_repo=${QWEN_REPO:?set QWEN_REPO to a TensorFold checkout that has zig-out/ios/libtfqwen4.a}
 
 check_engine_pin() {
@@ -47,10 +57,11 @@ for f in libtfinkling2.a tfinkling2.h; do
   [ -f "$repo/vendor/ios/$f" ] || { echo "missing vendor/ios/$f: set INKLING_REPO" >&2; exit 1; }
 done
 
-(cd "$repo" && xcodegen generate --quiet)
+# CARAMEL=1: with the Caramel voice (project-caramel.yml; needs vendor/mlx-swift and vendor/mlx.metallib).
+(cd "$repo" && xcodegen generate --quiet ${CARAMEL:+--spec} ${CARAMEL:+project-caramel.yml})
 nice xcodebuild -quiet -project "$repo/TensorFold.xcodeproj" -scheme TensorFold -configuration Release \
   -sdk iphoneos -destination 'generic/platform=iOS' -derivedDataPath "$out/dd" \
-  PRODUCT_BUNDLE_IDENTIFIER="$bundle_id" CODE_SIGNING_ALLOWED=NO build
+  PRODUCT_BUNDLE_IDENTIFIER="$bundle_id" SLACK_CLIENT_ID="${SLACK_CLIENT_ID:-}" GMAIL_OAUTH_CLIENT_ID="${GMAIL_OAUTH_CLIENT_ID:-}" CODE_SIGNING_ALLOWED=NO $test_premium_flag build
 
 app=$out/TensorFold.app
 rm -rf "$app"

@@ -128,6 +128,20 @@ public enum LocalAPICore {
         return false
     }
 
+    /// A Tailscale address: IPv4 100.64.0.0/10 or IPv6 fd7a:115c:a1e0::/48. Mobile carriers use 100.64/10 too, so the
+    /// server also needs Tailscale running on this phone (see LocalAPIServer.accept).
+    public static func isTailscale(_ host: String) -> Bool {
+        var h = host.lowercased()
+        if let pct = h.firstIndex(of: "%") { h = String(h[..<pct]) }
+        if h.hasPrefix("::ffff:") { h = String(h.dropFirst(7)) }
+        let parts = h.split(separator: ".", omittingEmptySubsequences: false)
+        if parts.count == 4 {
+            let v4 = parts.compactMap { UInt8($0) }
+            return v4.count == 4 && v4[0] == 100 && (64...127).contains(v4[1])
+        }
+        return h.hasPrefix("fd7a:115c:a1e0:")
+    }
+
     // MARK: OpenAI-style chat
 
     public struct Message: Equatable, Sendable {

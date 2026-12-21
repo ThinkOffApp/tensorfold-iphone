@@ -263,6 +263,12 @@ private final class Handover {
 
 /// Receives the one callback SwiftUI's app life cycle has no hook for.
 final class TensorFoldAppDelegate: NSObject, UIApplicationDelegate {
+    /// As Info.plist allows, except portrait only while a 3D Canvas is open (HologramOrientation).
+    func application(_ application: UIApplication, supportedInterfaceOrientationsFor window: UIWindow?) -> UIInterfaceOrientationMask {
+        if UIDevice.current.userInterfaceIdiom == .pad { return .all }
+        return HologramOrientation.held ? .portrait : .allButUpsideDown
+    }
+
     func application(_ application: UIApplication, handleEventsForBackgroundURLSession identifier: String,
                      completionHandler: @escaping () -> Void) {
         if identifier == CaramelDownloadCenter.sessionIdentifier {

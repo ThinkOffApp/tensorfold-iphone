@@ -45,6 +45,12 @@ final class LocalAPICoreTests: XCTestCase {
         for no in ["8.8.8.8", "172.32.0.1", "100.64.0.1", "2001:4860::8888", "::ffff:1.1.1.1", "192.169.0.1"] {
             XCTAssertFalse(LocalAPICore.isLocal(no), no)
         }
+        for ok in ["100.64.0.1", "100.101.102.103", "100.127.255.254", "fd7a:115c:a1e0::1", "FD7A:115C:A1E0:ab12::42"] {
+            XCTAssertTrue(LocalAPICore.isTailscale(ok), ok)
+        }
+        for no in ["100.63.255.255", "100.128.0.1", "192.168.1.5", "8.8.8.8", "fd7a:115c:a1e1::1", "fd00::1", "100.64.0"] {
+            XCTAssertFalse(LocalAPICore.isTailscale(no), no)
+        }
     }
 
     func testChatRequestAndPrompt() throws {

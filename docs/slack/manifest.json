@@ -1,0 +1,13 @@
+{
+  "display_information": {
+    "name": "LocalFrontier",
+    "description": "Search and read Slack messages with the model on your phone."
+  },
+  "oauth_config": {
+    "pkce_enabled": true,
+    "redirect_urls": ["localfrontier://slack"],
+    "scopes": {
+      "user": ["search:read.public", "search:read.private", "search:read.im", "search:read.mpim"]
+    }
+  }
+}

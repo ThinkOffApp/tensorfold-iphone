@@ -11,7 +11,10 @@
 //    commits to a random number, A shows its own, B opens the commitment (Bluetooth's numeric comparison), and both
 //    phones show the same six digits. Someone in between would have to guess them: one try in a million. After the
 //    person says yes on both, one phone gives the other the group key, encrypted.
-// 4. Anything else is a stranger: nothing more is said.
+// 4. A QR code instead of the digits: one phone shows 16 random bytes Q, the other scans them. Both say "q", a proof of
+//    Q like "g". Keys from ECDH + Q, "lf-f2f v2 qr", and the phones go straight to the yes: scanning was the person's yes,
+//    and someone who only heard the chirp does not have Q. Then the same closing as after the digits.
+// 5. Anything else is a stranger: nothing more is said.
 #if SWIFT_PACKAGE || SENSORS_ENABLED
 import CryptoKit
 import Foundation
@@ -40,6 +43,8 @@ final class FaceLinkSecure {
         case canPair
         /// The six digits to compare.
         case digits(String)
+        /// Both phones hold the same QR secret: call `confirm` at once, no digits to compare.
+        case scanned
         /// Both said yes. `key` is the group key to keep; `gave` says whose group it is.
         case paired(key: Data, other: Info, gave: Bool)
         case message(Data)
@@ -52,6 +57,8 @@ final class FaceLinkSecure {
     private let sid: String
     private let key: Data?
     private let wantsPair: Bool
+    /// The one-time secret of the QR code this phone shows or has scanned.
+    private let qr: Data?
     private let me: Info
     private let priv: P256.KeyAgreement.PrivateKey
     private let nonce: Data
@@ -69,11 +76,14 @@ final class FaceLinkSecure {
     private var saidYes = false
     private var other: Info?
 
+    static let qrBytes = 16
+
     /// `random` is for tests only: private key, nonce, secret, new group key.
-    init(sid: String, key: Data?, wantsPair: Bool, me: Info, random: [Data]? = nil) {
+    init(sid: String, key: Data?, wantsPair: Bool, me: Info, qr: Data? = nil, random: [Data]? = nil) {
         self.sid = sid
         self.key = key?.count == Self.keyBytes ? key : nil
         self.wantsPair = wantsPair
+        self.qr = qr?.count == Self.qrBytes ? qr : nil
         self.me = me
         priv = random.flatMap { try? P256.KeyAgreement.PrivateKey(rawRepresentation: $0[0]) } ?? P256.KeyAgreement.PrivateKey()
         nonce = random?[1] ?? Self.randomBytes(16)
@@ -90,11 +100,19 @@ final class FaceLinkSecure {
         var o: [String: Any] = ["v": Self.version, "sid": sid, "pub": pub.base64EncodedString(),
                                 "n": nonce.base64EncodedString(), "pair": wantsPair]
         if let key { o["g"] = Self.proof(key, pub: pub, nonce: nonce).base64EncodedString() }
+        if let qr { o["q"] = Self.proof(qr, pub: pub, nonce: nonce, label: "lf-f2f qr").base64EncodedString() }
         return Self.line(o)
     }
 
-    private static func proof(_ key: Data, pub: Data, nonce: Data) -> Data {
-        Data(HMAC<SHA256>.authenticationCode(for: Data("lf-f2f group".utf8) + pub + nonce, using: SymmetricKey(data: key)))
+    private static func proof(_ key: Data, pub: Data, nonce: Data, label: String = "lf-f2f group") -> Data {
+        Data(HMAC<SHA256>.authenticationCode(for: Data(label.utf8) + pub + nonce, using: SymmetricKey(data: key)))
+    }
+
+    /// What the QR code says: "lfpair1:" and the secret in base64.
+    static func qrText(_ secret: Data) -> String { "lfpair1:" + secret.base64EncodedString() }
+    static func qrSecret(_ text: String) -> Data? {
+        guard text.hasPrefix("lfpair1:"), let d = Data(base64Encoded: String(text.dropFirst(8))), d.count == qrBytes else { return nil }
+        return d
     }
 
     func receive(_ line: Data) -> [Event] {
@@ -143,6 +161,13 @@ final class FaceLinkSecure {
             derive(dh + key, info: "lf-f2f v2 group")
             state = .group
             return [.group]
+        }
+        if let qr, let q = Self.bytes(o, "q", 32),
+           HMAC<SHA256>.isValidAuthenticationCode(q, authenticating: Data("lf-f2f qr".utf8) + theirPub + theirNonce,
+                                                  using: SymmetricKey(data: qr)) {
+            derive(dh + qr, info: "lf-f2f v2 qr")
+            state = .compare
+            return [.scanned]
         }
         guard wantsPair, o["pair"] as? Bool == true else {
             state = .over

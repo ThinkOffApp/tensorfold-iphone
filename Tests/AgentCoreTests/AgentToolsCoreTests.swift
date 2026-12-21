@@ -19,6 +19,177 @@ final class AgentToolsCoreTests: XCTestCase {
         ])
     }
 
+    func testParseJsonCallForm() {
+        let plain = AgentToolsCore.parse("{\"name\": \"gmail_search\", \"arguments\": {\"query\": \"is:unread\"}}")
+        XCTAssertEqual(plain.calls.map(\.name), ["gmail_search"])
+        XCTAssertEqual(plain.calls.first?.args, ["query": "is:unread"])
+        XCTAssertEqual(plain.text, "")
+        let tagged = AgentToolsCore.parse("Let me look.\n<tool_call>\n{\"name\": \"set_timer\", \"arguments\": {\"minutes\": 10}}\n</tool_call>")
+        XCTAssertEqual(tagged.calls.first?.args, ["minutes": "10"])
+        XCTAssertEqual(tagged.text, "Let me look.")
+        let fenced = AgentToolsCore.parse("```json\n{\"name\": \"drive_search\", \"parameters\": {\"query\": \"budget\"}}\n```")
+        XCTAssertEqual(fenced.calls.first?.name, "drive_search")
+        // Not a tool the app has, JSON after prose without the tag, and plain JSON answers all stay text.
+        XCTAssertTrue(AgentToolsCore.parse("{\"name\": \"delete_everything\", \"arguments\": {}}").calls.isEmpty)
+        XCTAssertTrue(AgentToolsCore.parse("Here is the format: {\"name\": \"gmail_search\", \"arguments\": {}}").calls.isEmpty)
+        XCTAssertTrue(AgentToolsCore.parse("{\"name\": \"Anna\", \"age\": 3}").calls.isEmpty)
+        XCTAssertEqual(AgentToolsCore.callShape("gmail_search(query=\"x\")"), "no marks, a tool name, starts with a letter")
+        XCTAssertNil(AgentToolsCore.callShape("Hello there."))
+    }
+
+    func testParseLooseCallForms() {
+        // </function> left out, the reply ending in the call, the tool list's own line, "function" left out, JSON arguments.
+        let noClose = AgentToolsCore.parse("<tool_call>\n<function=gmail_search>\n<parameter=query>\nis:unread\n</parameter>\n</tool_call>")
+        XCTAssertEqual(noClose.calls, [AgentToolsCore.Call(name: "gmail_search", args: ["query": "is:unread"])])
+        XCTAssertEqual(noClose.text, "")
+        let cut = AgentToolsCore.parse("<tool_call>\n<function=gmail_search>\n<parameter=query>\nflight")
+        XCTAssertEqual(cut.calls, [AgentToolsCore.Call(name: "gmail_search", args: ["query": "flight"])])
+        let line = AgentToolsCore.parse("<tool_call> gmail_search: is:unread </tool_call>")
+        XCTAssertEqual(line.calls, [AgentToolsCore.Call(name: "gmail_search", args: ["query": "is:unread"])])
+        let eq = AgentToolsCore.parse("<tool_call> =drive_search <parameter=query> budget </parameter></tool_call>")
+        XCTAssertEqual(eq.calls, [AgentToolsCore.Call(name: "drive_search", args: ["query": "budget"])])
+        let inner = AgentToolsCore.parse("<function=web_search>{\"query\": \"weather Berlin\"}</function>")
+        XCTAssertEqual(inner.calls, [AgentToolsCore.Call(name: "web_search", args: ["query": "weather Berlin"])])
+        XCTAssertTrue(AgentToolsCore.parse("<tool_call> hello there </tool_call>").calls.isEmpty)
+    }
+
+    func testAsksService() {
+        func asks(_ s: String, gmail: Bool = true, calendar: Bool = true, drive: Bool = true, slack: Bool = true) -> Bool {
+            AgentToolsCore.asksService(s, gmail: gmail, calendar: calendar, drive: drive, slack: slack)
+        }
+        for s in ["search gmail for my next flight", "Search Gmail for my next flight.", "search for flight in gmail",
+                  "put it on my calendar", "put this flight on my calendar", "message my team on slack about it",
+                  "message slack about my flight", "message new-channel on Slack that I will be offline",
+                  "what's on my calendar tomorrow", "do I have any unread email", "check my inbox",
+                  "find the budget sheet in my drive", "any new mail from the bank?", "send to slack"] {
+            XCTAssertTrue(asks(s), s)
+        }
+        for s in ["can i code without internet?", "write an email to my boss about the delay", "what is slack",
+                  "draft a polite e-mail declining the offer", "how do I drive to Berlin", "tell me a story",
+                  "store the event", "send", "my hard drive is full"] {
+            XCTAssertFalse(asks(s), s)
+        }
+        // Only the connected ones count.
+        XCTAssertFalse(asks("search gmail for my next flight", gmail: false))
+        XCTAssertFalse(asks("message my team on slack about it", slack: false))
+        XCTAssertFalse(asks("tell me a story", gmail: false, calendar: false, drive: false, slack: false))
+        // Adding to the phone's own calendar needs no connection; looking events up does.
+        XCTAssertTrue(asks("put it on my calendar", gmail: false, calendar: false, drive: false, slack: false))
+        XCTAssertTrue(asks("add this flight to the calendar", calendar: false))
+        XCTAssertFalse(asks("what's on my calendar tomorrow", gmail: false, calendar: false, drive: false, slack: false))
+        XCTAssertTrue(AgentToolsCore.serviceNudge.contains("gmail_search") && AgentToolsCore.serviceNudge.contains("slack_send"))
+    }
+
+    func testLastParameterLeftOpen() {
+        let reply = "<tool_call>\n<function=slack_send>\n<parameter=channel>\n#team\n</parameter>\n<parameter=text>\nHeads up, I have a flight LF402 to Vienna on Tuesday 22 December. I'll be away that afternoon.\n</tool_call>"
+        let calls = AgentToolsCore.parse(reply).calls
+        XCTAssertEqual(calls.first?.name, "slack_send")
+        XCTAssertEqual(calls.first?.args["channel"], "#team")
+        XCTAssertEqual(calls.first?.args["text"], "Heads up, I have a flight LF402 to Vienna on Tuesday 22 December. I'll be away that afternoon.")
+    }
+
+    func testOpenApp() {
+        XCTAssertEqual(AgentToolsCore.openApp("Open my calendar.")?.url, "calshow:")
+        XCTAssertEqual(AgentToolsCore.openApp("show me the calendar app")?.url, "calshow:")
+        XCTAssertEqual(AgentToolsCore.openApp("Open Slack")?.url, "slack://open")
+        XCTAssertEqual(AgentToolsCore.openApp("ok now open slack please")?.url, "slack://open")
+        XCTAssertNil(AgentToolsCore.openApp("open my calendar and add the flight"))
+        XCTAssertNil(AgentToolsCore.openApp("what is on my calendar"))
+        XCTAssertNil(AgentToolsCore.openApp("message my team on slack about it"))
+    }
+
+    func testServiceTool() {
+        func tool(_ s: String, slack: Bool = true) -> String? {
+            AgentToolsCore.serviceTool(s, gmail: true, calendar: true, drive: true, slack: slack)
+        }
+        XCTAssertEqual(tool("put it on my calendar"), "add_event")
+        XCTAssertEqual(tool("add the flight to my calendar please"), "add_event")
+        XCTAssertEqual(AgentToolsCore.serviceTool("put it on my calendar", gmail: false, calendar: false, drive: false, slack: false), "add_event")
+        XCTAssertEqual(tool("message my team on slack about it"), "slack_send")
+        XCTAssertEqual(tool("tell the team on Slack that I land at five"), "slack_send")
+        XCTAssertEqual(tool("search slack for the release notes"), "slack_search")
+        XCTAssertEqual(tool("what is on my calendar tomorrow"), "calendar_events")
+        XCTAssertEqual(tool("find the budget in my drive"), "drive_search")
+        XCTAssertEqual(tool("check my inbox"), "gmail_search")
+        XCTAssertNil(tool("can i code without internet?"))
+        XCTAssertEqual(tool("Search Slack about my flight"), "slack_search")
+        XCTAssertEqual(tool("Read the message on Slack"), "slack_search")
+        XCTAssertNil(tool("Don't send a message on Slack"))
+        XCTAssertNil(tool("Don't add this flight to my calendar"))
+        XCTAssertNil(tool("Don’t send it to Slack"))
+        XCTAssertNil(tool("do not put it on my calendar"))
+        XCTAssertEqual(tool("Search Slack for my flight. Do not send anything."), "slack_search")
+        XCTAssertNil(tool("How do I add an event to my calendar?"))
+        XCTAssertEqual(tool("Put it on my calendar."), "add_event")
+        XCTAssertNil(tool("message my team on slack about it", slack: false))
+        var cal = Calendar(identifier: .gregorian); cal.timeZone = TimeZone(identifier: "Europe/Berlin")!
+        let sunday = cal.date(from: DateComponents(year: 2026, month: 12, day: 20, hour: 21))!
+        XCTAssertTrue(AgentToolsCore.toolHint("slack_send", now: sunday, calendar: cal).contains("today is Sunday 20 December 2026"))
+        XCTAssertTrue(AgentToolsCore.toolHint("add_event").contains("only the add_event tool call (title, start as YYYY-MM-DD HH:MM)"))
+        XCTAssertTrue(AgentToolsCore.serviceNudge(tool: "slack_send").contains("slack_send tool call (channel, text)"))
+        XCTAssertEqual(AgentToolsCore.serviceNudge(tool: nil), AgentToolsCore.serviceNudge)
+    }
+
+    func testGmailAsk() {
+        XCTAssertEqual(AgentToolsCore.gmailAsk("search gmail for my next flight"), "flight")
+        XCTAssertEqual(AgentToolsCore.gmailAsk("Search Gmail for my next flight."), "flight")
+        XCTAssertEqual(AgentToolsCore.gmailAsk("search for flight in gmail"), "flight")
+        XCTAssertEqual(AgentToolsCore.gmailAsk("please check my inbox for the invoice from the bank"), "invoice bank")
+        XCTAssertEqual(AgentToolsCore.gmailAsk("find my next flight in my email"), "flight")
+        XCTAssertEqual(AgentToolsCore.gmailAsk("look in my mail for hotel booking"), "hotel booking")
+        // Without naming Gmail: something of the user's own to look up.
+        XCTAssertEqual(AgentToolsCore.gmailAsk("search for my next flight"), "flight")
+        XCTAssertEqual(AgentToolsCore.gmailAsk("Search for my next flight."), "flight")
+        XCTAssertEqual(AgentToolsCore.gmailAsk("find my next flight"), "flight")
+        XCTAssertEqual(AgentToolsCore.gmailAsk("when is my next flight?"), "flight")
+        XCTAssertEqual(AgentToolsCore.gmailAsk("what's my next flight"), "flight")
+        XCTAssertEqual(AgentToolsCore.gmailAsk("look up my hotel booking"), "hotel booking")
+        XCTAssertEqual(AgentToolsCore.gmailAsk("what is my next flight today"), "flight")
+        XCTAssertEqual(AgentToolsCore.gmailAsk("search gmail for my next flight today"), "flight")
+        // Only the user's own things that come by email, and never against their word (codexmb's cases, 20 Dec 2026).
+        for s in ["check my calendar", "find my phone", "search the web for my name", "search for flights to Rome",
+                  "what is my name", "when is my next meeting on the calendar", "find my notes about the trip",
+                  "Check my flight without using Gmail", "Check my battery", "Check my code for errors",
+                  "When is my next alarm?", "don't search my email for the invoice", "find my keys",
+                  "check my flight but do not use gmail"] {
+            XCTAssertNil(AgentToolsCore.gmailAsk(s), s)
+        }
+        for s in ["message my team on slack about it", "put it on my calendar", "can i code without internet?",
+                  "write an email to my boss", "search the web for flights", "search gmail", "what is gmail",
+                  "search gmail for my next"] {
+            XCTAssertNil(AgentToolsCore.gmailAsk(s), s)
+        }
+    }
+
+    func testClaimsLookup() {
+        // The Duo, 20 Dec 2026: said with no tool call.
+        XCTAssertTrue(AgentToolsCore.claimsLookup("The search for flight in Gmail returned no results."))
+        XCTAssertTrue(AgentToolsCore.claimsLookup("The search for flight in Slack returned no results."))
+        XCTAssertTrue(AgentToolsCore.claimsLookup("I searched your inbox and found nothing about a flight."))
+        XCTAssertTrue(AgentToolsCore.claimsLookup("There are no messages about that in Slack."))
+        XCTAssertTrue(AgentToolsCore.claimsLookup("I couldn't find a flight in your Gmail."))
+        XCTAssertTrue(AgentToolsCore.claimsLookup("I found 3 emails about your flight."))
+        XCTAssertFalse(AgentToolsCore.claimsLookup("I can search your Gmail for the flight. Should I?"))
+        XCTAssertFalse(AgentToolsCore.claimsLookup("Your flight leaves at 9:40 from Berlin."))
+        XCTAssertFalse(AgentToolsCore.claimsLookup("Yes, you can code on the flight with no internet."))
+        XCTAssertFalse(AgentToolsCore.claimsLookup("Connect Slack in Settings first."))
+    }
+
+    func testParseToolNameAsTag() {
+        // Exactly what the Duo showed as text on 20 Dec 2026.
+        let duo = AgentToolsCore.parse("<gmail_search>\n<query>\nor seed\n</query>\n</tool>")
+        XCTAssertEqual(duo.calls, [AgentToolsCore.Call(name: "gmail_search", args: ["query": "or seed"])])
+        XCTAssertEqual(duo.text, "")
+        let closed = AgentToolsCore.parse("Looking.\n<tool_call>\n<calendar_read>\n<id>abc</id>\n</calendar_read>\n</tool_call>")
+        XCTAssertEqual(closed.calls, [AgentToolsCore.Call(name: "calendar_read", args: ["id": "abc"])])
+        XCTAssertEqual(closed.text, "Looking.")
+        let bare = AgentToolsCore.parse("<web_search>weather Berlin</web_search>")
+        XCTAssertEqual(bare.calls, [AgentToolsCore.Call(name: "web_search", args: ["query": "weather Berlin"])])
+        // Other tags are text: HTML, an unknown name, and a tool tag with prose after it.
+        XCTAssertTrue(AgentToolsCore.parse("<b>bold</b> and <query>x</query>").calls.isEmpty)
+        XCTAssertTrue(AgentToolsCore.parse("<gmail_search><query>x</query></gmail_search> is how I would search.").calls.isEmpty)
+    }
+
     func testParseBareAndMissingAngleBracket() {
         let reply = "Sure! function=set_alarm>\n<parameter=time>\n07:30\n</parameter>\n</function>"
         let parsed = AgentToolsCore.parse(reply)

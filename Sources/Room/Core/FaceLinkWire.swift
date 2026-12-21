@@ -28,6 +28,10 @@ struct FaceLinkMessage: Codable, Equatable {
         /// "Text only" was switched on (`text` is "text") or off ("voice") on the sender: this phone goes with it. A hello
         /// carries "text" too, so a phone that did not follow can say so.
         case mode
+        /// Shared work: `data` is one FaceWorkWire piece (a plan, a part, a review, the joined page), `text` is empty.
+        case work
+        /// Phone battery, thermal state, memory, loaded model and optional Wi-Fi speed (PhoneStatusSnapshot JSON).
+        case status
     }
 
     static let textMode = "text"
@@ -97,6 +101,9 @@ struct FaceLinkGate {
         lastSeq[m.sid] = m.seq
         // `heard` only tells this phone that its own chirps arrive; the sender may not have chirped yet.
         if m.event == .hello || m.event == .heard { return m }
+        // Shared work comes only from paired phones, and the job gave this one its part whether or not its chirp was
+        // heard here: held back, a plan or page sent before the first chirp would be lost (codexmb, 18 Dec 2026).
+        if m.event == .work || m.event == .status { return m }
         if isAtTable(m.id, at: t) {
             chirpAt[m.id] = t   // still talking with each other
             return m

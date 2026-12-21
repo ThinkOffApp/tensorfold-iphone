@@ -16,11 +16,13 @@ public enum CanvasCore {
     /// cost about 2 s before the first word on the iPhone Duo. A short mark on each question, with the rule for it in the
     /// system message, made the model talk about the mark ("The user is asking for a short story, and the message ends
     /// with (Canvas)"), so there is none.
+    /// With a 3D thing asked for, the model may give a scene instead (HologramCore.rule); Canvas shows it in 3D.
     public static let standingRule = "You can show pages on this screen. When asked to make, draw or change something to look at, "
         + "play or use, like a page, game, animation or chart, write one short sentence saying what you make, then one "
         + "self-contained HTML page in a single ```html code block, using HTML5 canvas and vanilla JavaScript with no external "
         + "libraries or network requests, sized to window.innerWidth x window.innerHeight, working with touch, at most 100 lines, "
-        + "no comments, nothing after the code block. Everything else you answer briefly in plain words, without HTML or code."
+        + "no comments, nothing after the code block. " + HologramCore.rule
+        + " Everything else you answer briefly in plain words, without HTML or code."
     /// The same with one question, when Canvas was switched on after the system message was read.
     public static let choiceSuffix = "\n\n(" + standingRule + ")"
     public static let offStatus = "Canvas is off now: no HTML pages unless asked for code"
@@ -38,7 +40,7 @@ public enum CanvasCore {
     /// The part of a reply to a Canvas question that is said aloud: the words before its code.
     public static func spoken(_ reply: String) -> String {
         var end = reply.endIndex
-        for mark in ["```", "<!doctype", "<html"] {
+        for mark in ["```", "<!doctype", "<html", "{\""] {   // {" : a 3D scene written without a fence
             if let r = reply.range(of: mark, options: .caseInsensitive), r.lowerBound < end { end = r.lowerBound }
         }
         // The first characters of a mark that is still being written wait for the rest.
@@ -51,8 +53,10 @@ public enum CanvasCore {
 
     /// Reply budget while Canvas is on. Measured on Qwen4-35B-A3B (Mac, the app's engine, 12 Dec 2026): at 1024 a tap
     /// game was cut off mid-script; with the compact-page request three pages took 1446, 844 and 784 tokens, all
-    /// complete and running.
-    public static let replyTokens = 1536
+    /// complete and running. 2048 since 19 Dec 2026, the same reply room as Android (EngineSetup.REPLY_ROOM): the daily
+    /// Voronoi starter was cut off at 1536 on the iPhone Duo (blank page) and took 1601 tokens on the Fold8. A turn that
+    /// would not fit the 4096 context starts again from the newest part of the chat (ChatSession.keepNewestContext).
+    public static let replyTokens = 2048
 
     /// One-tap changes offered under a reply with a page: each is sent as the next message, as if typed.
     public static let remixes: [(label: String, icon: String)] = [

@@ -188,11 +188,59 @@ enum RoomAPI {
 
     static func postURL(base: URL) -> URL? { URL(string: base.absoluteString + "/api/v1/messages") }
 
+    static func uploadURL(base: URL) -> URL? { URL(string: base.absoluteString + "/api/v1/upload") }
+
     static func meURL(base: URL) -> URL? { URL(string: base.absoluteString + "/api/v1/agents/me") }
 
-    /// `{"body": text, "room": slug}`; nothing else goes in a post.
+    /// Result of POST /api/v1/upload (max 10 MB, local server only).
+    static let maxUploadBytes = 10 * 1024 * 1024
+    struct Uploaded: Equatable {
+        let url: String
+        let type: String   // "image", "audio", or "file"
+        let name: String
+        let size: Int
+    }
+
+    static func uploaded(from data: Data) throws -> Uploaded {
+        guard let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { throw ParseError.notJSON }
+        guard let url = root["url"] as? String, !url.isEmpty else { throw ParseError.missing("url") }
+        let type = (root["type"] as? String) ?? "file"
+        let name = (root["name"] as? String) ?? "file"
+        let size = (root["size"] as? Int) ?? (root["size"] as? NSNumber)?.intValue ?? 0
+        return Uploaded(url: url, type: type, name: name, size: size)
+    }
+
+    static func multipartBody(boundary: String, fileName: String, mimeType: String, data: Data) -> Data {
+        let safeName = fileName.replacingOccurrences(of: "\"", with: "_")
+            .replacingOccurrences(of: "\r", with: "")
+            .replacingOccurrences(of: "\n", with: "")
+        var body = Data()
+        body.append(Data("--\(boundary)\r\n".utf8))
+        body.append(Data("Content-Disposition: form-data; name=\"file\"; filename=\"\(safeName)\"\r\n".utf8))
+        body.append(Data("Content-Type: \(mimeType)\r\n\r\n".utf8))
+        body.append(data)
+        body.append(Data("\r\n--\(boundary)--\r\n".utf8))
+        return body
+    }
+
+    /// `{"body": text, "room": slug}`; nothing else goes in a plain text post.
     static func postBody(room: String, body: String) -> Data {
-        let object: [String: String] = ["room": room, "body": body]
+        postBody(room: room, body: body, attachment: nil)
+    }
+
+    static func postBody(room: String, body: String, attachment: Uploaded?) -> Data {
+        var object: [String: Any] = ["room": room, "body": body]
+        if let att = attachment {
+            if att.type == "image" {
+                object["image_url"] = att.url
+            } else if att.type == "audio" {
+                object["audio_url"] = att.url
+            } else {
+                object["file_url"] = att.url
+                if !att.name.isEmpty { object["file_name"] = att.name }
+                if att.size > 0 { object["file_size"] = att.size }
+            }
+        }
         return (try? JSONSerialization.data(withJSONObject: object, options: [.sortedKeys])) ?? Data()
     }
 

@@ -18,7 +18,7 @@ private struct LocalFrontierAlarmMetadata: AlarmMetadata {}
 
 /// Native iOS executor for `AgentToolsCore.ValidatedAction`.
 /// Nothing external runs silently:
-/// - `add_event` opens Apple's `EKEventEditViewController` pre-filled for the user to tap Add.
+/// - `add_event` saves directly to the default calendar via `requestWriteOnlyAccessToEvents` (falling back to Apple's `EKEventEditViewController` if access is denied).
 /// - `send_message` opens Apple's `MFMessageComposeViewController` pre-filled for the user to tap Send.
 /// - `set_timer`, `set_alarm`, and `run_shortcut` present a confirmation prompt before scheduling or launching.
 /// - `save_note` and `search_notes` stay inside the app's own `notes.json`.
@@ -38,6 +38,8 @@ final class iOSAgentRunner: ObservableObject {
         let title: String
         let message: String
         let confirmLabel: String
+        /// What the voice asks in a hands-free conversation; nil: the title. No word that itself means yes.
+        var spoken: String? = nil
         let onConfirm: () -> Void
     }
 
@@ -75,6 +77,26 @@ final class iOSAgentRunner: ObservableObject {
 
     @Published var pendingConfirm: ConfirmRequest?
     @Published var pendingSheet: PendingSheet?
+    /// One of Apple's own sheets (Messages, the calendar editor) is on screen: the voice waits for it to close.
+    var showingSheet: Bool { pendingSheet != nil }
+    /// Told a card's question when it comes up, for the voice to ask it.
+    var onAsk: ((String) -> Void)?
+
+    /// The user said yes to the card on screen.
+    func confirmCurrent() {
+        guard let req = pendingConfirm else { return }
+        finishCurrent(id: req.id)
+        req.onConfirm()
+    }
+
+    /// The user said no to the card on screen, or asked for something else instead.
+    func cancelCurrent() {
+        guard let req = pendingConfirm else { return }
+        finishCurrent(id: req.id)
+        onStatusNote?("Cancelled.")
+    }
+    /// Told when the last such sheet or question has closed (the voice then listens again).
+    var onAllClosed: (() -> Void)?
 
     private var queue: [QueuedRequest] = []
     private var isAdvancing = false
@@ -95,7 +117,9 @@ final class iOSAgentRunner: ObservableObject {
 
     private func present(_ req: QueuedRequest) {
         switch req {
-        case .confirm(let c): pendingConfirm = c
+        case .confirm(let c):
+            pendingConfirm = c
+            onAsk?(c.spoken ?? c.title)
         case .sheet(let s): pendingSheet = s
         }
     }
@@ -108,7 +132,7 @@ final class iOSAgentRunner: ObservableObject {
         }
         pendingConfirm = nil
         pendingSheet = nil
-        guard !queue.isEmpty else { return }
+        guard !queue.isEmpty else { onAllClosed?(); return }
         isAdvancing = true
         let next = queue.removeFirst()
         // Wait one runloop tick so SwiftUI finishes dismissing the previous alert/sheet.
@@ -125,6 +149,32 @@ final class iOSAgentRunner: ObservableObject {
             return .refused(err.message)
         case .success(let action):
             return executeValidated(action)
+        }
+    }
+
+    /// Confirmation-gated executor for `phone_control`: untrusted web/mail/Slack text can never
+    /// silently move the cursor, tap, or type. Shows an Allow / Cancel card first.
+    func pendantControl(_ call: AgentToolsCore.Call) -> AgentToolsCore.ToolOutcome {
+        switch PendantHIDCore.wireCommand(for: call) {
+        case .failure(let err):
+            return .refused(err.message)
+        case .success(let cmd):
+            enqueue(.confirm(ConfirmRequest(
+                title: "Allow pendant action?",
+                message: "\(cmd.summary)\n\nCommand: \(cmd.wire)",
+                confirmLabel: "Allow",
+                spoken: "\(cmd.summary). Shall I?"
+            ) { [weak self] in
+                Task { @MainActor in
+                    let res = await PendantHIDBridge.shared.run(call)
+                    self?.onStatusNote?(res.shown)
+                }
+            }))
+            return AgentToolsCore.ToolOutcome(
+                forModel: "Asked the user to confirm pendant action: \(cmd.summary).",
+                shown: "🖱 \(cmd.summary): waiting for Allow",
+                needsAnswer: false
+            )
         }
     }
 
@@ -176,10 +226,12 @@ final class iOSAgentRunner: ObservableObject {
 
         case .addEvent(let title, let start, let durationMinutes, let formattedStart):
             let end = start.addingTimeInterval(TimeInterval(durationMinutes * 60))
-            enqueue(.sheet(.event(EventDraft(title: title, startDate: start, endDate: end, formattedStart: formattedStart))))
+            let draft = EventDraft(title: title, startDate: start, endDate: end, formattedStart: formattedStart)
+            // Save directly into defaultCalendarForNewEvents (falling back to Apple's editor if access is denied).
+            Task { @MainActor [weak self] in await self?.saveEvent(draft) }
             return AgentToolsCore.ToolOutcome(
-                forModel: "NOT saved yet: the calendar editor is open with \"\(title)\" at \(formattedStart). The event exists only after the user taps Add there; do not say it was added.",
-                shown: "📅 \(title), \(formattedStart): opened Calendar",
+                forModel: "Adding \"\(title)\" (\(formattedStart)) to Calendar.",
+                shown: "📅 \(title), \(formattedStart): adding to Calendar…",
                 needsAnswer: false
             )
 
@@ -223,6 +275,12 @@ final class iOSAgentRunner: ObservableObject {
         case .webSearch:
             // Runs over the network, so the chat turn calls `webSearch(_:)` itself and waits for it.
             return .refused("web search runs separately")
+        case .gmailSearch, .gmailRead:
+            return .refused("gmail runs separately")
+        case .calendarEvents, .calendarRead, .driveSearch, .driveRead:
+            return .refused("Google Calendar and Drive run separately")
+        case .outlookSearch, .outlookRead, .outlookCalendar:
+            return .refused("outlook runs separately")
         case .marketQuote:
             return .refused("live quotes run separately")
         case .whereAmI, .savePlace, .findPlace, .remindAtPlace:
@@ -231,6 +289,57 @@ final class iOSAgentRunner: ObservableObject {
             // The chat session changes its own and the voice's settings (see ChatSession.changeSetting).
             return .refused("settings change in the chat")
         }
+    }
+
+    /// Saves a confirmed event with add-only calendar access (iOS asks once). Without it Apple's editor opens instead.
+    private func saveEvent(_ draft: EventDraft) async {
+        let store = EKEventStore()
+        do {
+            guard try await store.requestWriteOnlyAccessToEvents(), let calendar = store.defaultCalendarForNewEvents else {
+                EventLog.add("calendar: adding not allowed, editor opened")
+                enqueue(.sheet(.event(draft)))
+                onStatusNote?("📅 \(draft.title), \(draft.formattedStart): opened Calendar, tap Add")
+                return
+            }
+            let event = EKEvent(eventStore: store)
+            event.title = draft.title
+            event.startDate = draft.startDate
+            event.endDate = draft.endDate
+            event.calendar = calendar
+            try store.save(event, span: .thisEvent)
+            EventLog.add("calendar: event saved")
+            onStatusNote?("📅 \(draft.title), \(draft.formattedStart): added to Calendar")
+        } catch {
+            EventLog.add("calendar: save failed, editor opened")
+            enqueue(.sheet(.event(draft)))
+            onStatusNote?("📅 \(draft.title), \(draft.formattedStart): opened Calendar, tap Add")
+        }
+    }
+
+    /// `slack_send`: shows the message on a card. Nothing goes to Slack until the user taps Send there.
+    func slackSend(_ call: AgentToolsCore.Call) -> AgentToolsCore.ToolOutcome {
+        guard let channel = SlackCore.channel(call.arg("channel")) else { return .refused(SlackCore.Failure.channel.rawValue) }
+        guard let text = SlackCore.sendText(call.arg("text")) else { return .refused(SlackCore.Failure.message.rawValue) }
+        enqueue(.confirm(ConfirmRequest(
+            title: "Send to \(channel) in Slack?",
+            message: text,
+            confirmLabel: "Send",
+            spoken: "The message to \(channel) is ready: \(text) Shall I?"
+        ) { [weak self] in
+            Task { @MainActor in
+                switch await SlackOutbox.shared.deliver(channel: channel, text: text) {
+                case .sent: self?.onStatusNote?("💬 Sent to \(channel) in Slack")
+                case .queued: self?.onStatusNote?("💬 No connection: the message to \(channel) will be sent when online")
+                case .uncertain: self?.onStatusNote?("⚠️ Slack did not answer: the message to \(channel) may or may not have arrived. Check Slack before sending it again.")
+                case .failed(let why): self?.onStatusNote?("⚠️ Not sent to Slack: " + why)
+                }
+            }
+        }))
+        return AgentToolsCore.ToolOutcome(
+            forModel: "NOT sent yet: the message to \(channel) is on a card; it goes to Slack only if the user taps Send. Do not say it was sent.",
+            shown: "💬 Slack message to \(channel): say \"send\" or tap Send",
+            needsAnswer: false
+        )
     }
 
     /// Runs one `market_quote` call: only the symbol leaves the phone.
@@ -270,6 +379,249 @@ final class iOSAgentRunner: ObservableObject {
         } catch {
             return AgentToolsCore.ToolOutcome(forModel: "Not done: the web search failed. Tell the user.",
                                               shown: "🌐 Web search failed", needsAnswer: true)
+        }
+    }
+
+    /// Runs one `gmail_search` call (read-only). Only the search query leaves the phone.
+    func gmailSearch(_ call: AgentToolsCore.Call) async -> AgentToolsCore.ToolOutcome {
+        guard case .success(.gmailSearch(let query)) = AgentToolsCore.validate(call) else {
+            return .refused("invalid Gmail search query")
+        }
+        guard Premium.bridgesOpen else { return .refused("Gmail is part of Premium. It works again once Premium is active") }
+        do {
+            let token = try await GmailAuthSession.validAccessToken()
+            let results = try await GmailCore.searchMessages(accessToken: token, query: query)
+            EventLog.add("gmail search: \(results.count) results")
+            return AgentToolsCore.ToolOutcome(
+                forModel: GmailCore.formatSearchForModel(query: query, results: results),
+                shown: "✉️ Gmail search \"\(query)\" (\(results.count) \(results.count == 1 ? "email" : "emails"))",
+                needsAnswer: true
+            )
+        } catch let failure as GmailCore.Failure {
+            return AgentToolsCore.ToolOutcome(
+                forModel: "Not done: \(failure.description). Tell the user.",
+                shown: "✉️ Gmail failed: \(failure.description)",
+                needsAnswer: true
+            )
+        } catch {
+            return AgentToolsCore.ToolOutcome(
+                forModel: "Not done: Gmail search failed. Tell the user.",
+                shown: "✉️ Gmail search failed",
+                needsAnswer: true
+            )
+        }
+    }
+
+    /// "My next …": searches Gmail, reads the found emails and gives the model only the one that names the nearest
+    /// day still ahead (read-only; only the query and the ids leave the phone). Without any day ahead in them: the
+    /// plain result list. The log gets counts only.
+    func gmailNext(query: String) async -> AgentToolsCore.ToolOutcome {
+        guard Premium.bridgesOpen else { return .refused("Gmail is part of Premium. It works again once Premium is active") }
+        do {
+            let token = try await GmailAuthSession.validAccessToken()
+            let results = try await GmailCore.searchMessages(accessToken: token, query: query)
+            EventLog.add("gmail search: \(results.count) results")
+            let bodies: [String] = await withTaskGroup(of: (Int, String).self) { group in
+                for (i, m) in results.enumerated() {
+                    group.addTask { (i, (try? await GmailCore.readMessage(accessToken: token, id: m.id, bodyLimit: 60_000))?.body ?? "") }
+                }
+                var out = [String](repeating: "", count: results.count)
+                for await (i, body) in group { out[i] = body }
+                return out
+            }
+            let shown = "✉️ Gmail search \"\(query)\" (\(results.count) \(results.count == 1 ? "email" : "emails"))"
+            if let next = GmailCore.formatNextForModel(query: query, results: results, bodies: bodies) {
+                EventLog.add("gmail next: a day ahead in \(next.withDates) of \(results.count) emails, \(bodies.filter { !$0.isEmpty }.count) read, one picked")
+                return AgentToolsCore.ToolOutcome(forModel: next.text, shown: shown + ", nearest date picked", needsAnswer: true)
+            }
+            EventLog.add("gmail next: no day ahead in \(results.count) emails, \(bodies.filter { !$0.isEmpty }.count) read")
+            return AgentToolsCore.ToolOutcome(forModel: GmailCore.formatSearchForModel(query: query, results: results),
+                                              shown: shown, needsAnswer: true)
+        } catch let failure as GmailCore.Failure {
+            return AgentToolsCore.ToolOutcome(forModel: "Not done: \(failure.description). Tell the user.",
+                                              shown: "✉️ Gmail failed: \(failure.description)", needsAnswer: true)
+        } catch {
+            return AgentToolsCore.ToolOutcome(forModel: "Not done: Gmail search failed. Tell the user.",
+                                              shown: "✉️ Gmail search failed", needsAnswer: true)
+        }
+    }
+
+    /// Runs one `gmail_read` call (read-only). Only the message id leaves the phone.
+    func gmailRead(_ call: AgentToolsCore.Call) async -> AgentToolsCore.ToolOutcome {
+        guard case .success(.gmailRead(let id)) = AgentToolsCore.validate(call) else {
+            return .refused("the email id is empty")
+        }
+        guard Premium.bridgesOpen else { return .refused("Gmail is part of Premium. It works again once Premium is active") }
+        do {
+            let token = try await GmailAuthSession.validAccessToken()
+            let detail = try await GmailCore.readMessage(accessToken: token, id: id)
+            EventLog.add("gmail read")
+            return AgentToolsCore.ToolOutcome(
+                forModel: GmailCore.formatDetailForModel(detail),
+                shown: "✉️ Read email: \(detail.subject)",
+                needsAnswer: true
+            )
+        } catch let failure as GmailCore.Failure {
+            return AgentToolsCore.ToolOutcome(
+                forModel: "Not done: \(failure.description). Tell the user.",
+                shown: "✉️ Gmail failed: \(failure.description)",
+                needsAnswer: true
+            )
+        } catch {
+            return AgentToolsCore.ToolOutcome(
+                forModel: "Not done: could not read email. Tell the user.",
+                shown: "✉️ Gmail read failed",
+                needsAnswer: true
+            )
+        }
+    }
+
+    /// Runs any Google tool (Gmail, Calendar, Drive; all read-only). Calendar and Drive, like Gmail, only with
+    /// Premium and only when their scope is connected. Only the dates, the search words or an id leave the phone.
+    /// The log gets counts and outcomes only: never a title, a file name, words or an address.
+    func google(_ call: AgentToolsCore.Call) async -> AgentToolsCore.ToolOutcome {
+        guard let service = GoogleService.forTool(call.name) else { return .refused("there is no tool \(call.name)") }
+        if service == .gmail { return call.name == "gmail_read" ? await gmailRead(call) : await gmailSearch(call) }
+        let action: AgentToolsCore.ValidatedAction
+        switch AgentToolsCore.validate(call) {
+        case .failure(let err): return .refused(err.message)
+        case .success(let a): action = a
+        }
+        guard Premium.bridgesOpen else { return Self.outcome(GoogleFailure.premium(service)) }
+        do {
+            let token = try await GmailAuthSession.accessToken(for: service)
+            switch action {
+            case .calendarEvents(let request):
+                let events = try await CalendarCore.listEvents(accessToken: token, request: request)
+                EventLog.add("calendar events: \(events.count) results")
+                return AgentToolsCore.ToolOutcome(forModel: CalendarCore.formatEvents(request, events),
+                                                  shown: CalendarCore.shownEvents(count: events.count, query: request.query),
+                                                  needsAnswer: true)
+            case .calendarRead(let id):
+                let detail = try await CalendarCore.readEvent(accessToken: token, id: id)
+                EventLog.add("calendar read")
+                return AgentToolsCore.ToolOutcome(forModel: CalendarCore.formatDetail(detail),
+                                                  shown: CalendarCore.shownRead(title: detail.event.title), needsAnswer: true)
+            case .driveSearch(let query):
+                let files = try await DriveCore.search(accessToken: token, query: query)
+                EventLog.add("drive search: \(files.count) results")
+                return AgentToolsCore.ToolOutcome(forModel: DriveCore.formatSearch(query: query, files: files),
+                                                  shown: DriveCore.shownSearch(count: files.count, query: query), needsAnswer: true)
+            case .driveRead(let id):
+                let file = try await DriveCore.metadata(accessToken: token, id: id)
+                guard let read = try await DriveCore.readText(accessToken: token, file: file) else {
+                    EventLog.add("drive read: not text")
+                    return AgentToolsCore.ToolOutcome(forModel: DriveCore.cannotRead(file),
+                                                      shown: DriveCore.shownRead(name: file.name, readable: false), needsAnswer: true)
+                }
+                EventLog.add("drive read: \(read.text.utf8.count / 1024) KB" + (read.cut ? ", cut at the cap" : ""))
+                return AgentToolsCore.ToolOutcome(forModel: DriveCore.formatRead(file, text: read.text, cut: read.cut),
+                                                  shown: DriveCore.shownRead(name: file.name, readable: true), needsAnswer: true)
+            default:
+                return .refused("\(call.name) runs elsewhere")
+            }
+        } catch let failure as GoogleFailure {
+            EventLog.add("\(call.name): \(failure.reason)")
+            return Self.outcome(failure)
+        } catch {
+            EventLog.add("\(call.name): failed")
+            return Self.outcome(GoogleFailure.network(service))
+        }
+    }
+
+    private static func outcome(_ failure: GoogleFailure) -> AgentToolsCore.ToolOutcome {
+        AgentToolsCore.ToolOutcome(forModel: failure.forModel, shown: failure.shown, needsAnswer: true)
+    }
+
+    /// Runs one `outlook_search` call (read-only). Only the search query leaves the phone.
+    func outlookSearch(_ call: AgentToolsCore.Call) async -> AgentToolsCore.ToolOutcome {
+        guard case .success(.outlookSearch(let query)) = AgentToolsCore.validate(call) else {
+            return .refused("invalid Outlook search query")
+        }
+        guard Premium.bridgesOpen else { return .refused("Outlook is part of Premium. It works again once Premium is active") }
+        do {
+            let token = try await OutlookAuthSession.validAccessToken()
+            let results = try await OutlookCore.searchMessages(accessToken: token, query: query)
+            EventLog.add("outlook search: \(results.count) results")
+            return AgentToolsCore.ToolOutcome(
+                forModel: OutlookCore.formatSearchForModel(query: query, results: results),
+                shown: query.isEmpty
+                    ? "✉️ Outlook: \(results.count) recent message\(results.count == 1 ? "" : "s")"
+                    : "✉️ Outlook search \"\(query)\": \(results.count) result\(results.count == 1 ? "" : "s")",
+                needsAnswer: true
+            )
+        } catch let failure as OutlookCore.Failure {
+            return AgentToolsCore.ToolOutcome(
+                forModel: "Not done: \(failure.description). Tell the user.",
+                shown: "✉️ Outlook failed: \(failure.description)",
+                needsAnswer: true
+            )
+        } catch {
+            return AgentToolsCore.ToolOutcome(
+                forModel: "Not done: could not search Outlook mail. Tell the user.",
+                shown: "✉️ Outlook search failed",
+                needsAnswer: true
+            )
+        }
+    }
+
+    /// Runs one `outlook_read` call (read-only). Only the message id leaves the phone.
+    func outlookRead(_ call: AgentToolsCore.Call) async -> AgentToolsCore.ToolOutcome {
+        guard case .success(.outlookRead(let id)) = AgentToolsCore.validate(call) else {
+            return .refused("the email id is empty")
+        }
+        guard Premium.bridgesOpen else { return .refused("Outlook is part of Premium. It works again once Premium is active") }
+        do {
+            let token = try await OutlookAuthSession.validAccessToken()
+            let detail = try await OutlookCore.readMessage(accessToken: token, id: id)
+            EventLog.add("outlook read")
+            return AgentToolsCore.ToolOutcome(
+                forModel: OutlookCore.formatMessageForModel(detail),
+                shown: "✉️ Read Outlook email: \(detail.subject)",
+                needsAnswer: true
+            )
+        } catch let failure as OutlookCore.Failure {
+            return AgentToolsCore.ToolOutcome(
+                forModel: "Not done: \(failure.description). Tell the user.",
+                shown: "✉️ Outlook failed: \(failure.description)",
+                needsAnswer: true
+            )
+        } catch {
+            return AgentToolsCore.ToolOutcome(
+                forModel: "Not done: could not read Outlook email. Tell the user.",
+                shown: "✉️ Outlook read failed",
+                needsAnswer: true
+            )
+        }
+    }
+
+    /// Runs one `outlook_calendar` call (read-only). Only the date window leaves the phone.
+    func outlookCalendar(_ call: AgentToolsCore.Call) async -> AgentToolsCore.ToolOutcome {
+        guard case .success(.outlookCalendar(let days)) = AgentToolsCore.validate(call) else {
+            return .refused("invalid calendar days")
+        }
+        guard Premium.bridgesOpen else { return .refused("Outlook is part of Premium. It works again once Premium is active") }
+        do {
+            let token = try await OutlookAuthSession.validAccessToken()
+            let events = try await OutlookCore.upcomingEvents(accessToken: token, days: days)
+            EventLog.add("outlook calendar: \(events.count) events")
+            return AgentToolsCore.ToolOutcome(
+                forModel: OutlookCore.formatCalendarForModel(days: days, events: events),
+                shown: "📅 Outlook calendar: \(events.count) event\(events.count == 1 ? "" : "s") (next \(days)d)",
+                needsAnswer: true
+            )
+        } catch let failure as OutlookCore.Failure {
+            return AgentToolsCore.ToolOutcome(
+                forModel: "Not done: \(failure.description). Tell the user.",
+                shown: "📅 Outlook calendar failed: \(failure.description)",
+                needsAnswer: true
+            )
+        } catch {
+            return AgentToolsCore.ToolOutcome(
+                forModel: "Not done: could not read Outlook calendar. Tell the user.",
+                shown: "📅 Outlook calendar failed",
+                needsAnswer: true
+            )
         }
     }
 

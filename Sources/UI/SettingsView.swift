@@ -19,6 +19,11 @@ struct SettingsView: View {
     let onOpenModels: () -> Void
     var onOpenModelList: () -> Void = {}
     let onOpenWebSearch: () -> Void
+    let onOpenSlack: () -> Void
+    var onOpenPendant: () -> Void = {}
+    /// Opens a Google service's sheet (Gmail, Google Calendar, Google Drive; all read-only, one Google connection).
+    let onOpenGoogle: (GoogleService) -> Void
+    let onOpenOutlook: () -> Void
     let onOpenLocalAPI: () -> Void
     let onOpenPersonalStart: () -> Void
     let onOpenCheck: () -> Void
@@ -42,7 +47,9 @@ struct SettingsView: View {
         if let c = CaramelVoice.choices.first(where: { $0.id == voice.voiceIdentifier }) { return c.title }
         guard let id = voice.voiceIdentifier,
               let match = voice.voiceChoices.first(where: { $0.identifier == id }) else {
-            return "Automatic"
+            // What Automatic speaks with right now, so the row never says one thing while another voice is heard.
+            if voice.caramel.ready { return "Automatic (Caramel)" }
+            return CaramelVoice.installed ? "Automatic (system voice, Caramel not loaded)" : "Automatic (system voice)"
         }
         return match.name
     }
@@ -180,6 +187,64 @@ struct SettingsView: View {
                             .opacity(busy ? 0.5 : 1)
 
                             rowDivider
+                            actionRow(
+                                icon: "computermouse",
+                                title: "Pendant Remote",
+                                subtitle: "Offline Bluetooth HID phone control",
+                                badge: chat.pendantOn ? "On" : "Off",
+                                badgeColor: chat.pendantOn ? Color.green : TFTheme.textMuted
+                            ) {
+                                dismiss()
+                                onOpenPendant()
+                            }
+                            .disabled(busy)
+                            .opacity(busy ? 0.5 : 1)
+                            rowDivider
+                            actionRow(
+                                icon: "number",
+                                title: "Slack",
+                                subtitle: "Find messages; send after your tap",
+                                badge: chat.slackOn && premium.bridgesOpen ? "On" : premium.bridgesOpen ? "Off" : "Premium",
+                                badgeColor: chat.slackOn && premium.bridgesOpen ? Color.green : TFTheme.textMuted
+                            ) {
+                                dismiss()
+                                onOpenSlack()
+                            }
+                            .disabled(busy)
+                            .opacity(busy ? 0.5 : 1)
+
+                            ForEach(GoogleService.allCases) { service in
+                                let on = chat.googleOn(service)
+                                rowDivider
+                                actionRow(
+                                    icon: Self.googleIcon(service),
+                                    title: "\(service.title) (read-only)",
+                                    subtitle: on ? (chat.googleEmail ?? "Connected") : Self.googleSubtitle(service),
+                                    badge: on && premium.bridgesOpen ? "On" : premium.bridgesOpen || on ? "Off" : "Premium",
+                                    badgeColor: on && premium.bridgesOpen ? Color.green : TFTheme.textMuted
+                                ) {
+                                    dismiss()
+                                    onOpenGoogle(service)
+                                }
+                                .disabled(busy)
+                                .opacity(busy ? 0.5 : 1)
+                            }
+
+                            rowDivider
+                            actionRow(
+                                icon: "envelope.badge",
+                                title: "Outlook (read-only)",
+                                subtitle: chat.outlookOn ? (chat.outlookEmail ?? "Connected") : "Search Outlook mail and read upcoming calendar events",
+                                badge: chat.outlookOn && premium.bridgesOpen ? "On" : premium.bridgesOpen || chat.outlookOn ? "Off" : "Premium",
+                                badgeColor: chat.outlookOn && premium.bridgesOpen ? Color.green : TFTheme.textMuted
+                            ) {
+                                dismiss()
+                                onOpenOutlook()
+                            }
+                            .disabled(busy)
+                            .opacity(busy ? 0.5 : 1)
+
+                            rowDivider
                             toggleRow(
                                 icon: "play.rectangle",
                                 title: "Canvas",
@@ -232,7 +297,7 @@ struct SettingsView: View {
                                     Button {
                                         voice.voiceIdentifier = nil
                                     } label: {
-                                        Label("Automatic", systemImage: voice.voiceIdentifier == nil ? "checkmark" : "")
+                                        Label("Automatic", systemImage: selectedVoiceLabel.hasPrefix("Automatic") ? "checkmark" : "")
                                     }
                                     if CaramelVoice.installed {
                                         ForEach(CaramelVoice.choices, id: \.id) { c in
@@ -564,6 +629,22 @@ struct SettingsView: View {
         }
         .padding(.horizontal, 14)
         .padding(.vertical, 12)
+    }
+
+    static func googleIcon(_ service: GoogleService) -> String {
+        switch service {
+        case .gmail: return "envelope"
+        case .calendar: return "calendar"
+        case .drive: return "doc.text"
+        }
+    }
+
+    static func googleSubtitle(_ service: GoogleService) -> String {
+        switch service {
+        case .gmail: return "Search and read your Gmail inbox on demand"
+        case .calendar: return "Look up your Google Calendar events on demand"
+        case .drive: return "Find and read your Google Drive documents on demand"
+        }
     }
 
     private func actionRow(

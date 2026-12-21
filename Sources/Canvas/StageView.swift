@@ -75,7 +75,7 @@ struct StageColorDots: View {
     }
 }
 
-/// The code window on top of the face ("have toggle for the text on top"); on by default.
+/// The code window on top of the face (a tester: "have toggle for the text on top"); on by default.
 enum StageCode {
     static let key = "tf.stage.showCode"
 }

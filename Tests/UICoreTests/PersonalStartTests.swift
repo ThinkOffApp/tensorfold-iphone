@@ -66,4 +66,16 @@ final class PersonalStartTests: XCTestCase {
             XCTAssertFalse(s.contains("\u{2014}"))
         }
     }
+
+    func testAgentNameAndStoredLines() {
+        let p = PersonalStart(name: "Ana", work: "iOS apps", help: ["Coding"], style: "Short", language: "Finnish", agent: " Ada. ")
+        XCTAssertEqual(p.systemLine, "Your name is Ada. The user is Ana, who works on iOS apps; they want help with coding. Answer in Finnish and keep answers short.")
+        XCTAssertEqual(PersonalStart(agent: "Ada").systemLine, "Your name is Ada.")
+        XCTAssertEqual(PersonalStart(agent: "Ada").summary, "Assistant: Ada")
+        XCTAssertEqual(PersonalStart.cleanAgent(String(repeating: "m", count: 50)).count, 30)
+        XCTAssertEqual(p.stored.map(\.label), ["Your name", "Assistant's name", "You work on", "Help with", "Answers", "Answer in"])
+        XCTAssertEqual(p.stored.map(\.value), ["Ana", "Ada.", "iOS apps", "Coding", "Short", "Finnish"])
+        XCTAssertTrue(PersonalStart().stored.isEmpty)
+        XCTAssertEqual(PersonalStart(name: "Ana").stored.count, 1)
+    }
 }

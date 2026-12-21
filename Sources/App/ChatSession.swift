@@ -70,6 +70,24 @@ final class ChatSession: ObservableObject {
     /// without it, Fast mode unchanged); nil when it is current or the update was dismissed.
     @Published private(set) var draftHeadUpdateBytes: Int64?
     private var draftHeadDismissed = false
+    /// The tool calls already run since the user's last message (name and arguments). A model that calls the same one
+    /// again after seeing its result (Qwen4 on the Duo did, 20 Dec 2026, and the second result filled the context) is
+    /// told to answer instead.
+    private var chainCalls: [String] = []
+    /// The user's last message asks for their Gmail, Slack, calendar or Drive: until a tool has run for it, nothing
+    /// the model writes is shown or spoken.
+    private var turnNeedsTool = false
+    /// The tool this message's request needs, named to the model (AgentToolsCore.serviceTool).
+    private var askedTool: String?
+    /// The user's own words for this turn (preserved across depth > 0 nudges).
+    private var askedPrompt: String = ""
+    /// The app already ran the tool this message asked for: the reply is the answer, not held.
+    private var appRanTool = false
+    /// The voice was told this turn started when the question was sent (before the app's own search).
+    private var turnStartAnnounced = false
+    /// The app's own Gmail search is running (no model turn yet); Stop ends it.
+    private var appSearching = false
+    private var appSearchID = 0
     func dismissDraftHeadUpdate() { draftHeadDismissed = true; draftHeadUpdateBytes = nil }
     /// The update finished: load again so the engine takes the draft head.
     func draftHeadMayHaveArrived() {
@@ -82,6 +100,54 @@ final class ChatSession: ObservableObject {
     }
     @Published var agentToolsEnabled = AgentToolsCore.isEnabled
     @Published var webSearchOn = WebSearchKey.isSet
+    @Published var slackOn = SlackVault.read() != nil
+    @Published var pendantOn = PendantHIDBridge.isAvailable
+    private var slackTurn = UUID()
+
+    func updatePendant() {
+        let on = PendantHIDBridge.isAvailable
+        guard on != pendantOn else { return }
+        pendantOn = on
+        if agentToolsEnabled && (phase == .ready || phase.isFailure) {
+            if phase == .ready { markFreshStart(on ? "Pendant connected." : "Pendant disconnected.") }
+            reload()
+        }
+    }
+
+    func updateSlack() {
+        let on = SlackVault.read() != nil
+        guard on != slackOn else { return }
+        slackOn = on
+        slackTurn = UUID()
+        SlackConnection.shared.clearSearch()
+        if agentToolsEnabled && (phase == .ready || phase.isFailure) {
+            if phase == .ready { markFreshStart(on ? "Slack connected." : "Slack disconnected.") }
+            reload()
+        }
+    }
+
+    /// The one Google connection (read-only): each service is on when its scope is granted.
+    @Published var gmailOn = GmailKeychain.has(.gmail)
+    @Published var calendarOn = GmailKeychain.has(.calendar)
+    @Published var driveOn = GmailKeychain.has(.drive)
+    @Published var googleEmail = GmailKeychain.email
+    @Published var outlookOn = OutlookKeychain.isConnected
+    @Published var outlookEmail = OutlookKeychain.email
+
+    func googleOn(_ service: GoogleService) -> Bool {
+        switch service {
+        case .gmail: return gmailOn
+        case .calendar: return calendarOn
+        case .drive: return driveOn
+        }
+    }
+
+    private func readGoogle() {
+        gmailOn = GmailKeychain.has(.gmail)
+        calendarOn = GmailKeychain.has(.calendar)
+        driveOn = GmailKeychain.has(.drive)
+        googleEmail = GmailKeychain.isConnected ? GmailKeychain.email : nil
+    }
     /// Canvas: answers come as one HTML page, which opens in CanvasView (offline). Off by default.
     @Published private(set) var canvasMode = ChatSession.savedCanvas() || ChatSession.canvasTest
     /// The page to show now (set when a Canvas answer ends, or by "Open Canvas" on a reply).
@@ -104,6 +170,7 @@ final class ChatSession: ObservableObject {
     private var turnCanvas = false
     /// Said by voice when a page answer ends, since the page itself is not read aloud.
     nonisolated static let pageReadyLine = "Your page is ready."
+    nonisolated static let sceneReadyLine = "Your 3D scene is ready."
     /// A photo and a document are not sent together: attaching one drops the other.
     @Published var attachedImage: UIImage? = nil {
         didSet { if attachedImage != nil { attachedDocument = nil } }
@@ -137,7 +204,11 @@ final class ChatSession: ObservableObject {
     @Published private(set) var savedChats: [ChatArchive.Summary] = []
     let archive = ChatArchive.standard()
     /// The open chat's ID in the archive; nil until its first save.
-    private var chatID: String?
+    private var chatID: String? {
+        didSet {
+            if oldValue != chatID { slackTurn = UUID(); SlackConnection.shared.clearSearch() }
+        }
+    }
     /// The chat so far as text, put in front of the next message when the model starts without it in memory
     /// (a reopened chat, a relaunch, a model reload). See `ChatArchive.recap`.
     private var pendingRecap: String?
@@ -159,10 +230,13 @@ final class ChatSession: ObservableObject {
     @Published var checking = false
 
     let agentRunner = iOSAgentRunner()
+    /// What a tool did after the user's yes or no (sent, saved, cancelled), for the voice to say; set by VoiceChat.
+    var onToolNote: ((String) -> Void)?
 
     private let queue = DispatchQueue(label: "tensorfold.engine.serial", qos: .userInitiated)
     private nonisolated(unsafe) var engine: TensorFoldEngine?
     private var loadedModelDir: URL?
+    var loadedModelLabel: String { loadedModelDir?.lastPathComponent ?? "" }
     private var stopFlag: StopFlag?
     private var turnStartedAt = Date.distantPast
 
@@ -214,8 +288,30 @@ final class ChatSession: ObservableObject {
         self.cacheMB = EngineMemory.effectiveCacheMB(for: initial)
         let built = Bundle.main.executablePath.flatMap { try? FileManager.default.attributesOfItem(atPath: $0)[.modificationDate] as? Date }
         EventLog.add("app start, built \(built?.ISO8601Format() ?? "?"), model \(initial.rawValue)")
+        SlackOutbox.shared.onNote = { [weak self] note in self?.agentRunner.onStatusNote?(note) }
+        PendantHIDBridge.shared.onAvailabilityChanged = { [weak self] on in
+            guard let self, self.agentToolsEnabled else { return }
+            if self.phase == .ready || self.phase.isFailure {
+                if self.phase == .ready { self.markFreshStart(on ? "Pendant connected." : "Pendant disconnected.") }
+                self.reload()
+            } else if self.phase == .loading {
+                // Connected while initial model load was in flight; re-open once load finishes so system prompt gets phone_control.
+                Task { @MainActor [weak self] in
+                    for _ in 0..<40 {
+                        try? await Task.sleep(nanoseconds: 250_000_000)
+                        guard let self else { return }
+                        if self.phase == .ready {
+                            self.reload()
+                            return
+                        }
+                    }
+                }
+            }
+        }
+        PendantHIDBridge.shared.startIfEnabled()
         self.agentRunner.onStatusNote = { [weak self] note in
             self?.messages.append(ChatMessage(role: .note, text: note))
+            self?.onToolNote?(note)
             // What happened after a tool call (Saved / Not saved / Cancelled) reaches the model with the next message,
             // so it does not tell the user an event was added when it was not.
             self?.pendingStatus.append(note)
@@ -281,6 +377,7 @@ final class ChatSession: ObservableObject {
     /// Clears the screen for a new chat; the old one stays in the archive.
     private func startFreshChat() {
         saveChat()
+        canvasPage = nil   // the page belonged to the chat that is closing
         messages = []
         chatID = nil
         pendingRecap = nil
@@ -292,6 +389,7 @@ final class ChatSession: ObservableObject {
     func openChat(_ id: String) {
         guard phase == .ready, let eng = engine, id != chatID, let saved = archive.load(id) else { return }
         saveChat()
+        canvasPage = nil
         chatID = id
         archive.currentID = id
         messages = saved.messages.map(Self.chatMessage)
@@ -456,6 +554,82 @@ final class ChatSession: ObservableObject {
             reload()
         }
         return true
+    }
+
+    /// Connects one Google service (read-only PKCE OAuth, its scope added to the connected account).
+    /// Returns an error string on failure, nil on success.
+    func connectGoogle(_ service: GoogleService, clientId: String) async -> String? {
+        await connectGoogle([service], clientId: clientId)
+    }
+
+    /// One Google sign-in for several services. Returns what went wrong, or what Google's page left unticked.
+    func connectGoogle(_ services: [GoogleService], clientId: String) async -> String? {
+        guard phase != .generating, phase != .loading else {
+            return "Try again when the model is not answering."
+        }
+        do {
+            _ = try await GmailAuthSession.shared.connect(clientId: clientId, services: services)
+            let before = GoogleService.allCases.map(googleOn)
+            readGoogle()
+            let got = services.filter(googleOn), missed = services.filter { !googleOn($0) }
+            EventLog.add("\(got.map(\.rawValue).joined(separator: ", ")) connected (read-only)")
+            if before != GoogleService.allCases.map(googleOn) && agentToolsEnabled && (phase == .ready || phase.isFailure) {
+                if phase == .ready { markFreshStart("\(GoogleScopes.names(got)) (read-only) connected.") }
+                reload()
+            }
+            if !missed.isEmpty { return GmailCore.Failure.notGranted(GoogleScopes.names(missed)).description }
+            return nil
+        } catch let f as GmailCore.Failure {
+            return f.description
+        } catch {
+            return error.localizedDescription
+        }
+    }
+
+    /// Ends the whole Google connection: Gmail, Calendar and Drive (Google cannot take back one scope alone).
+    func disconnectGoogle() async {
+        await GmailAuthSession.shared.disconnect()
+        let changed = gmailOn || calendarOn || driveOn
+        readGoogle()
+        EventLog.add("google disconnected")
+        if changed && agentToolsEnabled && (phase == .ready || phase.isFailure) {
+            if phase == .ready { markFreshStart("Google disconnected.") }
+            reload()
+        }
+    }
+
+    func connectOutlook(clientId: String) async -> String? {
+        guard phase != .generating, phase != .loading else {
+            return "Try again when the model is not answering."
+        }
+        do {
+            let email = try await OutlookAuthSession.shared.connect(clientId: clientId)
+            let changed = !outlookOn
+            outlookOn = OutlookKeychain.isConnected
+            outlookEmail = email
+            EventLog.add("outlook connected (read-only)")
+            if changed && agentToolsEnabled && (phase == .ready || phase.isFailure) {
+                if phase == .ready { markFreshStart("Outlook (read-only) connected.") }
+                reload()
+            }
+            return nil
+        } catch let f as OutlookCore.Failure {
+            return f.description
+        } catch {
+            return error.localizedDescription
+        }
+    }
+
+    func disconnectOutlook() async {
+        await OutlookAuthSession.shared.disconnect()
+        let changed = outlookOn
+        outlookOn = false
+        outlookEmail = nil
+        EventLog.add("outlook disconnected")
+        if changed && agentToolsEnabled && (phase == .ready || phase.isFailure) {
+            if phase == .ready { markFreshStart("Outlook disconnected.") }
+            reload()
+        }
     }
 
     func setAgentToolsEnabled(_ on: Bool) {
@@ -737,6 +911,37 @@ final class ChatSession: ObservableObject {
         return true
     }
 
+    #if SENSORS_ENABLED
+    /// Group mode, shared work: one step of a job (a plan, a part, a review, a fix). The model starts clean for it, as
+    /// for a page, and is given back the chat afterwards; `maxTokens` replaces the page's reply room. The prompt shows
+    /// in the chat as `shown`.
+    @discardableResult
+    func sendWorkTurn(prompt: String, shown: String, maxTokens: Int, done: @escaping (String?) -> Void) -> Bool {
+        guard phase == .ready, let eng = engine else { return false }
+        roomPage = true
+        workTokens = maxTokens
+        runTurn(prompt: prompt, shownText: shown, hiddenUserTurn: false, depth: 0, room: { [weak self] reply in
+            self?.forgetPage(eng)
+            done(reply)
+        }, faceToFace: true)
+        return true
+    }
+
+    /// Group mode, shared work: the joined page opens in Canvas. With `mend` (the phone that joined it) it is first run
+    /// without a screen and mended like a drawn graph; `done` gets the page as it opened, for the other phones.
+    func openWorkPage(_ html: String, mend: Bool, done: @escaping (String) -> Void) {
+        let eng = engine
+        checkPage(html, tries: mend ? 0 : 2) { [weak self] in
+            guard let self else { return }
+            if mend, let eng { self.forgetPage(eng) }
+            done(self.canvasPage?.html ?? html)
+        }
+    }
+
+    /// The reply room of the next work turn.
+    private var workTokens: Int?
+    #endif
+
     private func forgetPage(_ eng: TensorFoldEngine) {
         pendingRecap = ChatArchive.recap(archivedMessages.filter { !$0.text.contains("```") && !$0.text.contains("\u{1F527}") }, maxTokens: 400)
         contextUsed = 0
@@ -792,9 +997,13 @@ final class ChatSession: ObservableObject {
 
     var prepareEnvironment: (@MainActor () async -> Void)?
     var environmentReading: (@MainActor () async -> String)?
-    /// Tools a face-to-face turn may run: reading prices and the web, and the notes (the demo of 16 Dec 2026).
+    /// Reads battery/memory/thermal/model status for this phone and paired phones (set in sensors builds only).
+    var phoneStatusReading: (@MainActor () async -> String)?
+    /// Tools a face-to-face turn may run: reading prices and the web, and the notes (a tester's demo, 16 Dec 2026).
     /// Nothing that sends, books or changes anything: other phones' voices reach these turns too.
-    static let faceToFaceTools: Set<String> = ["where_am_i", "market_quote", "web_search", "save_note", "search_notes"]
+    /// No Gmail, Google Calendar or Google Drive either: anyone in the room could ask the phone to read the owner's
+    /// mail, appointments or documents aloud.
+    static let faceToFaceTools: Set<String> = ["where_am_i", "phone_status", "market_quote", "web_search", "save_note", "search_notes"]
 
     @discardableResult
     func send(_ rawText: String) -> Bool {
@@ -817,6 +1026,87 @@ final class ChatSession: ObservableObject {
             return true
         }
         #endif
+        // "Open my calendar", "open chrome", "show me Slack": the app opens that app; no model turn.
+        if photo == nil, autochatPrompt() == nil, let target = AgentToolsCore.openApp(text), let url = URL(string: target.url) {
+            messages.append(ChatMessage(role: .user, text: text))
+            EventLog.add("open app: \(target.name)")
+            UIApplication.shared.open(url, options: [:]) { ok in
+                EventLog.add("open app: \(target.name) \(ok ? "opened" : "not opened")")
+                if !ok {
+                    if PendantHIDBridge.isAvailable {
+                        Task { @MainActor in
+                            let note = await PendantHIDBridge.shared.openViaSpotlight(target.name)
+                            self.messages.append(ChatMessage(role: .note, text: note))
+                            self.saveChat()
+                        }
+                    } else {
+                        let note = "\(target.name) could not be opened. Is it installed?"
+                        self.messages.append(ChatMessage(role: .note, text: note))
+                        self.onToolNote?(note)
+                    }
+                }
+            }
+            return true
+        }
+        // Any other "open <App>" while the ESP32 pendant is connected: launch via Spotlight over HID keyboard.
+        if photo == nil, agentToolsEnabled, PendantHIDBridge.isAvailable, autochatPrompt() == nil,
+           let appName = PendantHIDCore.directOpenAppName(for: text) {
+            messages.append(ChatMessage(role: .user, text: text))
+            EventLog.add("pendant open app: \(appName)")
+            Task { @MainActor in
+                let note = await PendantHIDBridge.shared.openViaSpotlight(appName)
+                self.messages.append(ChatMessage(role: .note, text: note))
+                self.saveChat()
+            }
+            return true
+        }
+        // Direct user voice/text commands ("scroll up", "move right", "click", "type …"): user explicitly spoke
+        // or typed the command directly, so execute immediately on the connected ESP32 pendant without an LLM turn
+        // or confirmation card, then re-open hands-free listening for the next command.
+        if photo == nil, agentToolsEnabled, PendantHIDBridge.isAvailable, autochatPrompt() == nil,
+           let call = PendantHIDCore.directCall(for: text) {
+            messages.append(ChatMessage(role: .user, text: text))
+            onTurnStart?()
+            EventLog.add("pendant direct: \(call.arg("action"))")
+            Task { @MainActor in
+                let outcome = await PendantHIDBridge.shared.run(call)
+                EventLog.add("pendant direct done: \(outcome.shown)")
+                self.messages.append(ChatMessage(role: .note, text: outcome.shown))
+                self.saveChat()
+                self.agentRunner.onAllClosed?()
+            }
+            return true
+        }
+        // A plain "search gmail for …": the app runs the search and the model reads the result. Left to itself the
+        // phone's model often answers from memory instead of calling the tool.
+        if photo == nil, agentToolsEnabled, gmailOn, autochatPrompt() == nil, let words = AgentToolsCore.gmailAsk(text) {
+            phase = .generating
+            status = "Searching Gmail…"
+            messages.append(ChatMessage(role: .user, text: text))
+            onTurnStart?()            // while the voice still knows this question was spoken
+            turnStartAnnounced = true
+            EventLog.add("the request names a Gmail search: the app runs it")
+            appSearchID += 1
+            let id = appSearchID
+            appSearching = true
+            turnStartedAt = Date()
+            Task { @MainActor in
+                let outcome = AgentToolsCore.wantsNearest(text, query: words)
+                    ? await self.agentRunner.gmailNext(query: words)
+                    : await self.agentRunner.google(AgentToolsCore.Call(name: "gmail_search", args: ["query": words]))
+                // Stop was tapped while the search ran: its result is dropped.
+                guard id == self.appSearchID, self.appSearching else { return }
+                self.appSearching = false
+                self.messages.append(ChatMessage(role: .note, text: outcome.shown))
+                self.phase = .ready
+                self.status = ""
+                self.appRanTool = true
+                self.runTurn(prompt: effectivePrompt + "\n\n[The app ran gmail_search for this request]\n" + outcome.forModel
+                                + "\n[If no email is listed, say that nothing was found. Never invent an email.]",
+                             shownText: "", hiddenUserTurn: false, depth: 0)
+            }
+            return true
+        }
         runTurn(prompt: effectivePrompt, image: photo, hiddenUserTurn: false, depth: 0)
         return true
     }
@@ -895,9 +1185,17 @@ final class ChatSession: ObservableObject {
                 }
             }
         }
+        var wordsOnly = ""
         if depth == 0 {
             // A document question is answered in words; a starter or remix may ask for one page (or none) once.
-            turnCanvas = hiddenUserTurn ? canvasMode : (shownText == nil ? (canvasNext ?? canvasMode) : false)
+            // The answer to the app's own Gmail search, or a request for Gmail, Calendar, Drive or Slack, is words, not a
+            // page: with Canvas on it came back as HTML (a tester and codexmb, 21 Dec 2026).
+            let serviceTurn = appRanTool || (!hiddenUserTurn && agentToolsEnabled
+                && AgentToolsCore.serviceTool(question, gmail: gmailOn, calendar: calendarOn, drive: driveOn, slack: slackOn) != nil)
+            // A model told the page rules earlier in this chat can still write a page: say this one is words.
+            if serviceTurn && canvasMode { wordsOnly = "\n(Answer this one in words, without a code block or a page.)" }
+            turnCanvas = serviceTurn ? false
+                : (hiddenUserTurn ? canvasMode : (shownText == nil ? (canvasNext ?? canvasMode) : false))
             // A starter, a remix or Fix it asks for a page; for anything else the model decides.
             canvasAsked = turnCanvas && (canvasNext == true || CanvasCore.isFollowUp(question))
             canvasNext = nil
@@ -909,8 +1207,14 @@ final class ChatSession: ObservableObject {
         #endif
         let pageTurn = roomPage
         roomPage = false
-        let replyBudget = pageTurn ? CanvasCore.replyTokens : faceToFace ? faceTokens
-            : (room != nil ? Self.roomReplyTokens : (turnCanvas ? CanvasCore.replyTokens : Self.replyTokens))
+        #if SENSORS_ENABLED
+        let workBudget = workTokens
+        workTokens = nil
+        #else
+        let workBudget: Int? = nil
+        #endif
+        let replyBudget = workBudget ?? (pageTurn ? CanvasCore.replyTokens : faceToFace ? faceTokens
+            : (room != nil ? Self.roomReplyTokens : (turnCanvas ? CanvasCore.replyTokens : Self.replyTokens)))
         if !hiddenUserTurn, depth == 0, contextUsed > 0,
            contextUsed + ChatArchive.tokens(notesBlock + question) + replyBudget + 64 > Self.contextTokens {
             // This question would not fit after the chat so far: start the model again with the newest part of the chat.
@@ -925,7 +1229,10 @@ final class ChatSession: ObservableObject {
         // The model restarted without this chat (reopened, relaunched or reloaded): give it back as text. Not with a
         // document, whose room was measured without it; the next plain message carries it. A failed turn gives it
         // back (see the turn end).
-        let recapGiven: String? = (!hiddenUserTurn && depth == 0 && (shownText == nil || room != nil)) ? pendingRecap : nil
+        // A tool result sent again after the chat was trimmed carries the recap too: without it the model has the result
+        // but not the question (codexmb's review, 20 Dec 2026).
+        let recapGiven: String? = ((!hiddenUserTurn && depth == 0 && (shownText == nil || room != nil))
+            || (hiddenUserTurn && contextRetry)) ? pendingRecap : nil
         if let recapGiven, !pageTurn {
             pendingRecap = nil
             EventLog.add("chat recap given, \(recapGiven.count) chars")
@@ -956,13 +1263,24 @@ final class ChatSession: ObservableObject {
         }
         let canvasTurn = turnCanvas   // a page is not read aloud, the words before it are
         var canvasSpoken = 0
-        let text = pageTurn ? question : notesBlock + statusBlock + (recapGiven ?? "") + roomBlock + question + canvasAsk
+        // A request for a service names its tool to the model before the first reply.
+        if depth == 0 {
+            askedPrompt = hiddenUserTurn ? "" : (shownText ?? question)
+            askedTool = (!appRanTool && !hiddenUserTurn && agentToolsEnabled && autochatPrompt() == nil && !pageTurn
+                         && room == nil && !faceToFace && image == nil)
+                ? AgentToolsCore.serviceTool(question, gmail: gmailOn, calendar: calendarOn, drive: driveOn, slack: slackOn) : nil
+            if let askedTool { EventLog.add("the request needs \(askedTool): the model is told before its reply") }
+        }
+        let toolHint = depth == 0 ? (askedTool.map { AgentToolsCore.toolHint($0) } ?? "") : ""
+        let text = pageTurn ? question : notesBlock + statusBlock + (recapGiven ?? "") + roomBlock + question + canvasAsk + wordsOnly + toolHint
         messages.append(ChatMessage(role: .assistant, text: ""))
         let index = messages.count - 1
         phase = .generating
         turnStartedAt = Date()
         EventLog.add("turn start, prompt \(text.count) chars, photo \(image != nil), message \(index), depth \(depth)")
-        if !hiddenUserTurn, room == nil, (autochatPrompt() == nil || Self.voiceTest) { onTurnStart?() }
+        if !hiddenUserTurn, room == nil, (autochatPrompt() == nil || Self.voiceTest) {
+            if turnStartAnnounced { turnStartAnnounced = false } else { onTurnStart?() }
+        }
 
         let flag = StopFlag()
         self.stopFlag = flag
@@ -970,6 +1288,15 @@ final class ChatSession: ObservableObject {
         let temperature: Float = pageTurn ? 0 : repairing ? 0.9 : (sampling || faceToFace ? 0.7 : 0)
         let isAutochat = autochatPrompt() != nil
         let toolsOn = agentToolsEnabled && !isAutochat
+        if depth == 0 {
+            turnNeedsTool = !appRanTool && !hiddenUserTurn && toolsOn && !pageTurn && room == nil && !faceToFace && image == nil
+                && AgentToolsCore.serviceTool(question, gmail: gmailOn, calendar: calendarOn, drive: driveOn, slack: slackOn) != nil
+        }
+        let appRan = depth == 0 && appRanTool   // this turn carries the result of the app's own search
+        if depth == 0 { appRanTool = false }
+        let guarded = turnNeedsTool && toolsOn && depth < 2 && (depth == 0 || chainCalls.isEmpty)
+        if guarded { EventLog.add("the request needs a tool: the reply is held until one is called") }
+        if depth == 0 { slackTurn = UUID(); SlackConnection.shared.clearSearch() }
         let preset = visionPreset
         let modelDir = loadedModelDir
 
@@ -988,6 +1315,9 @@ final class ChatSession: ObservableObject {
 
         var rawReply = ""
         var spokenPrefixLen = 0
+        var guardCut = false
+        var loopCut = false
+        var loopChecked = 0
 
         queue.async {
             var vitSeconds: Double = 0
@@ -996,6 +1326,16 @@ final class ChatSession: ObservableObject {
                 DispatchQueue.main.async {
                     rawReply += piece
                     let shown = toolsOn ? AgentToolsCore.visible(rawReply) : rawReply
+                    if guarded {
+                        // Only a tool call is expected here. Prose is neither shown nor spoken, and a long one is cut.
+                        if shown.count > 240, !guardCut { guardCut = true; flag.isStopped = true }
+                        return
+                    }
+                    // The model sometimes repeats the same lines until the reply limit: stop it there.
+                    if !loopCut, !pageTurn, rawReply.count - loopChecked >= 40 {
+                        loopChecked = rawReply.count
+                        if LoopGuard.repeatStart(rawReply) != nil { loopCut = true; flag.isStopped = true }
+                    }
                     if index < self.messages.count {
                         if self.messages[index].text.isEmpty && !shown.isEmpty {
                             EventLog.add(String(format: "first token %.2f s after turn start", Date().timeIntervalSince(self.turnStartedAt)))
@@ -1057,7 +1397,11 @@ final class ChatSession: ObservableObject {
             // While the answer is still being read out: what the next turn starts with, whatever is said.
             if !isAutochat || Self.voiceTest, !pageTurn { self.primeLater(eng) }
             DispatchQueue.main.async {
-                let stopped = flag.isStopped
+                let stopped = flag.isStopped && !guardCut && !loopCut   // the app's own cuts are not the user's Stop
+                if loopCut {
+                    EventLog.add("reply repeated itself: cut after \(stats.generatedTokens) tokens")
+                    rawReply = LoopGuard.trimmed(rawReply)
+                }
                 self.stopFlag = nil
                 EventLog.add("turn end, rc \(stats.rc) \(stats.errorName), prefill \(stats.promptTokens) tok" + String(format: " %.2f s, decode ", stats.prefillSeconds) + "\(stats.generatedTokens) tok" + String(format: " %.1f tok/s, stopped ", stats.decodeTokPerSec) + "\(stopped)")
 
@@ -1092,11 +1436,12 @@ final class ChatSession: ObservableObject {
                         faceToFaceCalls = (parsedRoom?.calls ?? []).filter { call in
                             Self.faceToFaceTools.contains(call.name)
                                 // The notes and the place are a person's to ask for, never another phone's.
-                                && (["market_quote", "web_search"].contains(call.name)
+                                && (["market_quote", "web_search", "phone_status"].contains(call.name)
                                     || (call.name == "where_am_i" && faceLine.map(FaceToFacePrompt.asks) == true)
                                     || faceLine?.hasPrefix("[Face to face] person:") == true)
                                 && (self.webSearchOn || !["market_quote", "web_search"].contains(call.name))
                                 && (call.name != "where_am_i" || self.environmentReading != nil)
+                                && (call.name != "phone_status" || self.phoneStatusReading != nil)
                         }
                     }
                     var trimmed = words.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -1110,20 +1455,57 @@ final class ChatSession: ObservableObject {
                 } else if stats.rc == 0 && !stopped && toolsOn {
                     let parsed = AgentToolsCore.parse(rawReply)
                     if index < self.messages.count {
-                        if parsed.text.isEmpty && !parsed.calls.isEmpty {
+                        if (parsed.text.isEmpty && !parsed.calls.isEmpty) || (guarded && parsed.calls.isEmpty) {
                             self.messages.remove(at: index)
                         } else {
                             self.messages[index].text = parsed.text
                         }
                     }
+                    if depth == 0 { self.chainCalls = [] }
+                    if !parsed.calls.isEmpty {
+                        // Names only, never what they were called with.
+                        EventLog.add("tool calls at depth \(depth): " + parsed.calls.map(\.name).joined(separator: ", "))
+                    }
+                    var repeated = false
                     if !parsed.calls.isEmpty {
                         for call in parsed.calls {
+                            let key = call.name + "|" + call.args.sorted { $0.key < $1.key }.map { "\($0.key)=\($0.value)" }.joined(separator: "&")
+                            if depth > 0 && self.chainCalls.contains(key) { repeated = true; continue }
+                            self.chainCalls.append(key)
                             // Web search goes over the network: it runs after this turn's bookkeeping, below.
                             if (call.name == "web_search" || call.name == "market_quote"
+                                || (room == nil && !faceToFace && SlackCore.handles(call.name) && call.name != "slack_send")
+                                || GoogleScopes.toolNames.contains(call.name)
+                                || call.name == "outlook_search" || call.name == "outlook_read" || call.name == "outlook_calendar"
                                 || (AgentToolsCore.placeToolNames.contains(call.name) && self.onPlaceTool != nil)) && depth < 2 {
                                 webCalls.append(call); continue
                             }
-                            let outcome = call.name == "change_setting" ? self.changeSetting(call) : self.agentRunner.execute(call)
+                            // slack_send goes nowhere from here: it puts the message on a card, and Slack gets it only
+                            // when the user taps Send there. Private chat only.
+                            let outcome: AgentToolsCore.ToolOutcome
+                            if call.name == "change_setting" {
+                                outcome = self.changeSetting(call)
+                            } else if call.name == "slack_send" {
+                                if room == nil && !faceToFace && self.slackOn {
+                                    var sendCall = call
+                                    if let named = SlackCore.channelNamed(in: self.askedPrompt),
+                                       named != SlackCore.channel(call.arg("channel")) {
+                                        var updated = call.args
+                                        updated["channel"] = named
+                                        sendCall = AgentToolsCore.Call(name: "slack_send", args: updated)
+                                        EventLog.add("slack_send: the model picked another channel than the one the user named: the user's is used")
+                                    }
+                                    outcome = self.agentRunner.slackSend(sendCall)
+                                } else {
+                                    outcome = .refused(SlackCore.Failure.disabled.rawValue)
+                                }
+                            } else if PendantHIDCore.handles(call.name) {
+                                outcome = (room == nil && !faceToFace && PendantHIDBridge.isAvailable)
+                                    ? self.agentRunner.pendantControl(call)
+                                    : .refused("Pendant is not connected in this chat.")
+                            } else {
+                                outcome = self.agentRunner.execute(call)
+                            }
                             self.messages.append(ChatMessage(role: .note, text: outcome.shown))
                             modelFeedback.append("[\(call.name)] \(outcome.forModel)")
                             if outcome.needsAnswer { needsAnswer = true }
@@ -1131,8 +1513,46 @@ final class ChatSession: ObservableObject {
                         if needsAnswer && depth < 2 {
                             followUpPrompt = "[Tool result]\n" + modelFeedback.joined(separator: "\n")
                         }
-                    } else if depth < 2 && AgentToolsCore.claimsAction(parsed.text) {
+                        if repeated && modelFeedback.isEmpty && webCalls.isEmpty && depth < 2 {
+                            EventLog.add("tool call repeated after its result: told the model to answer")
+                            followUpPrompt = AgentToolsCore.answerNow
+                        }
+                    } else if guarded {
+                        if depth == 0, self.askedTool == "slack_send", room == nil, !faceToFace, self.slackOn,
+                           let args = SlackCore.directArgs(from: shownText ?? question) {
+                            EventLog.add("the request needs slack_send, the reply had none and the words name it: the app made the card")
+                            let outcome = self.agentRunner.slackSend(AgentToolsCore.Call(name: "slack_send", args: args))
+                            self.messages.append(ChatMessage(role: .note, text: outcome.shown))
+                        } else if depth == 0 {
+                            EventLog.add("the request needs a tool and the reply had none (\(guardCut ? "cut" : "ended")): told the model to call it")
+                            followUpPrompt = AgentToolsCore.serviceNudge(tool: self.askedTool)
+                        } else {
+                            // A calendar request the model would not write as a call: the app makes the card from
+                            // the chat's last answer that names a day and a time; the user confirms or cancels it.
+                            if self.askedTool == "add_event",
+                               let source = self.messages.last(where: { $0.role == .assistant && MailDates.eventArgs(from: $0.text, now: Date()) != nil }),
+                               let args = MailDates.eventArgs(from: source.text, now: Date()) {
+                                EventLog.add("the request needs add_event and the model wrote none twice: the app made the card from the chat")
+                                let outcome = self.agentRunner.execute(AgentToolsCore.Call(name: "add_event", args: args))
+                                self.messages.append(ChatMessage(role: .note, text: outcome.shown))
+                            } else {
+                                EventLog.add("the request needs a tool and the second reply had none: said so")
+                                let sorry = "I could not do that this time. Please ask again."
+                                self.messages.append(ChatMessage(role: .note, text: "⚠️ " + sorry))
+                                self.onToolNote?(sorry)
+                            }
+                        }
+                    } else if let shape = AgentToolsCore.callShape(rawReply) {
+                        EventLog.add("reply shown as text though it looked like a tool call: " + shape)
+                        if depth < 2 && AgentToolsCore.claimsAction(parsed.text) { followUpPrompt = AgentToolsCore.nudge }
+                    } else if depth < 2 && !appRan && AgentToolsCore.claimsAction(parsed.text) {
                         followUpPrompt = AgentToolsCore.nudge
+                    } else if depth < 2, !appRan, self.chainCalls.isEmpty, self.gmailOn || self.calendarOn || self.driveOn || self.slackOn,
+                              AgentToolsCore.claimsLookup(parsed.text) {
+                        // It said what a search gave, and no search ran since the user's message.
+                        EventLog.add("reply claimed a search result with no tool call: told the model to search")
+                        self.messages.append(ChatMessage(role: .note, text: "⚠️ No search ran for that answer. Searching now…"))
+                        followUpPrompt = AgentToolsCore.lookupNudge
                     }
                 }
 
@@ -1144,6 +1564,16 @@ final class ChatSession: ObservableObject {
                             + "so it may not run. Ask for a simpler version."))
                     }
                     self.canvasPage = CanvasPage(html: page, prompt: self.pagePrompt(before: index))
+                } else if canvasTurn, stats.rc == 0, index < self.messages.count {
+                    // No page: a 3D scene opens in Canvas in 3D; one that cannot be read says so.
+                    let reply = self.messages[index].text
+                    if let scene = HologramCore.scene(in: reply) {
+                        self.onAssistantPiece?("\n" + Self.sceneReadyLine)
+                        self.canvasPage = CanvasPage(html: "", prompt: self.pagePrompt(before: index), threeD: .scene(scene))
+                    } else if HologramCore.triedScene(reply) {
+                        self.messages.append(ChatMessage(role: .note, text: "The 3D scene could not be read, so it was not "
+                            + "shown. Ask again, perhaps for fewer shapes."))
+                    }
                 }
                 // A stopped answer says so: a turn that ends after a word or two must not look like a hang.
                 if stopped, stats.rc == 0 { self.messages.append(ChatMessage(role: .note, text: "Stopped.")) }
@@ -1158,11 +1588,22 @@ final class ChatSession: ObservableObject {
                             text: "error: \(stats.errorName). The model restarts by itself and is given the earlier messages of this chat again with your next one.",
                             retryPrompt: retry))
                     } else if stats.errorName == "ContextFull", !contextRetry, !hiddenUserTurn, depth == 0,
-                              shownText == nil, image == nil, index >= 1 {
-                        // Full: keep the newest part of the chat and ask the same question again, once.
-                        self.messages.remove(at: index - 1)
+                              shownText == nil || appRan, image == nil, index >= 1 {
+                        // Full: keep the newest part of the chat and ask the same question again, once. After the
+                        // app's own search the question is already on screen and the result goes along again.
+                        if shownText == nil { self.messages.remove(at: index - 1) }
                         self.keepNewestContext(eng)
-                        self.runTurn(prompt: question, hiddenUserTurn: false, depth: 0, contextRetry: true)
+                        self.appRanTool = appRan
+                        self.runTurn(prompt: question, shownText: shownText, hiddenUserTurn: false, depth: 0, contextRetry: true)
+                        return
+                    } else if stats.errorName == "ContextFull", !contextRetry, hiddenUserTurn, depth > 0, image == nil,
+                              room == nil, !faceToFace, question.hasPrefix("[Tool result]") {
+                        // Private chat only: the retry below does not carry a room or face-to-face turn's mode.
+                        // A tool's result that no longer fits a long chat (Gmail on the Duo, 20 Dec 2026): keep the
+                        // newest part of the chat (the question is in its recap) and hand the model the result again, once.
+                        EventLog.add("tool result did not fit: chat trimmed, result sent again")
+                        self.keepNewestContext(eng)
+                        self.runTurn(prompt: question, hiddenUserTurn: true, depth: depth, contextRetry: true)
                         return
                     } else {
                         let why = stats.errorName == "ContextFull"
@@ -1208,7 +1649,9 @@ final class ChatSession: ObservableObject {
                 }
                 #endif
                 if !webCalls.isEmpty {
-                    self.status = "searching the web..."
+                    let slackRequest = self.slackTurn
+                    let usesSlack = webCalls.contains(where: { SlackCore.handles($0.name) })
+                    self.status = usesSlack ? "Reading Slack…" : "searching the web..."
                     Task { @MainActor in
                         var feedback = modelFeedback
                         for call in webCalls {
@@ -1219,9 +1662,22 @@ final class ChatSession: ObservableObject {
                                 outcome = await place(call)
                             } else if call.name == "market_quote" {
                                 outcome = await self.agentRunner.marketQuote(call)
+                            } else if SlackCore.handles(call.name) {
+                                guard self.slackTurn == slackRequest, room == nil, !faceToFace else { return }
+                                outcome = await SlackConnection.shared.run(call)
+                                guard self.slackTurn == slackRequest else { return }
+                            } else if GoogleScopes.toolNames.contains(call.name) {
+                                outcome = await self.agentRunner.google(call)
+                            } else if call.name == "outlook_search" {
+                                outcome = await self.agentRunner.outlookSearch(call)
+                            } else if call.name == "outlook_read" {
+                                outcome = await self.agentRunner.outlookRead(call)
+                            } else if call.name == "outlook_calendar" {
+                                outcome = await self.agentRunner.outlookCalendar(call)
                             } else {
                                 outcome = await self.agentRunner.webSearch(call)
                             }
+                            if usesSlack && self.slackTurn != slackRequest { return }
                             self.messages.append(ChatMessage(role: .note, text: outcome.shown))
                             feedback.append("[\(call.name)] \(outcome.forModel)")
                         }
@@ -1239,8 +1695,13 @@ final class ChatSession: ObservableObject {
                             case "where_am_i":
                                 outcome = AgentToolsCore.ToolOutcome(forModel: await self.environmentReading?() ?? "No sensors here.",
                                                                      shown: "📍 Sensors read", needsAnswer: true)
+                            case "phone_status":
+                                outcome = AgentToolsCore.ToolOutcome(forModel: await self.phoneStatusReading?() ?? "No phone status available.",
+                                                                     shown: "🔋 Phone status read", needsAnswer: true)
                             case "market_quote": outcome = await self.agentRunner.marketQuote(call)
                             case "web_search": outcome = await self.agentRunner.webSearch(call)
+                            case "gmail_search": outcome = await self.agentRunner.gmailSearch(call)
+                            case "gmail_read": outcome = await self.agentRunner.gmailRead(call)
                             default: outcome = self.agentRunner.execute(call)
                             }
                             EventLog.add("face to face: tool \(call.name)")
@@ -1324,6 +1785,15 @@ final class ChatSession: ObservableObject {
     /// at its first word.
     @discardableResult
     func stop() -> Bool {
+        if appSearching {
+            appSearching = false
+            appSearchID += 1
+            phase = .ready
+            status = ""
+            turnStartAnnounced = false
+            EventLog.add("stop tapped while the app searched Gmail")
+            return true
+        }
         guard let flag = stopFlag else { return false }
         let age = Date().timeIntervalSince(turnStartedAt)
         guard age > 1.0 else {
@@ -1459,6 +1929,8 @@ struct CanvasPage: Identifiable {
     let html: String
     /// The question that started the page (Share names the file after it); empty when not known.
     var prompt: String = ""
+    /// 3D content instead of a page (a scene the model wrote, a sample or an opened file): Canvas shows it in 3D.
+    var threeD: Canvas3D? = nil
 }
 
 extension ChatSession {
@@ -1496,6 +1968,12 @@ extension ChatSession {
 
     func setCanvasMode(_ on: Bool) {
         canvasMode = on
+        // Off also closes an open page or 3D scene (20 Dec 2026: "turn canvas off does not work, cannot get
+        // rid of cat animation": half folded, the 3D scene covers the window and only this button was in reach).
+        if !on, canvasPage != nil {
+            canvasPage = nil
+            EventLog.add("canvas: open page closed")
+        }
         UserDefaults.standard.set(on, forKey: Self.canvasKey)
         EventLog.add("canvas \(on ? "on" : "off")")
     }

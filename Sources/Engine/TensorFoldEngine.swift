@@ -707,7 +707,11 @@ public final class Qwen4Engine: TensorFoldEngine, @unchecked Sendable {
             // local API caller.
             if !Self.plainSystemPrompt, let personal = PersonalStore.systemLine { sys += " " + personal }
             if AgentToolsCore.isEnabled && !Self.plainSystemPrompt {
-                sys += "\n" + AgentToolsCore.systemBlock(webSearch: WebSearchKey.isSet)
+                sys += "\n" + AgentToolsCore.systemBlock(webSearch: WebSearchKey.isSet, gmail: GmailKeychain.offered(.gmail),
+                                                          calendar: GmailKeychain.offered(.calendar), drive: GmailKeychain.offered(.drive),
+                                                          outlook: OutlookKeychain.isConnected && Premium.bridgesOpen,
+                                                          slack: Premium.bridgesOpen && SlackVault.read() != nil,
+                                                          pendant: PendantHIDBridge.isAvailable)
             }
             let canvas = !Self.plainSystemPrompt && UserDefaults.standard.bool(forKey: ChatSession.canvasKey)
             if canvas { sys += "\n" + CanvasCore.standingRule }
@@ -864,7 +868,11 @@ public final class Qwen4Engine: TensorFoldEngine, @unchecked Sendable {
             // local API caller.
             if !Self.plainSystemPrompt, let personal = PersonalStore.systemLine { sys += " " + personal }
             if AgentToolsCore.isEnabled && !Self.plainSystemPrompt && !family.isPlain {
-                sys += "\n" + AgentToolsCore.systemBlock(webSearch: WebSearchKey.isSet)
+                sys += "\n" + AgentToolsCore.systemBlock(webSearch: WebSearchKey.isSet, gmail: GmailKeychain.offered(.gmail),
+                                                          calendar: GmailKeychain.offered(.calendar), drive: GmailKeychain.offered(.drive),
+                                                          outlook: OutlookKeychain.isConnected && Premium.bridgesOpen,
+                                                          slack: Premium.bridgesOpen && SlackVault.read() != nil,
+                                                          pendant: PendantHIDBridge.isAvailable)
             }
             let canvas = !family.isPlain && !Self.plainSystemPrompt && UserDefaults.standard.bool(forKey: ChatSession.canvasKey)
             if canvas { sys += "\n" + CanvasCore.standingRule }

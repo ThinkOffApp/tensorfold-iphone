@@ -41,6 +41,14 @@ struct LocalAPIView: View {
                         } else {
                             Text("Join a Wi-Fi network to get an address.")
                         }
+                        Toggle("Allow Tailscale", isOn: Binding(get: { api.allowTailscale }, set: { api.setAllowTailscale($0) }))
+                        if api.allowTailscale {
+                            if let address = api.tailscaleAddress {
+                                copyRow("On Tailscale", address)
+                            } else {
+                                Text("Turn Tailscale on to answer your devices away from home.")
+                            }
+                        }
                         HStack {
                             Text("Key")
                             Spacer()

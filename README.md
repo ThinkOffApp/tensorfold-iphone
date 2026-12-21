@@ -28,9 +28,9 @@
 ---
 
 > [!NOTE]
-> **Version 0.6, the models release (preview).** Tested on an **iPhone Duo** and, for Qwen4, also on an **iPhone 16 Pro Max** and an **iPhone 18 Pro**. Other iPhones will differ. The engine commits this version is built with are pinned in [`ENGINE_PINS.json`](ENGINE_PINS.json).
+> **Version 0.7, Bridges (preview).** Tested on an **iPhone Duo** and, for Qwen4, also on an **iPhone 16 Pro Max** and an **iPhone 18 Pro**. Other iPhones will differ. The engine commits this version is built with are pinned in [`ENGINE_PINS.json`](ENGINE_PINS.json).
 
-**Get it:** [join the TestFlight beta](https://localfrontier.app), or [build it yourself](#build-from-source). Version 0.6 reaches the public TestFlight group when Apple has reviewed it; until then the beta has 0.5.
+**Get it:** [join the TestFlight beta](https://localfrontier.app), or [build it yourself](#build-from-source). Version 0.7 reaches the public TestFlight group when Apple has reviewed it; until then the beta has 0.6.
 
 ## Models
 
@@ -52,6 +52,11 @@ The small models are quick, but they get more facts wrong than Qwen4. Photos, Ca
 - **Photos:** ask about a picture. Qwen4's own image part reads it on the phone.
 - **Canvas:** Qwen4 writes a small web page or game, and it runs beside the chat.
 - **Tools:** calendar, reminders and notes. You confirm each action.
+- **Bridges, new in 0.7:** connect Google and Slack in Settings, and the model on your iPhone can use your own accounts.
+  Gmail: "search Gmail for my flight" finds the emails, and the model reads them on the phone. Calendar: "add it to my
+  calendar". Drive: find and read your documents. Slack: search and read channels; a message is sent only after you tap
+  Send. Builds from source need their own Google and Slack client IDs (`GMAIL_OAUTH_CLIENT_ID`, `SLACK_CLIENT_ID`).
+- **Faster follow-ups (0.7):** a follow-up question no longer makes the model read the whole chat again.
 - **Web search, only if you want it:** off until you add your own Brave or Tavily key. Then the search words go to that service. Everything else stays on the phone.
 - **Your own model list:** Settings can take the address of a list made by someone else. Off until you add one.
 
