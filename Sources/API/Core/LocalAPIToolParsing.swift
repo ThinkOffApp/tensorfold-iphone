@@ -4,11 +4,7 @@ extension LocalAPICore {
     public struct ParsedReply: Equatable, Sendable {
         public let text: String
         public let toolCalls: [ToolCall]
-
-        public init(text: String, toolCalls: [ToolCall]) {
-            self.text = text
-            self.toolCalls = toolCalls
-        }
+        public init(text: String, toolCalls: [ToolCall]) { self.text = text; self.toolCalls = toolCalls }
     }
 
     /// Generates an OpenAI-compatible tool call ID matching macOS TensorFold (`call_` + 24 lowercase hex chars).
@@ -194,68 +190,60 @@ extension LocalAPICore {
 
     // MARK: - Structural Qwen XML Scanner
 
-    private static let reasoningTags: [(String, String)] = [
-        ("<thinking>", "</thinking>"),
-        ("<think>", "</think>"),
-    ]
+    private static let reasoningTags: [(String, String)] = [("<thinking>", "</thinking>"), ("<think>", "</think>")]
+    private struct XMLPayload { let name: String; let parameters: [(name: String, value: Substring)]; let end: String.Index }
 
-    private struct XMLPayload {
-        let name: String
-        let parameters: [(name: String, value: Substring)]
-        let end: String.Index
-    }
-
-    private static func scanQwenXML(
-        in text: String,
-        from start: String.Index,
-        allowMissingFunctionClose: Bool
-    ) -> XMLPayload? {
-        let functionOpen = "<function="
-        let functionClose = "</function>"
-        let parameterOpen = "<parameter="
-        let parameterClose = "</parameter>"
+    private static func scanQwenXML(in text: String, from start: String.Index, allowMissingFunctionClose: Bool) -> XMLPayload? {
+        let functionOpen = "<function=", functionClose = "</function>"
+        let parameterOpen = "<parameter=", parameterClose = "</parameter>"
         let implicitParameterClose = "\n" + parameterOpen
 
         guard text[start...].hasPrefix(functionOpen) else { return nil }
         var index = text.index(start, offsetBy: functionOpen.count)
         guard let nameEnd = text[index...].firstIndex(of: ">") else { return nil }
-        let rawName = text[index..<nameEnd]
+        var rawName = text[index..<nameEnd].trimmingCharacters(in: .whitespacesAndNewlines)
+        let selfClosing = rawName.hasSuffix("/")
+        if selfClosing { rawName = String(rawName.dropLast()).trimmingCharacters(in: .whitespacesAndNewlines) }
+        if rawName.hasSuffix("()") { rawName = String(rawName.dropLast(2)).trimmingCharacters(in: .whitespacesAndNewlines) }
+        if (rawName.hasPrefix("\"") && rawName.hasSuffix("\"")) || (rawName.hasPrefix("'") && rawName.hasSuffix("'")),
+           rawName.count >= 2 { rawName = String(rawName.dropFirst().dropLast()) }
         guard !rawName.isEmpty, !rawName.contains(where: \.isWhitespace) else { return nil }
-        let funcName = String(rawName)
+        let funcName = rawName
         index = text.index(after: nameEnd)
+        if selfClosing { return XMLPayload(name: funcName, parameters: [], end: index) }
 
         var parameters: [(name: String, value: Substring)] = []
 
         while true {
             index = skipWhitespace(in: text, from: index)
             guard index < text.endIndex else {
-                if allowMissingFunctionClose {
-                    return XMLPayload(name: funcName, parameters: parameters, end: index)
-                }
-                return nil
+                return allowMissingFunctionClose ? XMLPayload(name: funcName, parameters: parameters, end: index) : nil
             }
             if text[index...].hasPrefix(functionClose) {
                 return XMLPayload(name: funcName, parameters: parameters, end: text.index(index, offsetBy: functionClose.count))
             }
-            if allowMissingFunctionClose, text[index...].hasPrefix("</tool_call>") {
-                return XMLPayload(name: funcName, parameters: parameters, end: index)
+            if allowMissingFunctionClose {
+                let rem = text[index...]
+                if rem.hasPrefix("</tool_call>") { return XMLPayload(name: funcName, parameters: parameters, end: index) }
+                if functionClose.hasPrefix(rem) || "</tool_call>".hasPrefix(rem) {
+                    return XMLPayload(name: funcName, parameters: parameters, end: text.endIndex)
+                }
             }
             if !text[index...].hasPrefix(parameterOpen) {
                 guard text[index] == "<", let tagEnd = text[text.index(after: index)...].firstIndex(of: ">") else { return nil }
-                let tag = text[text.index(after: index)..<tagEnd]
+                let tag = text[text.index(after: index)..<tagEnd].trimmingCharacters(in: .whitespacesAndNewlines)
                 guard !tag.isEmpty, !tag.hasPrefix("/"), !tag.contains(where: \.isWhitespace) else { return nil }
                 let valueStart = text.index(after: tagEnd)
                 guard let close = text.range(of: "</\(tag)>", range: valueStart..<text.endIndex) else { return nil }
-                parameters.append((name: String(tag), value: text[valueStart..<close.lowerBound]))
+                parameters.append((name: tag, value: text[valueStart..<close.lowerBound]))
                 index = close.upperBound
                 continue
             }
             index = text.index(index, offsetBy: parameterOpen.count)
 
             guard let paramNameEnd = text[index...].firstIndex(of: ">") else { return nil }
-            let rawParamName = text[index..<paramNameEnd]
-            guard !rawParamName.isEmpty, !rawParamName.contains(where: \.isWhitespace) else { return nil }
-            let paramName = String(rawParamName)
+            let paramName = text[index..<paramNameEnd].trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !paramName.isEmpty, !paramName.contains(where: \.isWhitespace) else { return nil }
             let valueStart = text.index(after: paramNameEnd)
 
             let explicitClose = text.range(of: parameterClose, range: valueStart..<text.endIndex)
@@ -309,11 +297,7 @@ extension LocalAPICore {
         return nil
     }
 
-    private static func parseFallbackJSONCall(
-        _ reply: String,
-        allowed: [String: ToolDefinition],
-        idGenerator: () -> String
-    ) -> ToolCall? {
+    private static func parseFallbackJSONCall(_ reply: String, allowed: [String: ToolDefinition], idGenerator: () -> String) -> ToolCall? {
         var body = reply.trimmingCharacters(in: .whitespacesAndNewlines)
         if body.hasPrefix("```") {
             let firstLineEnd = body.firstIndex(of: "\n") ?? body.endIndex
@@ -333,12 +317,7 @@ extension LocalAPICore {
         return parseJSONCallObject(body, allowed: allowed, requireArgumentsKey: true, idGenerator: idGenerator)
     }
 
-    private static func parseJSONCallObject(
-        _ jsonText: String,
-        allowed: [String: ToolDefinition],
-        requireArgumentsKey: Bool,
-        idGenerator: () -> String
-    ) -> ToolCall? {
+    private static func parseJSONCallObject(_ jsonText: String, allowed: [String: ToolDefinition], requireArgumentsKey: Bool, idGenerator: () -> String) -> ToolCall? {
         guard let data = jsonText.data(using: .utf8),
               let raw = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
               let name = raw["name"] as? String,
@@ -380,20 +359,36 @@ extension LocalAPICore {
     }
 
     private static func coerceObject(_ values: [String: JSONValue], tool: ToolDefinition) -> JSONValue {
-        guard let schema = tool.parameters,
-              case .object(let properties) = schema["properties"] else {
-            return .object(values)
+        guard let schema = tool.parameters, case .object(let properties) = schema["properties"] else { return .object(values) }
+        let defs: [String: JSONValue]? = if case .object(let d) = schema["$defs"] { d } else { nil }
+        return .object(coerceProperties(values, properties: properties, extra: nil, defs: defs, depth: 0))
+    }
+
+    /// Maps keys case-insensitively to unique schema property names (exact matches always win) and coerces values.
+    private static func coerceProperties(
+        _ values: [String: JSONValue], properties: [String: JSONValue],
+        extra: [String: JSONValue]?, defs: [String: JSONValue]?, depth: Int
+    ) -> [String: JSONValue] {
+        var lowerMap: [String: String?] = [:]
+        for propKey in properties.keys {
+            let low = propKey.lowercased()
+            lowerMap[low] = lowerMap.keys.contains(low) ? nil : propKey
         }
-        let defs: [String: JSONValue]?
-        if case .object(let d) = schema["$defs"] { defs = d } else { defs = nil }
         var out: [String: JSONValue] = [:]
         out.reserveCapacity(values.count)
         for (key, value) in values {
-            let propSchema: [String: JSONValue]?
-            if case .object(let ps) = properties[key] { propSchema = ps } else { propSchema = nil }
-            out[key] = coerceValue(value, schema: propSchema, defs: defs, depth: 0)
+            let resolved: String
+            if properties[key] != nil {
+                resolved = key
+            } else if let canonical = lowerMap[key.lowercased()] ?? nil, values[canonical] == nil {
+                resolved = canonical
+            } else {
+                resolved = key
+            }
+            let propSchema: [String: JSONValue]? = if case .object(let ps) = properties[resolved] { ps } else { extra }
+            out[resolved] = coerceValue(value, schema: propSchema, defs: defs, depth: depth)
         }
-        return .object(out)
+        return out
     }
 
     private static func coerceValue(
@@ -454,18 +449,10 @@ extension LocalAPICore {
 
         switch result {
         case .object(let obj):
-            let properties: [String: JSONValue]
-            if case .object(let p) = schema["properties"] { properties = p } else { properties = [:] }
-            let extra: [String: JSONValue]?
-            if case .object(let e) = schema["additionalProperties"] { extra = e } else { extra = nil }
+            let properties: [String: JSONValue] = if case .object(let p) = schema["properties"] { p } else { [:] }
+            let extra: [String: JSONValue]? = if case .object(let e) = schema["additionalProperties"] { e } else { nil }
             guard !properties.isEmpty || extra != nil else { return result }
-            var next: [String: JSONValue] = [:]
-            for (k, v) in obj {
-                let nested: [String: JSONValue]?
-                if case .object(let ps) = properties[k] { nested = ps } else { nested = extra }
-                next[k] = coerceValue(v, schema: nested, defs: defs, depth: depth + 1)
-            }
-            return .object(next)
+            return .object(coerceProperties(obj, properties: properties, extra: extra, defs: defs, depth: depth + 1))
         case .array(let arr):
             guard case .object(let itemsSchema) = schema["items"] else { return result }
             return .array(arr.map { coerceValue($0, schema: itemsSchema, defs: defs, depth: depth + 1) })

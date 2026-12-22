@@ -114,26 +114,26 @@ extension LocalAPICore {
             let markerHint = compactList ? " (* = required)" : ""
             lines = [
                 directive,
-                "To call a tool, reply with:",
+                "To call a tool, reply in this XML format (example only; use only tools listed below):",
                 "<tool_call>",
-                "<function=TOOL_NAME>",
-                "<parameter=PARAM_NAME>",
-                "VALUE",
+                "<function=get_weather>",
+                "<parameter=city>",
+                "Paris",
                 "</parameter>",
                 "</function>",
                 "</tool_call>",
-                "Use only exact tool and parameter names below\(markerHint). Omit <parameter=...> tags if a tool takes no parameters. Pass JSON values for integer, number, boolean, array, and object parameters.",
+                "Use exact tool and parameter names from Available tools\(markerHint). Omit <parameter=...> tags for zero-argument tools. Pass JSON values for integer, number, boolean, array, and object parameters.",
                 "Available tools:",
             ]
         } else {
             lines = [
                 directive,
-                "To call a tool, reply with:",
+                "To call a tool, reply in this XML format (example only; use only tools listed below):",
                 "<tool_call>",
-                "<function=TOOL_NAME>",
+                "<function=check_status>",
                 "</function>",
                 "</tool_call>",
-                "Use only the exact tool name below.",
+                "Use only the exact tool name from Available tools.",
                 "Available tools:",
             ]
         }

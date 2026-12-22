@@ -440,4 +440,86 @@ final class LocalAPIToolParsingTests: XCTestCase {
         XCTAssertEqual(parsed3.toolCalls[0].name, "go_to")
         XCTAssertEqual(parsed3.toolCalls[0].arguments, #"{"x":440,"y":106,"z":180}"#)
     }
+
+    func testStressTestRegressionsCaseInsensitiveKeysAndZeroArgRecovery() {
+        let flee = LocalAPICore.ToolDefinition(name: "flee", description: "Flee from danger")
+        let postChat = LocalAPICore.ToolDefinition(
+            name: "post_chat",
+            parameters: [
+                "type": .string("object"),
+                "properties": .object(["text": .object(["type": .string("string")])]),
+                "required": .array([.string("text")]),
+            ]
+        )
+        let withdraw = LocalAPICore.ToolDefinition(
+            name: "withdraw",
+            parameters: [
+                "type": .string("object"),
+                "properties": .object([
+                    "item": .object(["type": .string("string")]),
+                    "count": .object(["type": .string("integer")]),
+                ]),
+                "required": .array([.string("item"), .string("count")]),
+            ]
+        )
+        let manageChest = LocalAPICore.ToolDefinition(
+            name: "manage_chest",
+            parameters: [
+                "type": .string("object"),
+                "properties": .object([
+                    "direction": .object(["type": .string("string")]),
+                    "items": .object([
+                        "type": .string("array"),
+                        "items": .object([
+                            "type": .string("object"),
+                            "properties": .object([
+                                "item": .object(["type": .string("string")]),
+                                "count": .object(["type": .string("integer")]),
+                            ]),
+                        ]),
+                    ]),
+                ]),
+            ]
+        )
+
+        // Exact live stress-test failure #6: space after "=" + missing </tool_call>.
+        let fleeSpace = "<tool_call>\n<function= flee>\n</function>"
+        let pFlee = LocalAPICore.parseToolCalls(from: fleeSpace, tools: [flee], toolChoice: .required, idGenerator: fixedIDs())
+        XCTAssertEqual(pFlee.text, "")
+        XCTAssertEqual(pFlee.toolCalls.count, 1)
+        XCTAssertEqual(pFlee.toolCalls[0].name, "flee")
+        XCTAssertEqual(pFlee.toolCalls[0].arguments, "{}")
+
+        // Self-closing, parenthesized, and truncated-closing-tag zero-arg forms.
+        for raw in [
+            "<tool_call>\n<function=flee/>\n</tool_call>",
+            "<tool_call>\n<function=flee()>\n</function>\n</tool_call>",
+            "<tool_call>\n<function=flee>\n</func",
+            "<tool_call>\n<function= flee >\n</tool_c",
+        ] {
+            let p = LocalAPICore.parseToolCalls(from: raw, tools: [flee], toolChoice: .required, idGenerator: fixedIDs())
+            XCTAssertEqual(p.text, "", "Failed clean text for: \(raw)")
+            XCTAssertEqual(p.toolCalls.count, 1, "Failed tool count for: \(raw)")
+            XCTAssertEqual(p.toolCalls.first?.name, "flee", "Failed name for: \(raw)")
+            XCTAssertEqual(p.toolCalls.first?.arguments, "{}", "Failed args for: \(raw)")
+        }
+
+        // Exact live stress-test failure #16: uppercase parameter key {"TEXT": ...} -> {"text": ...}.
+        let upperChat = "<tool_call>\n<function=post_chat>\n<parameter=TEXT>\nCLAIM: perimeter wall at (432,106,173)\n</parameter>\n</function>\n</tool_call>"
+        let pChat = LocalAPICore.parseToolCalls(from: upperChat, tools: [postChat], idGenerator: fixedIDs())
+        XCTAssertEqual(pChat.toolCalls.count, 1)
+        XCTAssertEqual(pChat.toolCalls[0].arguments, #"{"text":"CLAIM: perimeter wall at (432,106,173)"}"#)
+
+        // Case-insensitive parameter key + whitespace after "=" + integer schema coercion.
+        let upperWithdraw = "<tool_call>\n<function= withdraw>\n<parameter= ITEM>coal</parameter>\n<parameter= COUNT>4</parameter>\n</function>\n</tool_call>"
+        let pW = LocalAPICore.parseToolCalls(from: upperWithdraw, tools: [withdraw], idGenerator: fixedIDs())
+        XCTAssertEqual(pW.toolCalls.count, 1)
+        XCTAssertEqual(pW.toolCalls[0].arguments, #"{"count":4,"item":"coal"}"#)
+
+        // Nested object case-insensitive key canonicalization + coercion.
+        let nested = #"<tool_call><function=manage_chest><parameter=DIRECTION>withdraw</parameter><parameter=ITEMS>[{"ITEM":"oak_log","COUNT":"2"}]</parameter></function></tool_call>"#
+        let pN = LocalAPICore.parseToolCalls(from: nested, tools: [manageChest], idGenerator: fixedIDs())
+        XCTAssertEqual(pN.toolCalls.count, 1)
+        XCTAssertEqual(pN.toolCalls[0].arguments, #"{"direction":"withdraw","items":[{"count":2,"item":"oak_log"}]}"#)
+    }
 }
