@@ -230,6 +230,8 @@ final class ChatSession: ObservableObject {
     /// turn, a room reply or a typed question, newest `RoomPrompt.pendingCap` only.
     private(set) var pendingRoomLines: [String] = []
     @Published var status = ""
+    /// True while answering a network Local API request so the UI keeps its layout steady instead of flashing.
+    @Published private(set) var servingLocalAPI = false
     /// The last reply's measured decode speed (tokens a second), for the stats line's plain-words part; nil until a
     /// reply has been written since the model loaded.
     @Published private(set) var lastDecodeTokPerSec: Double?
@@ -1922,6 +1924,7 @@ extension ChatSession {
                   onPiece: @escaping (String) -> Bool,
                   done: @escaping (TurnStats) -> Void) -> APIRefusal? {
         guard let eng = engine, phase == .ready else { return phase == .generating ? .busy : .notReady }
+        servingLocalAPI = true
         phase = .generating
         let shownBefore = status
         status = "answering a local API request..."
@@ -1948,6 +1951,7 @@ extension ChatSession {
                 if !self.messages.isEmpty { self.pendingRecap = ChatArchive.recap(self.archivedMessages, maxTokens: 900) }
                 self.contextUsed = 0
                 self.stopFlag = nil
+                self.servingLocalAPI = false
                 self.phase = resetOK ? .ready : .failed("The engine did not restart after a local API request.")
                 self.status = shownBefore
                 EventLog.add("local API reply, rc \(result.rc) \(result.errorName), \(result.generatedTokens) tok"
