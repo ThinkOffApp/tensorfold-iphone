@@ -516,7 +516,7 @@ struct ContentView: View {
                             } else {
                                 LazyVStack(spacing: 12) {
                                     ForEach(chat.messages) { msg in
-                                        let streaming = chat.phase == .generating && msg.id == chat.messages.last?.id
+                                        let streaming = chat.phase == .generating && !chat.servingLocalAPI && msg.id == chat.messages.last?.id
                                         Bubble(message: msg, modelName: chat.selectedModel.displayName, isStreaming: streaming,
                                                canRetry: chat.phase == .ready, onRetry: { chat.retry(msg) },
                                                onOpenCanvas: { html in
@@ -1479,7 +1479,7 @@ struct ContentView: View {
                 .background(TFTheme.surface, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
                 .overlay(RoundedRectangle(cornerRadius: 16, style: .continuous).stroke(Color.red.opacity(0.35), lineWidth: 1))
 
-            case .ready:
+            case .ready, .generating where chat.servingLocalAPI:
                 VStack(spacing: 8) {
                     ForEach(starters) { starter in
                         Button {
@@ -1512,6 +1512,7 @@ struct ContentView: View {
                     }
                 }
                 .padding(.top, 2)
+                .disabled(chat.servingLocalAPI)
 
             case .generating:
                 EmptyView()

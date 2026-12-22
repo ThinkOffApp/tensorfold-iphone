@@ -215,13 +215,19 @@ final class LocalAPIServer: ObservableObject {
         let stream = parsed.stream
         if stream { call.send(LocalAPICore.streamHead) }
         let text = Accumulator()
+        let streamFilter = StreamFilterBox(tools: parsed.tools, toolChoice: parsed.toolChoice)
         let refusal = chat.serveAPI(
-            prompt: LocalAPICore.prompt(for: parsed.messages),
+            prompt: LocalAPICore.prompt(for: parsed.messages, tools: parsed.tools, toolChoice: parsed.toolChoice),
             maxTokens: parsed.maxTokens,
             temperature: parsed.temperature,
             onPiece: { piece in
                 text.add(piece)
-                if stream { call.send(LocalAPICore.event(LocalAPICore.chunk(id: String(id), created: created, delta: piece, finish: nil))) }
+                if stream {
+                    let events = streamFilter.push(piece)
+                    if !events.isEmpty {
+                        call.send(LocalAPICore.sseData(for: events, id: String(id), created: created))
+                    }
+                }
                 return call.gone.isSet
             },
             done: { stats in
@@ -231,12 +237,14 @@ final class LocalAPIServer: ObservableObject {
                     if stream { call.finish(LocalAPICore.event(["error": ["message": stats.errorName, "type": "server_error"]]) + LocalAPICore.doneEvent) }
                     else { call.finish(body) }
                 } else if stream {
-                    call.finish(LocalAPICore.event(LocalAPICore.chunk(id: String(id), created: created, delta: nil, finish: finish))
+                    let tail = streamFilter.finish(defaultFinish: finish)
+                    call.finish(LocalAPICore.sseData(for: tail, id: String(id), created: created)
                                 + LocalAPICore.doneEvent)
                 } else {
+                    let parsedReply = LocalAPICore.parseToolCalls(from: text.value, tools: parsed.tools, toolChoice: parsed.toolChoice)
                     call.finish(LocalAPICore.response(status: 200, json: LocalAPICore.completion(
-                        id: String(id), created: created, text: text.value, finish: finish,
-                        promptTokens: stats.promptTokens, completionTokens: stats.generatedTokens)))
+                        id: String(id), created: created, text: parsedReply.text, toolCalls: parsedReply.toolCalls,
+                        finish: finish, promptTokens: stats.promptTokens, completionTokens: stats.generatedTokens)))
                 }
                 Task { @MainActor [weak self] in
                     self?.served += 1
@@ -299,6 +307,25 @@ private final class Accumulator: @unchecked Sendable {
     private var text = ""
     var value: String { lock.lock(); defer { lock.unlock() }; return text }
     func add(_ s: String) { lock.lock(); text += s; lock.unlock() }
+}
+
+private final class StreamFilterBox: @unchecked Sendable {
+    private let lock = NSLock()
+    private var filter: LocalAPICore.ToolStreamFilter
+
+    init(tools: [LocalAPICore.ToolDefinition], toolChoice: LocalAPICore.ToolChoice) {
+        self.filter = LocalAPICore.ToolStreamFilter(tools: tools, toolChoice: toolChoice)
+    }
+
+    func push(_ piece: String) -> [LocalAPICore.ToolStreamFilter.StreamEvent] {
+        lock.lock(); defer { lock.unlock() }
+        return filter.push(piece)
+    }
+
+    func finish(defaultFinish: String) -> [LocalAPICore.ToolStreamFilter.StreamEvent] {
+        lock.lock(); defer { lock.unlock() }
+        return filter.finish(defaultFinish: defaultFinish)
+    }
 }
 
 /// The API key, kept in the Keychain on this iPhone only (not in backups or iCloud).
