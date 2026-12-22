@@ -469,8 +469,11 @@ final class LocalAPICoreTests: XCTestCase {
 
         XCTAssertTrue(p.contains("You are a Minecraft bot."))
         XCTAssertTrue(p.contains("<tool_call>"))
-        XCTAssertTrue(p.contains("<function=TOOL_NAME>"))
-        XCTAssertTrue(p.contains("<parameter=PARAM_NAME>"))
+        XCTAssertTrue(p.contains("<function=get_weather>"))
+        XCTAssertTrue(p.contains("<parameter=city>"))
+        XCTAssertFalse(p.contains("TOOL_NAME"))
+        XCTAssertFalse(p.contains("PARAM_NAME"))
+        XCTAssertFalse(p.contains("\nVALUE\n"))
         XCTAssertTrue(p.contains("Call a tool only when needed"))
         XCTAssertTrue(p.contains("manage_chest"))
         XCTAssertTrue(p.contains("Move items in/out of a chest"))
@@ -579,8 +582,9 @@ final class LocalAPICoreTests: XCTestCase {
         let zeroArgBody = #"{"messages":[{"role":"user","content":"Look around."}],"tools":[{"type":"function","function":{"name":"look_around","description":"Scan nearby blocks"}}],"tool_choice":{"type":"function","function":{"name":"look_around"}}}"#
         let zeroReq = try LocalAPICore.chatRequest(Data(zeroArgBody.utf8)).get()
         let zeroPrompt = LocalAPICore.prompt(for: zeroReq.messages, tools: zeroReq.tools, toolChoice: zeroReq.toolChoice)
-        XCTAssertTrue(zeroPrompt.contains("<function=TOOL_NAME>\n</function>"))
-        XCTAssertFalse(zeroPrompt.contains("<parameter=PARAM_NAME>"))
+        XCTAssertTrue(zeroPrompt.contains("<function=check_status>\n</function>"))
+        XCTAssertFalse(zeroPrompt.contains("<parameter="))
+        XCTAssertFalse(zeroPrompt.contains("TOOL_NAME"))
         XCTAssertTrue(zeroPrompt.hasSuffix("\nUser message:\nLook around."))
     }
 
