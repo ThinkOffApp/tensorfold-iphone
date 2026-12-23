@@ -1922,7 +1922,7 @@ extension ChatSession {
     /// also stops it. `done` runs on the engine queue.
     func serveAPI(prompt: String, maxTokens: Int, temperature: Float,
                   onPiece: @escaping (String) -> Bool,
-                  done: @escaping (TurnStats) -> Void) -> APIRefusal? {
+                  done: @escaping (TurnStats, Bool) -> Void) -> APIRefusal? {
         guard let eng = engine, phase == .ready else { return phase == .generating ? .busy : .notReady }
         servingLocalAPI = true
         phase = .generating
@@ -1947,6 +1947,7 @@ extension ChatSession {
             let resetOK = (try? eng.reset()) != nil
             if resetOK { self.primeNow(eng) }
             let result = stats
+            let endedCleanly = (result.rc == 0 && !flag.isStopped)
             DispatchQueue.main.async {
                 if !self.messages.isEmpty { self.pendingRecap = ChatArchive.recap(self.archivedMessages, maxTokens: 900) }
                 self.contextUsed = 0
@@ -1957,7 +1958,7 @@ extension ChatSession {
                 EventLog.add("local API reply, rc \(result.rc) \(result.errorName), \(result.generatedTokens) tok"
                     + String(format: " %.1f tok/s", result.decodeTokPerSec))
             }
-            done(result)
+            done(result, endedCleanly)
         }
         return nil
     }

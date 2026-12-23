@@ -214,6 +214,7 @@ final class LocalAPIServer: ObservableObject {
         let id = "chatcmpl-" + UUID().uuidString.lowercased().replacingOccurrences(of: "-", with: "").prefix(24)
         let stream = parsed.stream
         if stream { call.send(LocalAPICore.streamHead) }
+        let roleSent = Latch()
         let text = Accumulator()
         let streamFilter = StreamFilterBox(tools: parsed.tools, toolChoice: parsed.toolChoice)
         let refusal = chat.serveAPI(
@@ -225,23 +226,36 @@ final class LocalAPIServer: ObservableObject {
                 if stream {
                     let events = streamFilter.push(piece)
                     if !events.isEmpty {
-                        call.send(LocalAPICore.sseData(for: events, id: String(id), created: created))
+                        var payload = Data()
+                        if !roleSent.isSet {
+                            roleSent.set()
+                            payload += LocalAPICore.event(LocalAPICore.roleChunk(id: String(id), created: created))
+                        }
+                        payload += LocalAPICore.sseData(for: events, id: String(id), created: created)
+                        call.send(payload)
                     }
                 }
                 return call.gone.isSet
             },
-            done: { stats in
+            done: { stats, endedCleanly in
                 let finish = stats.generatedTokens >= parsed.maxTokens ? "length" : "stop"
+                let allowRepair = endedCleanly && finish == "stop"
                 if stats.rc != 0 && text.value.isEmpty {
                     let body = LocalAPICore.error(status: 500, "The model stopped with an error: \(stats.errorName)", type: "server_error")
                     if stream { call.finish(LocalAPICore.event(["error": ["message": stats.errorName, "type": "server_error"]]) + LocalAPICore.doneEvent) }
                     else { call.finish(body) }
                 } else if stream {
-                    let tail = streamFilter.finish(defaultFinish: finish)
-                    call.finish(LocalAPICore.sseData(for: tail, id: String(id), created: created)
-                                + LocalAPICore.doneEvent)
+                    let tail = streamFilter.finish(defaultFinish: finish, allowRepair: allowRepair)
+                    var payload = Data()
+                    if !roleSent.isSet {
+                        roleSent.set()
+                        payload += LocalAPICore.event(LocalAPICore.roleChunk(id: String(id), created: created))
+                    }
+                    payload += LocalAPICore.sseData(for: tail, id: String(id), created: created) + LocalAPICore.doneEvent
+                    call.finish(payload)
                 } else {
-                    let parsedReply = LocalAPICore.parseToolCalls(from: text.value, tools: parsed.tools, toolChoice: parsed.toolChoice)
+                    let parsedReply = LocalAPICore.parseToolCalls(from: text.value, tools: parsed.tools,
+                                                                  toolChoice: parsed.toolChoice, allowRepair: allowRepair)
                     call.finish(LocalAPICore.response(status: 200, json: LocalAPICore.completion(
                         id: String(id), created: created, text: parsedReply.text, toolCalls: parsedReply.toolCalls,
                         finish: finish, promptTokens: stats.promptTokens, completionTokens: stats.generatedTokens)))
@@ -322,9 +336,9 @@ private final class StreamFilterBox: @unchecked Sendable {
         return filter.push(piece)
     }
 
-    func finish(defaultFinish: String) -> [LocalAPICore.ToolStreamFilter.StreamEvent] {
+    func finish(defaultFinish: String, allowRepair: Bool) -> [LocalAPICore.ToolStreamFilter.StreamEvent] {
         lock.lock(); defer { lock.unlock() }
-        return filter.finish(defaultFinish: defaultFinish)
+        return filter.finish(defaultFinish: defaultFinish, allowRepair: allowRepair)
     }
 }
 

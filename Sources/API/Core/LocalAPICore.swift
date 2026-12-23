@@ -330,8 +330,8 @@ public enum LocalAPICore {
             if let desc = prop["description"] {
                 guard case .string = desc else { return APIError("\(pPath).description must be a string.") }
             }
-            if let rawEnum = prop["enum"], !isStringArray(rawEnum) {
-                return APIError("\(pPath).enum must be an array of strings.")
+            if let rawEnum = prop["enum"] {
+                guard case .array(let vals) = rawEnum, !vals.isEmpty else { return APIError("\(pPath).enum must be a non-empty array.") }
             }
             if let rawItems = prop["items"] {
                 guard case .object(let items) = rawItems else { return APIError("\(pPath).items must be an object.") }
@@ -342,7 +342,7 @@ public enum LocalAPICore {
     }
 
     private static func parseTools(_ raw: Any?) -> Result<[ToolDefinition], APIError> {
-        guard let raw else { return .success([]) }
+        guard let raw, !(raw is NSNull) else { return .success([]) }
         guard let entries = raw as? [Any] else { return .failure(APIError("tools must be an array.")) }
         var tools: [ToolDefinition] = []
         var names = Set<String>()
@@ -392,7 +392,9 @@ public enum LocalAPICore {
             switch s {
             case "auto": return .success(.auto)
             case "none": return .success(.none)
-            case "required": return .success(.required)
+            case "required":
+                guard !tools.isEmpty else { return .failure(APIError("tool_choice \"required\" requires at least one tool.")) }
+                return .success(.required)
             default:
                 return .failure(APIError("Invalid tool_choice \"\(s)\". Use auto, none, required, or a function object."))
             }
@@ -416,7 +418,7 @@ public enum LocalAPICore {
     }
 
     private static func parseMessageToolCalls(_ raw: Any?, role: String, idx: Int) -> Result<[ToolCall], APIError> {
-        guard let raw else { return .success([]) }
+        guard let raw, !(raw is NSNull) else { return .success([]) }
         guard role == "assistant" else {
             return .failure(APIError("messages[\(idx)].tool_calls are only allowed on assistant messages."))
         }
@@ -538,7 +540,7 @@ public enum LocalAPICore {
     public static let modelID = "qwen4-35b-a3b"
 
     public static func models(created: Int) -> [String: Any] {
-        let limits: [String: Any] = ["tools": true, "tool_choice_required": true]
+        let limits: [String: Any] = ["tools": true]
         let entry: [String: Any] = [
             "id": modelID, "object": "model", "created": created, "owned_by": "localfrontier",
             "capabilities": ["text_generation": true, "limits": limits] as [String: Any],
@@ -565,8 +567,9 @@ public enum LocalAPICore {
             ["id": $0.id, "type": "function", "function": ["name": $0.name, "arguments": $0.arguments]]
         }
         let message: [String: Any] = ["role": "assistant", "content": contentValue, "tool_calls": wireCalls]
+        let finishReason = (finish == "length") ? "length" : "tool_calls"
         return ["id": id, "object": "chat.completion", "created": created, "model": modelID,
-                "choices": [["index": 0, "message": message, "finish_reason": "tool_calls"]],
+                "choices": [["index": 0, "message": message, "finish_reason": finishReason]],
                 "usage": ["prompt_tokens": promptTokens, "completion_tokens": completionTokens,
                           "total_tokens": promptTokens + completionTokens]]
     }
