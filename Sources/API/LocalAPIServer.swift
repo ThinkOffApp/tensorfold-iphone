@@ -190,7 +190,7 @@ final class LocalAPIServer: ObservableObject {
         let created = Int(Date().timeIntervalSince1970)
         switch (req.method, req.path) {
         case ("GET", "/v1/models"):
-            call.finish(LocalAPICore.response(status: 200, json: LocalAPICore.models(created: created)))
+            call.finish(LocalAPICore.response(status: 200, json: LocalAPICore.models(created: created, contextWindow: ChatSession.contextTokens)))
         case ("POST", "/v1/chat/completions"):
             chatCompletion(req, call, created: created)
         case (_, "/v1/models"), (_, "/v1/chat/completions"):
