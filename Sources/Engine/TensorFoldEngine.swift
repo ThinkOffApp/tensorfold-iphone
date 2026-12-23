@@ -292,6 +292,15 @@ public extension TensorFoldEngine {
 /// as the full-precision weights in 87% of the steps, where the normal mode's 8-bit weights do in 97%. On by default
 /// since 12 Dec 2026 (an older install is switched to it once); the user can turn it off, the choice is stored, and
 /// `-tf.qwen4.fastMode NO` at launch sets it for one run.
+/// Opt-in 16K context window for Qwen4 on 10+ GiB RAM devices (off by default so 8 GB phones and short-chat users keep
+/// the full expert cache). Uses ~305 MiB extra memory in Fast Mode (index keys + draft head cache).
+public enum ExtendedContext {
+    public static let key = "tf.qwen4.extendedContext"
+    public static let minPhysicalBytes: UInt64 = 10 * 1024 * 1024 * 1024
+    public static var isOn: Bool { UserDefaults.standard.bool(forKey: key) }
+    public static var supportedOnThisDevice: Bool { ProcessInfo.processInfo.physicalMemory >= minPhysicalBytes }
+}
+
 public enum FastMode {
     public static let defaultsKey = "tf.qwen4.fastMode"
     private static let defaultOnceKey = "tf.qwen4.fastModeDefault1212"
@@ -422,10 +431,30 @@ public enum EngineMemory {
     /// free memory just after a load looks much larger than it is.
     nonisolated(unsafe) private static var expectedMB = 0
 
-    public static func effectiveCacheMB(for family: ModelFamily, requestedMB: Int? = nil) -> Int {
+    public static func contextTokens(for family: ModelFamily) -> Int {
+        contextTokens(for: family, physicalBytes: ProcessInfo.processInfo.physicalMemory,
+                      availableMB: Int(availableBytes() / 1048576), enabled: ExtendedContext.isOn)
+    }
+
+    /// Opt-in 16K context window for Qwen4 on 10+ GiB RAM devices with >= 5.6 GiB app headroom; 4096 otherwise.
+    static func contextTokens(for family: ModelFamily, physicalBytes: UInt64, availableMB: Int, enabled: Bool) -> Int {
+        guard family.isQwen4, enabled, physicalBytes >= ExtendedContext.minPhysicalBytes, availableMB >= 5600 else {
+            return 4096
+        }
+        return 16384
+    }
+
+    /// Conservative extra reserve over 4K (110 MB per 4K step covers Fast Mode's 305 MiB at 16K).
+    static func extraKVMB(for family: ModelFamily, contextTokens: Int) -> Int {
+        guard family.isQwen4, contextTokens > 4096 else { return 0 }
+        return ((contextTokens - 4096 + 4095) / 4096) * 110
+    }
+
+    public static func effectiveCacheMB(for family: ModelFamily, requestedMB: Int? = nil, contextTokens: Int = 4096) -> Int {
         let availableMB = Int(availableBytes() / 1048576)
+        let needMB = family.engineNeedMB + extraKVMB(for: family, contextTokens: contextTokens)
         return cacheMB(wantedMB: requestedMB ?? wantedCacheMB(for: family), availableMB: availableMB,
-                            needMB: family.engineNeedMB, voiceToComeMB: voiceInstalled && !voiceLoaded ? voiceNeedMB : 0, voiceIsComing: voiceLoading)
+                            needMB: needMB, voiceToComeMB: voiceInstalled && !voiceLoaded ? voiceNeedMB : 0, voiceIsComing: voiceLoading)
     }
 
     /// The voice loads after the chat model: its memory is kept free when 1024 MB of cache still fit beside it.
@@ -441,9 +470,10 @@ public enum EngineMemory {
 
     /// Whether this model still gets a usable cache (1024 MB, or less if it wants less) beside the loaded voice. When it
     /// does not, the voice is let go before the model loads: the chat matters more, and the system voice speaks.
-    public static func fitsBesideLoadedVoice(_ family: ModelFamily) -> Bool {
+    public static func fitsBesideLoadedVoice(_ family: ModelFamily, contextTokens: Int = 4096) -> Bool {
         let free = Int(availableBytes() / 1048576)
-        return free > 0 && free - family.engineNeedMB >= min(wantedCacheMB(for: family), 1024)
+        let need = family.engineNeedMB + extraKVMB(for: family, contextTokens: contextTokens)
+        return free > 0 && free - need >= min(wantedCacheMB(for: family), 1024)
     }
 
     /// Call just before a chat model loads.

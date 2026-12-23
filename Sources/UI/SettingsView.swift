@@ -100,6 +100,21 @@ struct SettingsView: View {
                                 )
                                 .disabled(busy)
                                 .opacity(busy ? 0.5 : 1)
+
+                                if ExtendedContext.supportedOnThisDevice {
+                                    rowDivider
+                                    toggleRow(
+                                        icon: "text.alignleft",
+                                        title: "Extended context (16K)",
+                                        subtitle: "Longer chats and documents · uses ~330 MB more RAM",
+                                        isOn: Binding(
+                                            get: { chat.extendedContext },
+                                            set: { chat.setExtendedContext($0) }
+                                        )
+                                    )
+                                    .disabled(busy)
+                                    .opacity(busy ? 0.5 : 1)
+                                }
                             }
 
                             if !chat.selectedModel.isSmall {

@@ -1232,7 +1232,7 @@ struct ContentView: View {
         if !fit.truncated { return doc.isPDF ? "\(pages) · \(tokens)" : tokens }
         if !doc.isPDF { return "first part only · \(tokens)" }
         if fit.pages == 0 { return "part of page 1 of \(doc.pageCount) only · \(tokens)" }
-        return "first \(fit.pages) of \(pages) only (context \(ChatSession.contextTokens) tokens) · \(tokens)"
+        return "first \(fit.pages) of \(pages) only (context \(chat.activeContextTokens) tokens) · \(tokens)"
     }
 
     private static func compactCount(_ n: Int) -> String {
