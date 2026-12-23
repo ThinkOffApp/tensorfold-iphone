@@ -715,4 +715,49 @@ final class LocalAPICoreTests: XCTestCase {
         let nullProps = #"{"messages":[{"role":"user","content":"hi"}],"tools":[{"type":"function","function":{"name":"f","parameters":{"type":"object","properties":null}}}]}"#
         XCTAssertEqual(try LocalAPICore.chatRequest(Data(nullProps.utf8)).get().tools.count, 1)
     }
+
+    func testSplitPromptSeparatesStaticSystemPrefixFromTurnBody() {
+        // Plain single user message: no systemPrefix.
+        let plain = LocalAPICore.splitPrompt(for: [.init(role: "user", content: "Just this")])
+        XCTAssertNil(plain.systemPrefix)
+        XCTAssertEqual(plain.userPrompt, "Just this")
+
+        // System + tools + multi-turn conversation: static prefix split cleanly from dynamic turn body.
+        let tools = [
+            LocalAPICore.ToolDefinition(name: "go_to", description: "Walk to coords"),
+            LocalAPICore.ToolDefinition(name: "look", description: "Look around"),
+        ]
+        let msgs = [
+            LocalAPICore.Message(role: "system", content: "You are a Minecraft bot."),
+            LocalAPICore.Message(role: "user", content: "Start."),
+            LocalAPICore.Message(role: "assistant", content: "", toolCalls: [.init(id: "c1", name: "look", arguments: "{}")]),
+            LocalAPICore.Message(role: "tool", content: "Oak trees nearby", toolCallID: "c1", name: "look"),
+            LocalAPICore.Message(role: "user", content: "Walk north."),
+        ]
+        let split = LocalAPICore.splitPrompt(for: msgs, tools: tools, toolChoice: .auto)
+        let prefix = split.systemPrefix ?? ""
+        XCTAssertTrue(prefix.contains("You are a Minecraft bot."))
+        XCTAssertTrue(prefix.contains("Available tools:"))
+        XCTAssertTrue(prefix.contains("go_to"))
+        XCTAssertFalse(prefix.contains("set_timer"))
+        XCTAssertFalse(split.userPrompt.contains("You are a Minecraft bot."))
+        XCTAssertFalse(split.userPrompt.contains("Available tools:"))
+        XCTAssertTrue(split.userPrompt.contains("Oak trees nearby"))
+        XCTAssertTrue(split.userPrompt.hasSuffix("Walk north."))
+
+        // Trailing role: "tool" message ends cleanly.
+        let toolMsgs = Array(msgs.dropLast())
+        let splitTool = LocalAPICore.splitPrompt(for: toolMsgs, tools: tools, toolChoice: .auto)
+        XCTAssertNotNil(splitTool.systemPrefix)
+        XCTAssertTrue(splitTool.userPrompt.hasSuffix("Continue based on the tool result(s) above."))
+
+        // tool_choice: .none with no system message yields nil prefix.
+        let noSysNone = LocalAPICore.splitPrompt(
+            for: [.init(role: "user", content: "Hi")],
+            tools: tools,
+            toolChoice: .none
+        )
+        XCTAssertNil(noSysNone.systemPrefix)
+        XCTAssertEqual(noSysNone.userPrompt, "Hi")
+    }
 }

@@ -70,6 +70,74 @@ extension LocalAPICore {
         return out + last.content
     }
 
+    /// Separates the static system + tool-schema prefix (cacheable across turns) from the dynamic turn body.
+    public struct SplitPrompt: Equatable, Sendable {
+        public let systemPrefix: String?
+        public let userPrompt: String
+        public init(systemPrefix: String?, userPrompt: String) {
+            self.systemPrefix = systemPrefix
+            self.userPrompt = userPrompt
+        }
+    }
+
+    /// Splits a request into an optional static `systemPrefix` (system instructions + tool definitions) and
+    /// dynamic `userPrompt` (conversation transcript + latest message). Never includes phone-local tools.
+    public static func splitPrompt(
+        for messages: [Message],
+        tools: [ToolDefinition] = [],
+        toolChoice: ToolChoice = .auto
+    ) -> SplitPrompt {
+        guard let last = messages.last else { return SplitPrompt(systemPrefix: nil, userPrompt: "") }
+        let effectiveTools: [ToolDefinition]
+        switch toolChoice {
+        case .none: effectiveTools = []
+        case .function(let name): effectiveTools = tools.filter { $0.name == name }
+        case .auto, .required: effectiveTools = tools
+        }
+        let system = messages
+            .filter { $0.role == "system" || $0.role == "developer" }
+            .map(\.content)
+            .filter { !$0.isEmpty }
+            .joined(separator: "\n")
+
+        var prefixParts: [String] = []
+        if !system.isEmpty { prefixParts.append("Instructions for this conversation:\n\(system)") }
+        if !effectiveTools.isEmpty { prefixParts.append(toolInstructions(tools: effectiveTools, toolChoice: toolChoice)) }
+        let prefix = prefixParts.isEmpty ? nil : prefixParts.joined(separator: "\n\n")
+
+        let hasToolHistory = messages.contains { $0.role == "tool" || !$0.toolCalls.isEmpty }
+        if last.role == "tool" {
+            let transcript = messages.filter { $0.role == "user" || $0.role == "assistant" || $0.role == "tool" }
+            var body = ""
+            if !transcript.isEmpty {
+                body += "The conversation so far:\n"
+                for m in transcript { body += formatTranscriptMessage(m) }
+                body += "\n"
+            }
+            body += "Continue based on the tool result(s) above."
+            return SplitPrompt(systemPrefix: prefix, userPrompt: body)
+        }
+
+        let earlier = messages.dropLast().filter {
+            hasToolHistory
+                ? ($0.role == "user" || $0.role == "assistant" || $0.role == "tool")
+                : ($0.role == "user" || $0.role == "assistant")
+        }
+        var body = ""
+        if !earlier.isEmpty {
+            body += "The conversation so far:\n"
+            for m in earlier {
+                body += hasToolHistory
+                    ? formatTranscriptMessage(m)
+                    : "\(m.role == "user" ? "User" : "Assistant"): \(m.content)\n"
+            }
+            body += "\nReply to the user's latest message:\n"
+        } else if !effectiveTools.isEmpty {
+            body += "User message:\n"
+        }
+        return SplitPrompt(systemPrefix: prefix, userPrompt: body + last.content)
+    }
+
     private static func formatTranscriptMessage(_ message: Message) -> String {
         switch message.role {
         case "user":

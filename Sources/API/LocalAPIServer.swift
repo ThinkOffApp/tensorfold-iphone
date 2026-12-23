@@ -219,8 +219,10 @@ final class LocalAPIServer: ObservableObject {
         let text = Accumulator()
         let streamFilter = StreamFilterBox(tools: parsed.tools, toolChoice: parsed.toolChoice)
         let trackTools = !parsed.tools.isEmpty && parsed.toolChoice != .none
+        let split = LocalAPICore.splitPrompt(for: parsed.messages, tools: parsed.tools, toolChoice: parsed.toolChoice)
         let refusal = chat.serveAPI(
-            prompt: LocalAPICore.prompt(for: parsed.messages, tools: parsed.tools, toolChoice: parsed.toolChoice),
+            prompt: split.userPrompt,
+            systemPrompt: split.systemPrefix,
             maxTokens: parsed.maxTokens,
             temperature: parsed.temperature,
             onPiece: { piece in
