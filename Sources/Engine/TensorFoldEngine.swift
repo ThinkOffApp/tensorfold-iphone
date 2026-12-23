@@ -307,6 +307,23 @@ public enum ExtendedContext {
 /// as the full-precision weights in 87% of the steps, where the normal mode's 8-bit weights do in 97%. On by default
 /// since 12 Dec 2026 (an older install is switched to it once); the user can turn it off, the choice is stored, and
 /// `-tf.qwen4.fastMode NO` at launch sets it for one run.
+/// Single-slot KV + GDN prefix snapshot cache for Local API turns on 10+ GiB RAM devices.
+/// Cost: ~75 MiB fixed GDN/conv state + ~23.2 MiB per 1K prefix tokens.
+/// - < 10 GiB (8 GB iPhone): disabled (0 MB)
+/// - 10–14 GiB (12 GB iPhone): 256 MB (~7.5K–7.8K prefix tokens)
+/// - >= 15 GiB (16 GB iPad Pro): 448 MB (~15K–16K prefix tokens)
+public enum PrefixCache {
+    public static let minPhysicalMemoryBytes: UInt64 = 10 * 1024 * 1024 * 1024
+    public static let highMemoryBytes: UInt64 = 15 * 1024 * 1024 * 1024
+    public static func budgetMB(forPhysicalMemory bytes: UInt64) -> Int {
+        if bytes >= highMemoryBytes { return 448 }
+        if bytes >= minPhysicalMemoryBytes { return 256 }
+        return 0
+    }
+    public static var budgetMB: Int { budgetMB(forPhysicalMemory: ProcessInfo.processInfo.physicalMemory) }
+    public static var isSupported: Bool { budgetMB > 0 }
+}
+
 public enum FastMode {
     public static let defaultsKey = "tf.qwen4.fastMode"
     private static let defaultOnceKey = "tf.qwen4.fastModeDefault1212"
@@ -772,6 +789,7 @@ public final class Qwen4Engine: TensorFoldEngine, @unchecked Sendable {
         // Set at every load (a launch value still wins), so switching modes changes it at the next load.
         Self.put("TF_QWEN4_EXPERT_FORECAST", String(fourBit ? FastMode.forecastExperts : config.forecastExperts))
         Self.put("TF_QWEN4_EXPERT_FORECAST_SRC", fourBit ? FastMode.forecastSource : "1")
+        Self.put("TF_QWEN4_PREFIX_CACHE_MB", PrefixCache.isSupported ? String(PrefixCache.budgetMB) : nil)
         setenv("TF_QWEN4_EXPERT_CACHE_MB", String(config.cacheMB), 1)
     }
 
@@ -916,12 +934,19 @@ public final class Qwen4Engine: TensorFoldEngine, @unchecked Sendable {
     /// True while the model's memory is a room's or Group mode's: it is told of web search only with the user's own key. Set
     /// on the engine queue at each clean start, read by the next turn.
     nonisolated(unsafe) static var roomSystemPrompt = false
+    /// Optional caller-supplied static prefix (system + tools) for a Local API request; never includes phone tools.
+    nonisolated(unsafe) public static var apiSystemPrompt: String? = nil
 
     /// Writes the system message for the engine. Returns whether it has the Canvas rule.
     private func refreshSystemEnv() -> Bool {
         var canvas = false
         let env = ProcessInfo.processInfo.environment
         if env["TF_VOICE_TEST"] != nil || (env["TF_QWEN4_AUTOCHAT"] == nil && env["TF_AUTOCHAT"] == nil), Self.launchSystemMessage == nil {
+            if Self.plainSystemPrompt, let custom = Self.apiSystemPrompt, !custom.isEmpty {
+                CanvasCore.ruleGiven = false
+                setenv("TF_QWEN4_SYSTEM", custom, 1)
+                return false
+            }
             // A small model does not know its own name, and gets no tools or page rule: long instructions confuse it.
             var sys = (family.isPlain ? "You are \(family.displayName). " : "") + Self.systemMessage
             if family == .qwen4Listed, let own = ListedModel.manifest?.instructions, !own.isEmpty { sys += " " + own }

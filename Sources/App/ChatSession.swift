@@ -2555,7 +2555,7 @@ extension ChatSession {
     /// conversation is not the one on screen). The chat on screen stays as it is and is given back to the model, as with
     /// a long chat, with the next chat message. `onPiece` returns true to stop (the caller went away); Stop in the app
     /// also stops it. `done` gets the answer and whether it was stopped on this phone, and runs on the main thread, once the next request can start.
-    func serveAPI(prompt: String, maxTokens: Int, temperature: Float,
+    func serveAPI(prompt: String, systemPrompt: String? = nil, maxTokens: Int, temperature: Float,
                   onPiece: @escaping (String) -> Bool,
                   done: @escaping (TurnStats, String, Bool) -> Void) -> APIRefusal? {
         guard let eng = engine, phase == .ready else { return phase == .generating ? .busy : .notReady }
@@ -2574,21 +2574,38 @@ extension ChatSession {
             var stats: TurnStats
             do {
                 Qwen4Engine.plainSystemPrompt = true   // no phone tools for a caller on the network
+                Qwen4Engine.apiSystemPrompt = systemPrompt
                 try eng.reset()
+                let primeStats = eng.prime()
+                Qwen4Engine.apiSystemPrompt = nil
                 Qwen4Engine.plainSystemPrompt = false
                 stats = eng.generate(prompt: prompt, maxTokens: maxTokens, temperature: temperature) { piece in
                     raw += piece
                     return onPiece(mayThink ? growth.add(piece) : piece) || flag.isStopped
                 }
                 if mayThink { _ = onPiece(growth.end()) }
+                if primeStats.rc == 0 && primeStats.contextTokens > 0 {
+                    stats = TurnStats(
+                        rc: stats.rc, loadSeconds: stats.loadSeconds,
+                        prefillSeconds: primeStats.prefillSeconds + stats.prefillSeconds,
+                        decodeSeconds: stats.decodeSeconds,
+                        prefillTokPerSec: stats.prefillTokPerSec, decodeTokPerSec: stats.decodeTokPerSec,
+                        promptTokens: primeStats.contextTokens + stats.promptTokens,
+                        generatedTokens: stats.generatedTokens, contextTokens: stats.contextTokens,
+                        peakFootprintBytes: stats.peakFootprintBytes,
+                        currentFootprintBytes: stats.currentFootprintBytes, errorName: stats.errorName
+                    )
+                }
             } catch {
+                Qwen4Engine.apiSystemPrompt = nil
                 Qwen4Engine.plainSystemPrompt = false
                 stats = TurnStats(rc: -1, errorName: error.localizedDescription)
             }
             let stopped = flag.isStopped
+            // Reset without re-priming phone tools so the cached API prefix snapshot stays warm for the next request.
             let resetOK = (try? eng.reset()) != nil
-            if resetOK { self.primeNow(eng) }
             let result = stats, text = mayThink ? Thoughts.answer(raw, finished: true) : raw
+            let endedCleanly = (result.rc == 0 && !stopped)
             DispatchQueue.main.async {
                 if !self.messages.isEmpty { self.pendingRecap = ChatArchive.recap(self.archivedMessages, maxTokens: 900) }
                 self.contextUsed = 0
