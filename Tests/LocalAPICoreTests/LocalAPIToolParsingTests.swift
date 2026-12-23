@@ -553,4 +553,493 @@ final class LocalAPIToolParsingTests: XCTestCase {
         XCTAssertEqual(parsed.toolCalls.count, 1)
         XCTAssertEqual(parsed.toolCalls[0].arguments, #"{"command":"ls"}"#)
     }
+
+    func testRun81HybridFunctionJSONToolAliasAndCallSyntax() {
+        let place = LocalAPICore.ToolDefinition(
+            name: "place",
+            parameters: [
+                "type": .string("object"),
+                "properties": .object([
+                    "x": .object(["type": .string("integer")]),
+                    "y": .object(["type": .string("integer")]),
+                    "z": .object(["type": .string("integer")]),
+                    "block": .object(["type": .string("string")]),
+                ]),
+                "required": .array([.string("x"), .string("y"), .string("z"), .string("block")]),
+            ]
+        )
+        let manageChest = LocalAPICore.ToolDefinition(
+            name: "manage_chest",
+            parameters: [
+                "type": .string("object"),
+                "properties": .object([
+                    "direction": .object(["type": .string("string")]),
+                    "items": .object([
+                        "type": .string("array"),
+                        "items": .object([
+                            "type": .string("object"),
+                            "properties": .object([
+                                "item": .object(["type": .string("string")]),
+                                "count": .object(["type": .string("integer")]),
+                            ]),
+                        ]),
+                    ]),
+                ]),
+            ]
+        )
+        let gather = LocalAPICore.ToolDefinition(
+            name: "gather",
+            parameters: [
+                "type": .string("object"),
+                "properties": .object([
+                    "block": .object(["type": .string("string")]),
+                    "count": .object(["type": .string("integer")]),
+                ]),
+            ]
+        )
+        let flee = LocalAPICore.ToolDefinition(name: "flee")
+        let tools = [place, manageChest, gather, flee]
+
+        // 1. Hybrid <function=place>\n{...} (closed, with </function>, bare, unclosed).
+        for raw in [
+            "<tool_call>\n<function=place>\n{\"x\": -59, \"y\": 63, \"z\": 90, \"block\": \"crafting_table\"}\n</tool_call>",
+            "<tool_call>\n<function=place>\n{\"x\": -59, \"y\": 63, \"z\": 90, \"block\": \"crafting_table\"}\n</function>\n</tool_call>",
+            "<function=place>\n{\"x\": -59, \"y\": 63, \"z\": 90, \"block\": \"crafting_table\"}\n</function>",
+            "<tool_call>\n<function=place>\n{\"x\": -59, \"y\": 63, \"z\": 90, \"block\": \"crafting_table\"}",
+        ] {
+            let p = LocalAPICore.parseToolCalls(from: raw, tools: tools, allowRepair: true, idGenerator: fixedIDs())
+            XCTAssertEqual(p.text, "", "Expected clean text for: \(raw)")
+            XCTAssertEqual(p.toolCalls.count, 1, "Expected 1 call for: \(raw)")
+            XCTAssertEqual(p.toolCalls.first?.name, "place", "Wrong name for: \(raw)")
+            XCTAssertEqual(p.toolCalls.first?.arguments, #"{"block":"crafting_table","x":-59,"y":63,"z":90}"#, raw)
+        }
+
+        // With allowRepair: false, closed hybrid succeeds while unclosed hybrid is refused.
+        let closedHybrid = "<tool_call>\n<function=place>\n{\"x\": -59, \"y\": 63, \"z\": 90, \"block\": \"crafting_table\"}\n</tool_call>"
+        XCTAssertEqual(LocalAPICore.parseToolCalls(from: closedHybrid, tools: tools, allowRepair: false, idGenerator: fixedIDs()).toolCalls.count, 1)
+        let unclosedHybrid = "<tool_call>\n<function=place>\n{\"x\": -59, \"y\": 63, \"z\": 90, \"block\": \"crafting_table\"}"
+        XCTAssertTrue(LocalAPICore.parseToolCalls(from: unclosedHybrid, tools: tools, allowRepair: false, idGenerator: fixedIDs()).toolCalls.isEmpty)
+
+        // 2. JSON "tool" alias (closed and unclosed at EOS with allowRepair: true).
+        for raw in [
+            "<tool_call>\n{\"tool\": \"manage_chest\", \"parameters\": {\"direction\": \"withdraw\", \"items\": [{\"item\": \"oak_log\", \"count\": \"4\"}]}}\n</tool_call>",
+            "<tool_call>\n{\"tool\": \"manage_chest\", \"parameters\": {\"direction\": \"withdraw\", \"items\": [{\"item\": \"oak_log\", \"count\": \"4\"}]}}",
+        ] {
+            let p = LocalAPICore.parseToolCalls(from: raw, tools: tools, allowRepair: true, idGenerator: fixedIDs())
+            XCTAssertEqual(p.text, "", raw)
+            XCTAssertEqual(p.toolCalls.count, 1, raw)
+            XCTAssertEqual(p.toolCalls.first?.name, "manage_chest", raw)
+            XCTAssertEqual(p.toolCalls.first?.arguments, #"{"direction":"withdraw","items":[{"count":4,"item":"oak_log"}]}"#, raw)
+        }
+
+        // 3. Function-call syntax inside <tool_call>.
+        let callClosed = "<tool_call>\n gather({\"block\":\"oak_log\",\"count\":8})\n</tool_call>"
+        let pCallClosed = LocalAPICore.parseToolCalls(from: callClosed, tools: tools, allowRepair: false, idGenerator: fixedIDs())
+        XCTAssertEqual(pCallClosed.text, "")
+        XCTAssertEqual(pCallClosed.toolCalls.count, 1)
+        XCTAssertEqual(pCallClosed.toolCalls[0].name, "gather")
+        XCTAssertEqual(pCallClosed.toolCalls[0].arguments, #"{"block":"oak_log","count":8}"#)
+
+        let callUnclosed = "<tool_call>\n gather({\"block\":\"oak_log\",\"count\":\"8\"})"
+        let pCallUnclosed = LocalAPICore.parseToolCalls(from: callUnclosed, tools: tools, allowRepair: true, idGenerator: fixedIDs())
+        XCTAssertEqual(pCallUnclosed.text, "")
+        XCTAssertEqual(pCallUnclosed.toolCalls.count, 1)
+        XCTAssertEqual(pCallUnclosed.toolCalls[0].arguments, #"{"block":"oak_log","count":8}"#)
+        XCTAssertTrue(LocalAPICore.parseToolCalls(from: callUnclosed, tools: tools, allowRepair: false, idGenerator: fixedIDs()).toolCalls.isEmpty)
+
+        for raw in ["<tool_call>\n flee()", "<tool_call>\n flee()\n</tool_c"] {
+            let p = LocalAPICore.parseToolCalls(from: raw, tools: tools, allowRepair: true, idGenerator: fixedIDs())
+            XCTAssertEqual(p.text, "", raw)
+            XCTAssertEqual(p.toolCalls.count, 1, raw)
+            XCTAssertEqual(p.toolCalls.first?.name, "flee", raw)
+            XCTAssertEqual(p.toolCalls.first?.arguments, "{}", raw)
+        }
+    }
+
+    func testHallucinatedToolResultAfterToolCallIsStripped() {
+        let place = LocalAPICore.ToolDefinition(
+            name: "place",
+            parameters: [
+                "type": .string("object"),
+                "properties": .object(["block": .object(["type": .string("string")])]),
+            ]
+        )
+        let flee = LocalAPICore.ToolDefinition(name: "flee")
+        let tools = [place, flee]
+
+        let hallu1 = "<tool_call>\n<function=place>\n<parameter=block>torch</parameter>\n</function>\n</tool_call>\n<tool_result place, id=call_1>\n{\"ok\":true}\n</tool_result>\nDone! I placed it."
+        let p1 = LocalAPICore.parseToolCalls(from: hallu1, tools: tools, idGenerator: fixedIDs())
+        XCTAssertEqual(p1.text, "")
+        XCTAssertEqual(p1.toolCalls.count, 1)
+        XCTAssertEqual(p1.toolCalls[0].name, "place")
+        XCTAssertEqual(p1.toolCalls[0].arguments, #"{"block":"torch"}"#)
+
+        let hallu2 = "<tool_call>\n<function=place>\n<parameter=block>torch</parameter>\n</function>\n</tool_call>\n<tool_result>{\"ok\":true}</tool_result>\n<tool_call><function=flee></function></tool_call>"
+        let p2 = LocalAPICore.parseToolCalls(from: hallu2, tools: tools, idGenerator: fixedIDs())
+        XCTAssertEqual(p2.text, "")
+        XCTAssertEqual(p2.toolCalls.count, 1)
+        XCTAssertEqual(p2.toolCalls[0].name, "place")
+
+        // <tool_result> inside a fenced code block before any tool call is preserved as prose.
+        let fenced = "Example:\n```\n<tool_result>{\"ok\":true}</tool_result>\n```"
+        let p3 = LocalAPICore.parseToolCalls(from: fenced, tools: tools, idGenerator: fixedIDs())
+        XCTAssertTrue(p3.toolCalls.isEmpty)
+        XCTAssertEqual(p3.text, fenced)
+    }
+
+    func testLiveSystemSplitQwen4Variants() {
+        let observe = LocalAPICore.ToolDefinition(name: "observe_world")
+        let flee = LocalAPICore.ToolDefinition(name: "flee")
+        let gather = LocalAPICore.ToolDefinition(
+            name: "gather",
+            parameters: [
+                "type": .string("object"),
+                "properties": .object([
+                    "resource": .object(["type": .string("string")]),
+                    "count": .object(["type": .string("integer")]),
+                ]),
+            ]
+        )
+        let goTo = LocalAPICore.ToolDefinition(
+            name: "go_to",
+            parameters: [
+                "type": .string("object"),
+                "properties": .object([
+                    "x": .object(["type": .string("integer")]),
+                    "y": .object(["type": .string("integer")]),
+                    "z": .object(["type": .string("integer")]),
+                ]),
+            ]
+        )
+        let manageChest = LocalAPICore.ToolDefinition(
+            name: "manage_chest",
+            parameters: [
+                "type": .string("object"),
+                "properties": .object([
+                    "direction": .object(["type": .string("string")]),
+                    "items": .object(["type": .string("array")]),
+                ]),
+            ]
+        )
+        let tools = [observe, flee, gather, goTo, manageChest]
+
+        // 1. </tool> closer inside scanQwenXML.
+        let p1 = LocalAPICore.parseToolCalls(from: "<tool_call>\n<function=observe_world>\n</tool>", tools: tools, idGenerator: fixedIDs())
+        XCTAssertEqual(p1.text, "")
+        XCTAssertEqual(p1.toolCalls, [.init(id: "call_test_1", name: "observe_world", arguments: "{}")])
+
+        // 2. Bare <TOOL_NAME> tag (with and without <parameter=...>).
+        let p2a = LocalAPICore.parseToolCalls(from: "<tool_call>\n<flee>\n</tool_call>", tools: tools, idGenerator: fixedIDs())
+        XCTAssertEqual(p2a.text, "")
+        XCTAssertEqual(p2a.toolCalls, [.init(id: "call_test_1", name: "flee", arguments: "{}")])
+
+        let p2b = LocalAPICore.parseToolCalls(
+            from: "<tool_call>\n<gather>\n<parameter=resource>\noak_log\n</parameter>\n<parameter=count>\n4\n</parameter>\n</tool_call>",
+            tools: tools, idGenerator: fixedIDs()
+        )
+        XCTAssertEqual(p2b.text, "")
+        XCTAssertEqual(p2b.toolCalls, [.init(id: "call_test_1", name: "gather", arguments: #"{"count":4,"resource":"oak_log"}"#)])
+
+        // 3. Bare function=NAME (missing < and >) inside <tool_call>.
+        let p3 = LocalAPICore.parseToolCalls(
+            from: "<tool_call>\nfunction=go_to\n<parameter=x>\n103\n</parameter>\n<parameter=y>\n64\n</parameter>\n<parameter=z>\n203\n</parameter>\n</function>\n</tool_call>",
+            tools: tools, idGenerator: fixedIDs()
+        )
+        XCTAssertEqual(p3.text, "")
+        XCTAssertEqual(p3.toolCalls, [.init(id: "call_test_1", name: "go_to", arguments: #"{"x":103,"y":64,"z":203}"#)])
+
+        // 4. Wrapper JSON {"tool_calls": [{"tool": ..., "parameters": ...}]}.
+        let wrap = "{\n  \"tool_calls\": [{\"tool\": \"manage_chest\", \"parameters\": {\"direction\": \"withdraw\", \"items\": [{\"count\": 2, \"item\": \"oak_log\"}, {\"count\": 3, \"item\": \"coal\"}]}}]\n}"
+        let p4 = LocalAPICore.parseToolCalls(from: wrap, tools: tools, idGenerator: fixedIDs())
+        XCTAssertEqual(p4.text, "")
+        XCTAssertEqual(p4.toolCalls, [.init(id: "call_test_1", name: "manage_chest", arguments: #"{"direction":"withdraw","items":[{"count":2,"item":"oak_log"},{"count":3,"item":"coal"}]}"#)])
+
+        // 5. function=NAME(k:v, ...) unquoted key:value syntax inside <tool_call>.
+        let kv = "<tool_call>\nfunction=manage_chest(direction:deposit, items:[{\"count\":16,\"item\":\"cobblestone\"},{\"count\":20,\"item\":\"dirt\"}])"
+        let p5 = LocalAPICore.parseToolCalls(from: kv, tools: tools, allowRepair: true, idGenerator: fixedIDs())
+        XCTAssertEqual(p5.text, "")
+        XCTAssertEqual(p5.toolCalls, [.init(id: "call_test_1", name: "manage_chest", arguments: #"{"direction":"deposit","items":[{"count":16,"item":"cobblestone"},{"count":20,"item":"dirt"}]}"#)])
+    }
+
+    func testSuite75BareFencedJSONMalformedOpenerAndPartialSecondCall() {
+        let goTo = LocalAPICore.ToolDefinition(
+            name: "go_to",
+            parameters: [
+                "type": .string("object"),
+                "properties": .object([
+                    "x": .object(["type": .string("integer")]),
+                    "y": .object(["type": .string("integer")]),
+                    "z": .object(["type": .string("integer")]),
+                ]),
+            ]
+        )
+        let breakBlock = LocalAPICore.ToolDefinition(
+            name: "break_block",
+            parameters: [
+                "type": .string("object"),
+                "properties": .object([
+                    "x": .object(["type": .string("integer")]),
+                    "y": .object(["type": .string("integer")]),
+                    "z": .object(["type": .string("integer")]),
+                ]),
+            ]
+        )
+        let inventory = LocalAPICore.ToolDefinition(name: "inventory")
+        let wall = LocalAPICore.ToolDefinition(name: "build_perimeter_wall")
+        let manageChest = LocalAPICore.ToolDefinition(
+            name: "manage_chest",
+            parameters: [
+                "type": .string("object"),
+                "properties": .object([
+                    "direction": .object(["type": .string("string")]),
+                    "items": .object(["type": .string("array")]),
+                ]),
+            ]
+        )
+        let postChat = LocalAPICore.ToolDefinition(
+            name: "post_chat",
+            parameters: [
+                "type": .string("object"),
+                "properties": .object(["text": .object(["type": .string("string")])]),
+            ]
+        )
+        let tools = [goTo, breakBlock, inventory, wall, manageChest, postChat]
+
+        // 1. Bare JSON with "tool" + "params".
+        let p1 = LocalAPICore.parseToolCalls(
+            from: #"{"tool": "go_to", "params": {"x": -394, "y": 66, "z": -530}}"#,
+            tools: tools, idGenerator: fixedIDs()
+        )
+        XCTAssertEqual(p1.text, "")
+        XCTAssertEqual(p1.toolCalls, [.init(id: "call_test_1", name: "go_to", arguments: #"{"x":-394,"y":66,"z":-530}"#)])
+
+        // 2. Lead header + fenced JSON with "tool_name".
+        let p2 = LocalAPICore.parseToolCalls(
+            from: "#Tool Call:\n```json\n{\"tool_name\":\"break_block\",\"parameters\":{\"x\":1,\"y\":2,\"z\":3}}\n```",
+            tools: tools, idGenerator: fixedIDs()
+        )
+        XCTAssertEqual(p2.text, "")
+        XCTAssertEqual(p2.toolCalls, [.init(id: "call_test_1", name: "break_block", arguments: #"{"x":1,"y":2,"z":3}"#)])
+
+        // 3. Whole-reply bare-backtick fenced <tool_call> (closed & unclosed with allowRepair: true).
+        for raw in [
+            "```\n<tool_call>\n<function=inventory>\n</tool_call>\n```",
+            "```\n<tool_call>\n<function=inventory>\n</tool_call>",
+        ] {
+            let p = LocalAPICore.parseToolCalls(from: raw, tools: tools, allowRepair: true, idGenerator: fixedIDs())
+            XCTAssertEqual(p.text, "", raw)
+            XCTAssertEqual(p.toolCalls, [.init(id: "call_test_1", name: "inventory", arguments: "{}")], raw)
+        }
+
+        // 4. Malformed opener >TOOL_NAME> inside <tool_call> (closed & unclosed with allowRepair: true).
+        for raw in [
+            "<tool_call>\n>build_perimeter_wall>\n</tool_call>",
+            "<tool_call>\n>build_perimeter_wall>",
+        ] {
+            let p = LocalAPICore.parseToolCalls(from: raw, tools: tools, allowRepair: true, idGenerator: fixedIDs())
+            XCTAssertEqual(p.text, "", raw)
+            XCTAssertEqual(p.toolCalls, [.init(id: "call_test_1", name: "build_perimeter_wall", arguments: "{}")], raw)
+        }
+
+        // 5. Prose before <tool_call> with "params".
+        let p5 = LocalAPICore.parseToolCalls(
+            from: "Withdrawing logs.\n<tool_call>\n{\"tool\":\"manage_chest\",\"params\":{\"direction\":\"withdraw\",\"items\":[{\"item\":\"oak_log\",\"count\":4}]}}\n</tool_call>",
+            tools: tools, idGenerator: fixedIDs()
+        )
+        XCTAssertEqual(p5.text, "Withdrawing logs.")
+        XCTAssertEqual(p5.toolCalls, [.init(id: "call_test_1", name: "manage_chest", arguments: #"{"direction":"withdraw","items":[{"count":4,"item":"oak_log"}]}"#)])
+
+        // 6. Complete call #1 + truncated call #2 at allowRepair: false keeps #1 and drops raw XML leak.
+        let p6 = LocalAPICore.parseToolCalls(
+            from: "<tool_call><function=post_chat><parameter=text>CLAIM: wall</parameter></function></tool_call>\n<tool_call>\n<function=build_perimeter_wall><parameter=x>10",
+            tools: tools, allowRepair: false, idGenerator: fixedIDs()
+        )
+        XCTAssertEqual(p6.text, "")
+        XCTAssertEqual(p6.toolCalls, [.init(id: "call_test_1", name: "post_chat", arguments: #"{"text":"CLAIM: wall"}"#)])
+    }
+
+    func testMCPBareToolNameInsideToolCallAndMultiCall() {
+        let getSleep = LocalAPICore.ToolDefinition(
+            name: "get_sleep",
+            parameters: [
+                "type": .string("object"),
+                "properties": .object(["start": .object(["type": .string("string")])]),
+            ]
+        )
+        let createTask = LocalAPICore.ToolDefinition(
+            name: "vikunja_create_task",
+            parameters: [
+                "type": .string("object"),
+                "properties": .object([
+                    "project_id": .object(["type": .string("integer")]),
+                    "title": .object(["type": .string("string")]),
+                ]),
+            ]
+        )
+        let kgAdd = LocalAPICore.ToolDefinition(
+            name: "mempalace_kg_add",
+            parameters: [
+                "type": .string("object"),
+                "properties": .object([
+                    "subject": .object(["type": .string("string")]),
+                    "predicate": .object(["type": .string("string")]),
+                ]),
+            ]
+        )
+        let createNote = LocalAPICore.ToolDefinition(
+            name: "apple_notes_create_note",
+            parameters: [
+                "type": .string("object"),
+                "properties": .object([
+                    "title": .object(["type": .string("string")]),
+                    "body": .object(["type": .string("string")]),
+                ]),
+            ]
+        )
+        let tools = [getSleep, createTask, kgAdd, createNote]
+
+        let p1 = LocalAPICore.parseToolCalls(
+            from: "<tool_call>\nget_sleep>\n<parameter=start>\n2026-12-01\n</parameter>\n</tool_call>",
+            tools: tools, idGenerator: fixedIDs()
+        )
+        XCTAssertEqual(p1.text, "")
+        XCTAssertEqual(p1.toolCalls, [.init(id: "call_test_1", name: "get_sleep", arguments: #"{"start":"2026-12-01"}"#)])
+
+        let p2 = LocalAPICore.parseToolCalls(
+            from: "<tool_call>\nvikunja_create_task\n<parameter=project_id>\n12\n</parameter>\n<parameter=title>\nShip it\n</parameter>\n</tool_call>",
+            tools: tools, idGenerator: fixedIDs()
+        )
+        XCTAssertEqual(p2.text, "")
+        XCTAssertEqual(p2.toolCalls, [.init(id: "call_test_1", name: "vikunja_create_task", arguments: #"{"project_id":12,"title":"Ship it"}"#)])
+
+        let multi = """
+        <tool_call>
+        mempalace_kg_add>
+        <parameter=subject>
+        LocalFrontier
+        </parameter>
+        <parameter=predicate>
+        supports_mcp
+        </parameter>
+        </function>
+        </tool_call>
+        <tool_call>
+        apple_notes_create_note
+        <parameter=title>
+        Summary
+        </parameter>
+        <parameter=body>
+        Done
+        </parameter>
+        </tool_call>
+        """
+        let p3 = LocalAPICore.parseToolCalls(from: multi, tools: tools, idGenerator: fixedIDs())
+        XCTAssertEqual(p3.text, "")
+        XCTAssertEqual(p3.toolCalls, [
+            .init(id: "call_test_1", name: "mempalace_kg_add", arguments: #"{"predicate":"supports_mcp","subject":"LocalFrontier"}"#),
+            .init(id: "call_test_2", name: "apple_notes_create_note", arguments: #"{"body":"Done","title":"Summary"}"#),
+        ])
+
+        let unknown = "<tool_call>\nunknown_mcp_tool\n<parameter=x>1</parameter>\n</tool_call>"
+        let p4 = LocalAPICore.parseToolCalls(from: unknown, tools: tools, idGenerator: fixedIDs())
+        XCTAssertTrue(p4.toolCalls.isEmpty)
+    }
+
+    func testWallbotCallStyleVariantsAndPluralToolCalls() {
+        let manageChest = LocalAPICore.ToolDefinition(
+            name: "manage_chest",
+            parameters: [
+                "type": .string("object"),
+                "properties": .object([
+                    "direction": .object(["type": .string("string")]),
+                    "items": .object(["type": .string("array")]),
+                ]),
+            ]
+        )
+        let observe = LocalAPICore.ToolDefinition(
+            name: "observe_world",
+            parameters: [
+                "type": .string("object"),
+                "properties": .object(["range": .object(["type": .string("integer")])]),
+            ]
+        )
+        let postChat = LocalAPICore.ToolDefinition(
+            name: "post_chat",
+            parameters: [
+                "type": .string("object"),
+                "properties": .object(["text": .object(["type": .string("string")])]),
+            ]
+        )
+        let door = LocalAPICore.ToolDefinition(
+            name: "go_through_door",
+            parameters: [
+                "type": .string("object"),
+                "properties": .object([
+                    "x": .object(["type": .string("integer")]),
+                    "y": .object(["type": .string("integer")]),
+                    "z": .object(["type": .string("integer")]),
+                    "to": .object(["type": .string("string")]),
+                ]),
+            ]
+        )
+        let gather = LocalAPICore.ToolDefinition(
+            name: "gather",
+            parameters: [
+                "type": .string("object"),
+                "properties": .object([
+                    "resource": .object(["type": .string("string")]),
+                    "count": .object(["type": .string("integer")]),
+                ]),
+            ]
+        )
+        let flee = LocalAPICore.ToolDefinition(name: "flee")
+        let tools = [manageChest, observe, postChat, door, gather, flee]
+
+        // 1a. <tool_call> <function=manage_chest({...})
+        let p1a = LocalAPICore.parseToolCalls(
+            from: #"<tool_call> <function=manage_chest({"direction":"withdraw","items":[{"item":"oak_log","count":4}]})"#,
+            tools: tools, allowRepair: true, idGenerator: fixedIDs()
+        )
+        XCTAssertEqual(p1a.text, "")
+        XCTAssertEqual(p1a.toolCalls, [.init(id: "call_test_1", name: "manage_chest", arguments: #"{"direction":"withdraw","items":[{"count":4,"item":"oak_log"}]}"#)])
+
+        // 1b. <tool_call> <function=observe_world({"range":16})}
+        let p1b = LocalAPICore.parseToolCalls(
+            from: #"<tool_call> <function=observe_world({"range":16})}"#,
+            tools: tools, allowRepair: true, idGenerator: fixedIDs()
+        )
+        XCTAssertEqual(p1b.text, "")
+        XCTAssertEqual(p1b.toolCalls, [.init(id: "call_test_1", name: "observe_world", arguments: #"{"range":16}"#)])
+
+        // 2. <tool_call> /manage_chest({...})
+        let p2 = LocalAPICore.parseToolCalls(
+            from: #"<tool_call> /manage_chest({"direction":"withdraw","items":[{"item":"oak_log","count":4}]})"#,
+            tools: tools, allowRepair: true, idGenerator: fixedIDs()
+        )
+        XCTAssertEqual(p2.text, "")
+        XCTAssertEqual(p2.toolCalls, [.init(id: "call_test_1", name: "manage_chest", arguments: #"{"direction":"withdraw","items":[{"count":4,"item":"oak_log"}]}"#)])
+
+        // 3. <tool_calls> numbered call-style list (unclosed with allowRepair: true & closed with allowRepair: false).
+        let listBody = #"<tool_calls> 1. post_chat({"text":"CLAIM: wall"}) 2. go_through_door({"x":1,"y":64,"z":2,"to":"outside"}) 3. gather({"resource":"oak_log","count":8})"#
+        let expectedCalls: [LocalAPICore.ToolCall] = [
+            .init(id: "call_test_1", name: "post_chat", arguments: #"{"text":"CLAIM: wall"}"#),
+            .init(id: "call_test_2", name: "go_through_door", arguments: #"{"to":"outside","x":1,"y":64,"z":2}"#),
+            .init(id: "call_test_3", name: "gather", arguments: #"{"count":8,"resource":"oak_log"}"#),
+        ]
+        let p3a = LocalAPICore.parseToolCalls(from: listBody, tools: tools, allowRepair: true, idGenerator: fixedIDs())
+        XCTAssertEqual(p3a.text, "")
+        XCTAssertEqual(p3a.toolCalls, expectedCalls)
+
+        let p3b = LocalAPICore.parseToolCalls(from: listBody + "</tool_calls>", tools: tools, allowRepair: false, idGenerator: fixedIDs())
+        XCTAssertEqual(p3b.text, "")
+        XCTAssertEqual(p3b.toolCalls, expectedCalls)
+
+        // Regression guard: <function=flee()> XML form still works.
+        let pReg = LocalAPICore.parseToolCalls(
+            from: "<tool_call>\n<function=flee()>\n</function>\n</tool_call>",
+            tools: tools, idGenerator: fixedIDs()
+        )
+        XCTAssertEqual(pReg.text, "")
+        XCTAssertEqual(pReg.toolCalls, [.init(id: "call_test_1", name: "flee", arguments: "{}")])
+    }
 }
