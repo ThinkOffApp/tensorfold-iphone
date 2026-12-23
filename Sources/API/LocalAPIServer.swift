@@ -33,6 +33,9 @@ final class LocalAPIServer: ObservableObject {
     weak var chat: ChatSession?
     private var listener: NWListener?
     private let net = DispatchQueue(label: "tensorfold.localapi")
+    private var pendingQueue = LocalAPICore.RequestQueue<QueuedCall>(maxDepth: 8)
+    private static let queueTimeout: TimeInterval = 60
+    private static let busyMessage = "The model is answering another question. Try again in a moment."
 
     func setEnabled(_ on: Bool) {
         enabled = on
@@ -92,6 +95,7 @@ final class LocalAPIServer: ObservableObject {
     func start() {
         guard listener == nil else { return }
         if key.isEmpty { newKey() }
+        bindReadyHook()
         problem = nil
         do {
             let params = NWParameters.tcp
@@ -115,6 +119,46 @@ final class LocalAPIServer: ObservableObject {
         listener?.cancel()
         listener = nil
         listening = false
+        for item in pendingQueue.drainAll() {
+            item.call.conn.cancel()
+        }
+    }
+
+    private func bindReadyHook() {
+        chat?.onLocalAPIReady = { [weak self] in
+            self?.drainQueue()
+        }
+    }
+
+    private func drainQueue() {
+        guard let chat, chat.phase == .ready else { return }
+        let now = Date().timeIntervalSinceReferenceDate
+        while let next = pendingQueue.popNext(
+            now: now,
+            maxWait: Self.queueTimeout,
+            isCancelled: { $0.call.gone.isSet },
+            onExpired: { $0.call.finish(LocalAPICore.error(status: 503, Self.busyMessage, type: "server_error")) }
+        ) {
+            let refusal = startCompletion(next.parsed, next.call, created: next.created, chat: chat)
+            if refusal == .busy {
+                _ = pendingQueue.enqueue(next, now: now, isCancelled: { $0.call.gone.isSet })
+                break
+            } else if refusal == .notReady {
+                next.call.finish(LocalAPICore.error(status: 503, "The model is not ready yet (loading or stopped).",
+                                                    type: "server_error"))
+                continue
+            }
+            break
+        }
+    }
+
+    private func expireQueued() {
+        pendingQueue.expireStale(
+            now: Date().timeIntervalSinceReferenceDate,
+            maxWait: Self.queueTimeout,
+            isCancelled: { $0.call.gone.isSet },
+            onExpired: { $0.call.finish(LocalAPICore.error(status: 503, Self.busyMessage, type: "server_error")) }
+        )
     }
 
     private func listenerState(_ state: NWListener.State) {
@@ -207,13 +251,35 @@ final class LocalAPIServer: ObservableObject {
         case .success(let r): parsed = r
         }
         guard let chat else { return call.finish(LocalAPICore.error(status: 503, "The model is not loaded.", type: "server_error")) }
+        bindReadyHook()
         if Self.tooHot {
             return call.finish(LocalAPICore.error(status: 503, "The \(ThisDevice.name) is too hot. Try again when it has cooled down.",
                                                   type: "server_error"))
         }
+        let now = Date().timeIntervalSinceReferenceDate
+        if pendingQueue.isEmpty {
+            let refusal = startCompletion(parsed, call, created: created, chat: chat)
+            guard let refusal else { return }
+            if refusal == .notReady {
+                return call.finish(LocalAPICore.error(status: 503, "The model is not ready yet (loading or stopped).",
+                                               type: "server_error"))
+            }
+        }
+        guard pendingQueue.enqueue(QueuedCall(parsed: parsed, call: call, created: created),
+                                   now: now, isCancelled: { $0.call.gone.isSet }) else {
+            return call.finish(LocalAPICore.error(status: 503, Self.busyMessage, type: "server_error"))
+        }
+        Task { @MainActor [weak self] in
+            try? await Task.sleep(for: .seconds(Self.queueTimeout))
+            self?.expireQueued()
+        }
+    }
+
+    private func startCompletion(_ parsed: LocalAPICore.ChatRequest, _ call: APICall, created: Int,
+                                 chat: ChatSession) -> ChatSession.APIRefusal? {
         let id = "chatcmpl-" + UUID().uuidString.lowercased().replacingOccurrences(of: "-", with: "").prefix(24)
         let stream = parsed.stream
-        if stream { call.send(LocalAPICore.streamHead) }
+        let streamSender = StreamSender(call: call)
         let text = Accumulator()
         let refusal = chat.serveAPI(
             prompt: LocalAPICore.prompt(for: parsed.messages),
@@ -221,18 +287,18 @@ final class LocalAPIServer: ObservableObject {
             temperature: parsed.temperature,
             onPiece: { piece in
                 text.add(piece)
-                if stream { call.send(LocalAPICore.event(LocalAPICore.chunk(id: String(id), created: created, delta: piece, finish: nil))) }
+                if stream { streamSender.send(LocalAPICore.event(LocalAPICore.chunk(id: String(id), created: created, delta: piece, finish: nil))) }
                 return call.gone.isSet
             },
             done: { stats in
                 let finish = stats.generatedTokens >= parsed.maxTokens ? "length" : "stop"
                 if stats.rc != 0 && text.value.isEmpty {
                     let body = LocalAPICore.error(status: 500, "The model stopped with an error: \(stats.errorName)", type: "server_error")
-                    if stream { call.finish(LocalAPICore.event(["error": ["message": stats.errorName, "type": "server_error"]]) + LocalAPICore.doneEvent) }
+                    if stream { streamSender.finish(LocalAPICore.event(["error": ["message": stats.errorName, "type": "server_error"]]) + LocalAPICore.doneEvent) }
                     else { call.finish(body) }
                 } else if stream {
-                    call.finish(LocalAPICore.event(LocalAPICore.chunk(id: String(id), created: created, delta: nil, finish: finish))
-                                + LocalAPICore.doneEvent)
+                    streamSender.finish(LocalAPICore.event(LocalAPICore.chunk(id: String(id), created: created, delta: nil, finish: finish))
+                                        + LocalAPICore.doneEvent)
                 } else {
                     call.finish(LocalAPICore.response(status: 200, json: LocalAPICore.completion(
                         id: String(id), created: created, text: text.value, finish: finish,
@@ -244,13 +310,10 @@ final class LocalAPIServer: ObservableObject {
                     if stats.decodeTokPerSec > 0 { self?.lastTokensPerSecond = stats.decodeTokPerSec }
                 }
             })
-        if let refusal {
-            let message = refusal == .busy ? "The model is answering another question. Try again in a moment."
-                                           : "The model is not ready yet (loading or stopped)."
-            let body = LocalAPICore.error(status: 503, message, type: "server_error")
-            if stream { call.finish(LocalAPICore.event(["error": ["message": message, "type": "server_error"]]) + LocalAPICore.doneEvent) }
-            else { call.finish(body) }
+        if refusal == nil && stream {
+            streamSender.sendHeadIfNeeded()
         }
+        return refusal
     }
 
     private static func host(of endpoint: NWEndpoint) -> String? {
@@ -260,6 +323,48 @@ final class LocalAPIServer: ObservableObject {
         case .ipv6(let a): return "\(a)"
         case .name(let n, _): return n
         @unknown default: return nil
+        }
+    }
+}
+
+private struct QueuedCall {
+    let parsed: LocalAPICore.ChatRequest
+    let call: APICall
+    let created: Int
+}
+
+/// Ensures SSE HTTP response headers are emitted once and strictly ordered before any chunk or terminal frame.
+private final class StreamSender: @unchecked Sendable {
+    private let lock = NSLock()
+    private let call: APICall
+    private var headSent = false
+
+    init(call: APICall) { self.call = call }
+
+    func sendHeadIfNeeded() {
+        lock.lock(); defer { lock.unlock() }
+        guard !headSent else { return }
+        headSent = true
+        call.send(LocalAPICore.streamHead)
+    }
+
+    func send(_ payload: Data) {
+        lock.lock(); defer { lock.unlock() }
+        if !headSent {
+            headSent = true
+            call.send(LocalAPICore.streamHead + payload)
+        } else {
+            call.send(payload)
+        }
+    }
+
+    func finish(_ payload: Data) {
+        lock.lock(); defer { lock.unlock() }
+        if !headSent {
+            headSent = true
+            call.finish(LocalAPICore.streamHead + payload)
+        } else {
+            call.finish(payload)
         }
     }
 }

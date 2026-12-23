@@ -265,6 +265,7 @@ final class ChatSession: ObservableObject {
     var releaseVoice: ((@escaping @MainActor () -> Void) -> Void)?
     static let voiceTest = ProcessInfo.processInfo.environment["TF_VOICE_TEST"] != nil
     var onAssistantDone: (() -> Void)?
+    var onLocalAPIReady: (() -> Void)?
 
     init() {
         #if SENSORS_ENABLED
@@ -776,6 +777,7 @@ final class ChatSession: ObservableObject {
                     self.contextUsed = 0
                     self.phase = .ready
                     self.engineNote = stats.note
+                    self.onLocalAPIReady?()
                     self.status = String(
                         format: "loaded %@ in %.1f s%@ · peak %@",
                         dir.lastPathComponent,
@@ -1331,6 +1333,7 @@ final class ChatSession: ObservableObject {
                 self.stopFlag = nil
                 self.phase = .ready
                 self.messages.append(ChatMessage(role: .note, text: "⚠️ \(error.localizedDescription)"))
+                self.onLocalAPIReady?()
                 return
             }
         }
@@ -1764,6 +1767,7 @@ final class ChatSession: ObservableObject {
                     self.reload()
                     return
                 }
+                self.onLocalAPIReady?()
                 if isAutochat {
                     print("TF reply: " + (index < self.messages.count ? self.messages[index].text : ""))
                     print("TF rc \(stats.rc)\(stats.rc != 0 ? " " + stats.errorName : "") " + self.status + " · thermal \(ProcessInfo.processInfo.thermalState.rawValue)")
@@ -1829,6 +1833,7 @@ final class ChatSession: ObservableObject {
             status = ""
             turnStartAnnounced = false
             EventLog.add("stop tapped while the app searched Gmail")
+            onLocalAPIReady?()
             return true
         }
         guard let flag = stopFlag else { return false }
@@ -1952,8 +1957,9 @@ extension ChatSession {
                 self.status = shownBefore
                 EventLog.add("local API reply, rc \(result.rc) \(result.errorName), \(result.generatedTokens) tok"
                     + String(format: " %.1f tok/s", result.decodeTokPerSec))
+                done(result)
+                if resetOK { self.onLocalAPIReady?() }
             }
-            done(result)
         }
         return nil
     }
