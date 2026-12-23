@@ -85,7 +85,7 @@ extension LocalAPICore {
             if let name = message.name, !name.isEmpty { meta.append(name) }
             if let id = message.toolCallID, !id.isEmpty { meta.append("id=\(id)") }
             let label = meta.isEmpty ? "tool" : meta.joined(separator: ", ")
-            return "Tool result (\(label)): \(message.content)\n"
+            return "<tool_result \(label)>\n\(message.content)\n</tool_result>\n"
         default:
             return ""
         }

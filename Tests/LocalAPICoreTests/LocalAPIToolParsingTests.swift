@@ -522,4 +522,35 @@ final class LocalAPIToolParsingTests: XCTestCase {
         XCTAssertEqual(pN.toolCalls.count, 1)
         XCTAssertEqual(pN.toolCalls[0].arguments, #"{"direction":"withdraw","items":[{"count":2,"item":"oak_log"}]}"#)
     }
+
+    func testTruncatedToolCallIsNotRepairedWhenAllowRepairIsFalse() {
+        let shell = LocalAPICore.ToolDefinition(
+            name: "run_shell",
+            parameters: [
+                "type": .string("object"),
+                "properties": .object(["command": .object(["type": .string("string")])]),
+                "required": .array([.string("command")]),
+            ]
+        )
+        let cutOff = "<tool_call>\n<function=run_shell>\n<parameter=command>rm -rf /home/me/old"
+        // When allowRepair is false (max_tokens / Stop / engine error), truncated call must NOT execute.
+        let strict = LocalAPICore.parseToolCalls(from: cutOff, tools: [shell], allowRepair: false, idGenerator: fixedIDs())
+        XCTAssertTrue(strict.toolCalls.isEmpty)
+        XCTAssertEqual(strict.text, cutOff)
+
+        // Completion with finish="length" keeps finish_reason="length" even if an earlier complete call existed.
+        let comp = LocalAPICore.completion(
+            id: "c1", created: 1, text: "", toolCalls: [LocalAPICore.ToolCall(id: "call_1", name: "run_shell", arguments: #"{"command":"ls"}"#)],
+            finish: "length", promptTokens: 10, completionTokens: 20
+        )
+        let choice = (comp["choices"] as? [[String: Any]])?.first
+        XCTAssertEqual(choice?["finish_reason"] as? String, "length")
+
+        // Bare "tool_call>" (missing leading "<") is stripped cleanly from prose when followed by a valid call.
+        let missingBracket = "Running.\ntool_call>\n<function=run_shell>\n<parameter=command>ls</parameter>\n</function>\n</tool_call>"
+        let parsed = LocalAPICore.parseToolCalls(from: missingBracket, tools: [shell], allowRepair: false, idGenerator: fixedIDs())
+        XCTAssertEqual(parsed.text, "Running.")
+        XCTAssertEqual(parsed.toolCalls.count, 1)
+        XCTAssertEqual(parsed.toolCalls[0].arguments, #"{"command":"ls"}"#)
+    }
 }

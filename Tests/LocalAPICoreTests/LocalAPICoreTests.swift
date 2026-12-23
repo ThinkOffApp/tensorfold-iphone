@@ -351,7 +351,6 @@ final class LocalAPICoreTests: XCTestCase {
 
     func testChatRequestRejectsMalformedToolsToolChoiceAndToolCalls() {
         let badPayloads: [(String, String)] = [
-            ("tools null", #"{"messages":[{"role":"user","content":"hi"}],"tools":null}"#),
             ("tools not array", #"{"messages":[{"role":"user","content":"hi"}],"tools":{}}"#),
             ("tool entry not object", #"{"messages":[{"role":"user","content":"hi"}],"tools":["x"]}"#),
             ("tool wrong type", #"{"messages":[{"role":"user","content":"hi"}],"tools":[{"type":"code","function":{"name":"f"}}]}"#),
@@ -366,7 +365,9 @@ final class LocalAPICoreTests: XCTestCase {
             ("tool params bad property", #"{"messages":[{"role":"user","content":"hi"}],"tools":[{"type":"function","function":{"name":"f","parameters":{"type":"object","properties":{"q":"bad"}}}}]}"#),
             ("tool params empty prop name", #"{"messages":[{"role":"user","content":"hi"}],"tools":[{"type":"function","function":{"name":"f","parameters":{"type":"object","properties":{"":{"type":"string"}}}}}]}"#),
             ("tool params bad items", #"{"messages":[{"role":"user","content":"hi"}],"tools":[{"type":"function","function":{"name":"f","parameters":{"type":"object","properties":{"t":{"type":"array","items":"bad"}}}}}]}"#),
-            ("tool params bad enum", #"{"messages":[{"role":"user","content":"hi"}],"tools":[{"type":"function","function":{"name":"f","parameters":{"type":"object","properties":{"q":{"type":"string","enum":[1]}}}}}]}"#),
+            ("tool params bad enum", #"{"messages":[{"role":"user","content":"hi"}],"tools":[{"type":"function","function":{"name":"f","parameters":{"type":"object","properties":{"q":{"type":"string","enum":"x"}}}}}]}"#),
+            ("tool params empty enum", #"{"messages":[{"role":"user","content":"hi"}],"tools":[{"type":"function","function":{"name":"f","parameters":{"type":"object","properties":{"q":{"type":"string","enum":[]}}}}}]}"#),
+            ("tool_choice required without tools", #"{"messages":[{"role":"user","content":"hi"}],"tool_choice":"required"}"#),
             ("tool params empty type array", #"{"messages":[{"role":"user","content":"hi"}],"tools":[{"type":"function","function":{"name":"f","parameters":{"type":"object","properties":{"q":{"type":[]}}}}}]}"#),
             ("tool_choice unknown string", #"{"messages":[{"role":"user","content":"hi"}],"tool_choice":"maybe"}"#),
             ("tool_choice wrong scalar", #"{"messages":[{"role":"user","content":"hi"}],"tool_choice":123}"#),
@@ -546,8 +547,8 @@ final class LocalAPICoreTests: XCTestCase {
         XCTAssertTrue(p.contains(#"call_1"#))
         XCTAssertTrue(p.contains(#"get_weather({"city":"Paris"})"#))
         XCTAssertTrue(p.contains(#"get_weather({"city":"Oslo"})"#))
-        XCTAssertTrue(p.contains("Paris: 18C sunny"))
-        XCTAssertTrue(p.contains("Oslo: 4C cloudy"))
+        XCTAssertTrue(p.contains("<tool_result get_weather, id=call_1>\nParis: 18C sunny\n</tool_result>"))
+        XCTAssertTrue(p.contains("<tool_result get_weather, id=call_2>\nOslo: 4C cloudy\n</tool_result>"))
         XCTAssertFalse(p.contains("Reply to the user's latest message:"))
         XCTAssertTrue(p.hasSuffix("Continue based on the tool result(s) above."))
 
@@ -595,7 +596,7 @@ final class LocalAPICoreTests: XCTestCase {
         let data = try JSONSerialization.data(withJSONObject: payload, options: [.sortedKeys])
         let jsonString = String(decoding: data, as: UTF8.self)
         XCTAssertTrue(jsonString.contains(#""tools":true"#))
-        XCTAssertTrue(jsonString.contains(#""tool_choice_required":true"#))
+        XCTAssertFalse(jsonString.contains(#""tool_choice_required""#))
         XCTAssertTrue(jsonString.contains(#""text_generation":true"#))
 
         let decoded = try XCTUnwrap(JSONSerialization.jsonObject(with: data) as? [String: Any])
@@ -615,9 +616,8 @@ final class LocalAPICoreTests: XCTestCase {
         let toolsCap = try XCTUnwrap(limits["tools"] as? NSNumber)
         XCTAssertEqual(CFGetTypeID(toolsCap), CFBooleanGetTypeID())
         XCTAssertTrue(toolsCap.boolValue)
-        let reqCap = try XCTUnwrap(limits["tool_choice_required"] as? NSNumber)
-        XCTAssertEqual(CFGetTypeID(reqCap), CFBooleanGetTypeID())
-        XCTAssertTrue(reqCap.boolValue)
+        XCTAssertNil(limits["tool_choice_required"])
+
     }
 
     func testPromptUsesCompactSingleLineSignaturesForLargeToolLists() {
@@ -640,5 +640,46 @@ final class LocalAPICoreTests: XCTestCase {
         XCTAssertTrue(p.contains("- tool_1(x:integer*, label:string): "))
         XCTAssertTrue(p.contains("..."))
         XCTAssertLessThan(p.count, 3500)
+    }
+
+    func testChatRequestAcceptsNullToolsNullToolCallsAndNonStringEnums() throws {
+        let body = #"""
+        {
+          "messages": [
+            {"role": "assistant", "content": "Hello", "tool_calls": null},
+            {"role": "user", "content": "Pick a level", "tool_calls": null}
+          ],
+          "tools": null
+        }
+        """#
+        let r1 = try LocalAPICore.chatRequest(Data(body.utf8)).get()
+        XCTAssertTrue(r1.tools.isEmpty)
+        XCTAssertEqual(r1.messages.count, 2)
+        XCTAssertTrue(r1.messages[0].toolCalls.isEmpty)
+
+        let enumBody = #"""
+        {
+          "messages": [{"role": "user", "content": "Set level 2"}],
+          "tools": [{
+            "type": "function",
+            "function": {
+              "name": "set_level",
+              "parameters": {
+                "type": "object",
+                "properties": {
+                  "level": {"type": "integer", "enum": [1, 2, 3]},
+                  "mode": {"enum": ["fast", null, true]}
+                },
+                "required": ["level"]
+              }
+            }
+          }]
+        }
+        """#
+        let r2 = try LocalAPICore.chatRequest(Data(enumBody.utf8)).get()
+        XCTAssertEqual(r2.tools.count, 1)
+        let prompt = LocalAPICore.prompt(for: r2.messages, tools: r2.tools)
+        XCTAssertTrue(prompt.contains("enum[1|2|3]"))
+        XCTAssertTrue(prompt.contains("enum[fast|null|true]"))
     }
 }

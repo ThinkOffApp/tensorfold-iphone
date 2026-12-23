@@ -22,6 +22,7 @@ extension LocalAPICore {
         from reply: String,
         tools: [ToolDefinition],
         toolChoice: ToolChoice = .auto,
+        allowRepair: Bool = true,
         idGenerator: () -> String = LocalAPICore.newToolCallID
     ) -> ParsedReply {
         guard !tools.isEmpty, toolChoice != .none else {
@@ -98,9 +99,10 @@ extension LocalAPICore {
                 }
             }
 
-            // 4. Framed <tool_call>...</tool_call> (XML or JSON payload).
-            if slice.hasPrefix("<tool_call>") {
-                var afterOpen = skipWhitespace(in: reply, from: reply.index(index, offsetBy: 11))
+            // 4. Framed <tool_call>...</tool_call> (or bare tool_call> when engine drops "<").
+            if slice.hasPrefix("<tool_call>") || slice.hasPrefix("tool_call>") {
+                let openLen = slice.hasPrefix("<tool_call>") ? 11 : 10
+                var afterOpen = skipWhitespace(in: reply, from: reply.index(index, offsetBy: openLen))
                 // Qwen4 occasionally doubles the opening tag as "<tool_call>tool_call>" or "<tool_call><tool_call>".
                 while afterOpen < reply.endIndex {
                     if reply[afterOpen...].hasPrefix("<tool_call>") {
@@ -112,7 +114,7 @@ extension LocalAPICore {
                     }
                 }
                 if afterOpen < reply.endIndex, reply[afterOpen...].hasPrefix("<function=") {
-                    if let payload = scanQwenXML(in: reply, from: afterOpen, allowMissingFunctionClose: true),
+                    if let payload = scanQwenXML(in: reply, from: afterOpen, allowMissingFunctionClose: allowRepair),
                        let tool = allowed[payload.name] {
                         let args = coerceXMLArguments(payload.parameters, tool: tool)
                         calls.append(ToolCall(id: idGenerator(), name: payload.name, arguments: args.jsonString()))
@@ -145,7 +147,7 @@ extension LocalAPICore {
                     prose.append(contentsOf: reply[index..<reply.endIndex])
                     break
                 }
-                let tagEnd = reply.index(index, offsetBy: 11)
+                let tagEnd = reply.index(index, offsetBy: openLen)
                 prose.append(contentsOf: reply[index..<tagEnd])
                 prevChar = ">"
                 index = tagEnd
@@ -154,7 +156,7 @@ extension LocalAPICore {
 
             // 5. Bare <function=NAME>...</function> (if engine stripped <tool_call>).
             if slice.hasPrefix("<function=") {
-                if let payload = scanQwenXML(in: reply, from: index, allowMissingFunctionClose: true),
+                if let payload = scanQwenXML(in: reply, from: index, allowMissingFunctionClose: allowRepair),
                    let tool = allowed[payload.name] {
                     let args = coerceXMLArguments(payload.parameters, tool: tool)
                     calls.append(ToolCall(id: idGenerator(), name: payload.name, arguments: args.jsonString()))

@@ -22,8 +22,8 @@ extension LocalAPICore {
             case bufferingLeadingJSON
         }
 
-        private static let openingMarkers = ["<thinking>", "<think>", "<tool_call>", "<function="]
-        private static let toolMarkers = ["<tool_call>", "<function="]
+        private static let openingMarkers = ["<thinking>", "<think>", "<tool_call>", "tool_call>", "<function="]
+        private static let toolMarkers = ["<tool_call>", "tool_call>", "<function="]
 
         private let tools: [ToolDefinition]
         private let toolChoice: ToolChoice
@@ -55,15 +55,17 @@ extension LocalAPICore {
 
         public mutating func finish(
             defaultFinish: String,
+            allowRepair: Bool? = nil,
             idGenerator: () -> String = LocalAPICore.newToolCallID
         ) -> [StreamEvent] {
+            let repair = allowRepair ?? (defaultFinish == "stop")
             switch state {
             case .inactive:
                 return [.finish(defaultFinish)]
             case .capturingTool, .bufferingLeadingJSON:
-                return finishWithParse(candidate: buffer, defaultFinish: defaultFinish, idGenerator: idGenerator)
+                return finishWithParse(candidate: buffer, defaultFinish: defaultFinish, allowRepair: repair, idGenerator: idGenerator)
             case .inThink(_, _, let pendingToolCall) where pendingToolCall:
-                return finishWithParse(candidate: pendingThinkOpen + buffer, defaultFinish: defaultFinish, idGenerator: idGenerator)
+                return finishWithParse(candidate: pendingThinkOpen + buffer, defaultFinish: defaultFinish, allowRepair: repair, idGenerator: idGenerator)
             default:
                 var events: [StreamEvent] = []
                 let remainder = pendingThinkOpen + buffer
@@ -80,6 +82,7 @@ extension LocalAPICore {
         private mutating func finishWithParse(
             candidate: String,
             defaultFinish: String,
+            allowRepair: Bool,
             idGenerator: () -> String
         ) -> [StreamEvent] {
             pendingThinkOpen = ""
@@ -88,6 +91,7 @@ extension LocalAPICore {
                 from: candidate,
                 tools: tools,
                 toolChoice: toolChoice,
+                allowRepair: allowRepair,
                 idGenerator: idGenerator
             )
             var events: [StreamEvent] = []
@@ -98,7 +102,7 @@ extension LocalAPICore {
                 for (index, call) in parsed.toolCalls.enumerated() {
                     events.append(.toolCall(index: index, call: call))
                 }
-                events.append(.finish("tool_calls"))
+                events.append(.finish(defaultFinish == "length" ? "length" : "tool_calls"))
             } else {
                 if !candidate.isEmpty {
                     events.append(.content(candidate))

@@ -369,4 +369,34 @@ final class LocalAPIToolStreamingTests: XCTestCase {
         XCTAssertEqual(d2.finishReason, "tool_calls")
         XCTAssertEqual(d2.toolCalls, [.init(index: 0, id: "call_stream_1", name: "ping", arguments: "{}")])
     }
+
+    func testStreamingTruncatedLengthDoesNotEmitPartialToolCallAndStripsBareToolCallTag() throws {
+        let shell = LocalAPICore.ToolDefinition(
+            name: "run_shell",
+            parameters: [
+                "type": .string("object"),
+                "properties": .object(["command": .object(["type": .string("string")])]),
+            ]
+        )
+        let cutOff = "<tool_call>\n<function=run_shell>\n<parameter=command>rm -rf /home/me/old"
+        var f1 = LocalAPICore.ToolStreamFilter(tools: [shell])
+        var e1: [LocalAPICore.ToolStreamFilter.StreamEvent] = []
+        for ch in cutOff { e1 += f1.push(String(ch)) }
+        e1 += f1.finish(defaultFinish: "length", allowRepair: false, idGenerator: fixedIDs())
+        let d1 = try decodeSSE(LocalAPICore.sseData(for: e1, id: "c13", created: 13) + LocalAPICore.doneEvent)
+        XCTAssertTrue(d1.toolCalls.isEmpty)
+        XCTAssertEqual(d1.finishReason, "length")
+        XCTAssertEqual(d1.content, cutOff)
+
+        // Bare "tool_call>" (missing leading "<") does not leak into streamed content.
+        let bare = "Working.\ntool_call>\n<function=run_shell>\n<parameter=command>ls</parameter>\n</function>\n</tool_call>"
+        var f2 = LocalAPICore.ToolStreamFilter(tools: [shell])
+        var e2: [LocalAPICore.ToolStreamFilter.StreamEvent] = []
+        for ch in bare { e2 += f2.push(String(ch)) }
+        e2 += f2.finish(defaultFinish: "stop", allowRepair: true, idGenerator: fixedIDs())
+        let d2 = try decodeSSE(LocalAPICore.sseData(for: e2, id: "c14", created: 14) + LocalAPICore.doneEvent)
+        XCTAssertEqual(d2.content, "Working.\n")
+        XCTAssertEqual(d2.finishReason, "tool_calls")
+        XCTAssertEqual(d2.toolCalls, [.init(index: 0, id: "call_stream_1", name: "run_shell", arguments: #"{"command":"ls"}"#)])
+    }
 }
