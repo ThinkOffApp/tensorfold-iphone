@@ -22,8 +22,8 @@ extension LocalAPICore {
             case bufferingLeadingJSON
         }
 
-        private static let openingMarkers = ["<thinking>", "<think>", "<tool_call>", "tool_call>", "<function="]
-        private static let toolMarkers = ["<tool_call>", "tool_call>", "<function="]
+        private static let openingMarkers = ["<thinking>", "<think>", "<tool_calls>", "tool_calls>", "<tool_call>", "tool_call>", "<function="]
+        private static let toolMarkers = ["<tool_calls>", "tool_calls>", "<tool_call>", "tool_call>", "<function="]
 
         private let tools: [ToolDefinition]
         private let toolChoice: ToolChoice
@@ -32,6 +32,7 @@ extension LocalAPICore {
         private var pendingThinkOpen = ""
         private var hasNonWhitespaceContent = false
         private var prevChar: Character?
+        public private(set) var shouldStopGeneration = false
 
         public init(tools: [ToolDefinition], toolChoice: ToolChoice = .auto) {
             self.tools = tools
@@ -46,6 +47,9 @@ extension LocalAPICore {
                 return [.content(piece)]
             case .capturingTool, .bufferingLeadingJSON:
                 buffer += piece
+                if case .capturingTool = state, !shouldStopGeneration, hasHallucinatedToolResultAfterClose(buffer) {
+                    shouldStopGeneration = true
+                }
                 return []
             default:
                 buffer += piece
@@ -405,6 +409,13 @@ extension LocalAPICore {
                 count += 1
             }
             return count
+        }
+
+        private func hasHallucinatedToolResultAfterClose(_ text: String) -> Bool {
+            let close = text.range(of: "</tool_calls>") ?? text.range(of: "</tool_call>") ?? text.range(of: "</function>")
+            guard let close else { return false }
+            let tail = text[close.upperBound...]
+            return tail.contains("<tool_result>") || tail.contains("<tool_result ")
         }
 
         private func isClosingFenceLine(_ line: String, char: Character, minCount: Int) -> Bool {

@@ -216,16 +216,18 @@ final class LocalAPIServer: ObservableObject {
         if stream { call.send(LocalAPICore.streamHead) }
         let roleSent = Latch()
         let text = Accumulator()
+        let hallucinatedStop = Latch()
         let streamFilter = StreamFilterBox(tools: parsed.tools, toolChoice: parsed.toolChoice)
+        let trackTools = !parsed.tools.isEmpty && parsed.toolChoice != .none
         let refusal = chat.serveAPI(
             prompt: LocalAPICore.prompt(for: parsed.messages, tools: parsed.tools, toolChoice: parsed.toolChoice),
             maxTokens: parsed.maxTokens,
             temperature: parsed.temperature,
             onPiece: { piece in
                 text.add(piece)
-                if stream {
+                if stream || trackTools {
                     let events = streamFilter.push(piece)
-                    if !events.isEmpty {
+                    if stream && !events.isEmpty {
                         var payload = Data()
                         if !roleSent.isSet {
                             roleSent.set()
@@ -234,12 +236,16 @@ final class LocalAPIServer: ObservableObject {
                         payload += LocalAPICore.sseData(for: events, id: String(id), created: created)
                         call.send(payload)
                     }
+                    if streamFilter.shouldStopGeneration {
+                        hallucinatedStop.set()
+                        return true
+                    }
                 }
                 return call.gone.isSet
             },
             done: { stats, endedCleanly in
                 let finish = stats.generatedTokens >= parsed.maxTokens ? "length" : "stop"
-                let allowRepair = endedCleanly && finish == "stop"
+                let allowRepair = (endedCleanly || hallucinatedStop.isSet) && finish == "stop"
                 if stats.rc != 0 && text.value.isEmpty {
                     let body = LocalAPICore.error(status: 500, "The model stopped with an error: \(stats.errorName)", type: "server_error")
                     if stream { call.finish(LocalAPICore.event(["error": ["message": stats.errorName, "type": "server_error"]]) + LocalAPICore.doneEvent) }
@@ -329,6 +335,11 @@ private final class StreamFilterBox: @unchecked Sendable {
 
     init(tools: [LocalAPICore.ToolDefinition], toolChoice: LocalAPICore.ToolChoice) {
         self.filter = LocalAPICore.ToolStreamFilter(tools: tools, toolChoice: toolChoice)
+    }
+
+    var shouldStopGeneration: Bool {
+        lock.lock(); defer { lock.unlock() }
+        return filter.shouldStopGeneration
     }
 
     func push(_ piece: String) -> [LocalAPICore.ToolStreamFilter.StreamEvent] {
