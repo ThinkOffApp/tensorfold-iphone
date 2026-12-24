@@ -1962,7 +1962,7 @@ extension ChatSession {
                 EventLog.add("local API reply, rc \(result.rc) \(result.errorName), \(result.generatedTokens) tok"
                     + String(format: " %.1f tok/s", result.decodeTokPerSec))
                 done(result)
-                if resetOK { self.onLocalAPIReady?() }
+                self.onLocalAPIReady?()
             }
         }
         return nil

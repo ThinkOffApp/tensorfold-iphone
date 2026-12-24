@@ -208,6 +208,8 @@ final class VoiceChat: NSObject, ObservableObject {
     private var pending = Set<ObjectIdentifier>() // utterances queued or being spoken
     private var sentByVoice = false               // the prompt being sent right now was spoken
     private var handsFree = false                 // listen again when the current answer has been read out
+    /// True throughout a spoken turn, including the brief gap before listening resumes.
+    var inConversation: Bool { mode != .idle || handsFree }
     private var cardWaits = 0                     // silent listens in a row while a card waits for a yes or no
     private var asideMuted = false                // a card dropped for a new request: its "Cancelled." is not said
     private var resumeScheduled = false           // a listen-again check is already waiting

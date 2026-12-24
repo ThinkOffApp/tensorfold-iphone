@@ -32,7 +32,10 @@ final class LocalAPIServer: ObservableObject {
 
     weak var chat: ChatSession?
     var ownerBusy: (() -> Bool)?
-    var ownerTyping = false
+    private var ownerTypingUntil: Date = .distantPast
+    private static let typingHoldSeconds: TimeInterval = 5
+    private var stoppedDuringTurn = false
+    private var lastAPIFinish: Date = .distantPast
     private var holdQueueUntil: Date = .distantPast
     private var pendingDrainTask: Task<Void, Never>?
     private static let postTurnYield: TimeInterval = 0.15
@@ -136,11 +139,28 @@ final class LocalAPIServer: ObservableObject {
         }
     }
 
+    func noteOwnerTyping(_ hasText: Bool) {
+        ownerTypingUntil = hasText ? Date().addingTimeInterval(Self.typingHoldSeconds) : .distantPast
+        if hasText && !pendingQueue.isEmpty { scheduleDrain(delay: Self.typingHoldSeconds) }
+    }
+
+    private var ownerHolding: Bool {
+        ownerBusy?() == true || Date() < ownerTypingUntil || Date() < holdQueueUntil
+    }
+
     private func bindReadyHook() {
         chat?.onLocalAPIReady = { [weak self] in
-            self?.scheduleDrain(delay: Self.postTurnYield)
+            guard let self else { return }
+            if self.stoppedDuringTurn {
+                self.stoppedDuringTurn = false
+                self.holdQueueUntil = Date().addingTimeInterval(Self.ownerStopHold)
+                self.scheduleDrain(delay: Self.ownerStopHold)
+            } else {
+                self.scheduleDrain(delay: Self.postTurnYield)
+            }
         }
         chat?.onLocalAPIStopped = { [weak self] in
+            self?.stoppedDuringTurn = true
             self?.holdQueueUntil = Date().addingTimeInterval(Self.ownerStopHold)
             self?.scheduleDrain(delay: Self.ownerStopHold)
         }
@@ -171,7 +191,7 @@ final class LocalAPIServer: ObservableObject {
             }
             return
         }
-        if ownerTyping || ownerBusy?() == true || Date() < holdQueueUntil {
+        if ownerHolding {
             expireQueued()
             if !pendingQueue.isEmpty { scheduleDrain(delay: 0.5) }
             return
@@ -181,14 +201,16 @@ final class LocalAPIServer: ObservableObject {
             now: now,
             maxWait: Self.queueTimeout,
             isCancelled: { $0.call.gone.isSet },
-            onExpired: { $0.call.finish(LocalAPICore.error(status: 503, Self.busyMessage, type: "server_error")) }
+            onExpired: { $0.call.inQueue = false; $0.call.finish(LocalAPICore.error(status: 503, Self.busyMessage, type: "server_error")) }
         ) {
+            next.call.inQueue = false
             if next.authKey != key {
                 next.call.finish(LocalAPICore.error(status: 401, Self.keyChangedMessage, type: "authentication_error"))
                 continue
             }
             let refusal = startCompletion(next.parsed, next.call, created: next.created, chat: chat)
             if refusal == .busy {
+                next.call.inQueue = true
                 _ = pendingQueue.enqueue(next, now: now, isCancelled: { $0.call.gone.isSet })
                 break
             } else if refusal == .notReady {
@@ -266,8 +288,7 @@ final class LocalAPIServer: ObservableObject {
                 call.finish(LocalAPICore.error(status: why == "body too large" ? 413 : 400, why))
             case .request(let req):
                 call.started = true
-                // Keep one receive open to notice client FIN disconnects; skip if client already half-closed.
-                if !isComplete { self.watchDisconnect(call) }
+                call.requestComplete = isComplete
                 Task { @MainActor in self.handle(req, call) }
             }
         }
@@ -276,10 +297,11 @@ final class LocalAPIServer: ObservableObject {
     private nonisolated func watchDisconnect(_ call: APICall) {
         call.conn.receive(minimumIncompleteLength: 1, maximumLength: 1) { [weak self] _, _, isComplete, error in
             if isComplete || error != nil {
+                guard call.inQueue else { return }
                 call.gone.set()
                 call.conn.cancel()
                 Task { @MainActor in self?.expireQueued() }
-            } else if !call.gone.isSet {
+            } else if call.inQueue && !call.gone.isSet {
                 self?.watchDisconnect(call)
             }
         }
@@ -319,7 +341,9 @@ final class LocalAPIServer: ObservableObject {
                                                   type: "server_error"))
         }
         let now = Date().timeIntervalSinceReferenceDate
-        if pendingQueue.isEmpty && !ownerTyping && ownerBusy?() != true && Date() >= holdQueueUntil {
+        let sinceLastFinish = Date().timeIntervalSince(lastAPIFinish)
+        let inYieldWindow = sinceLastFinish < Self.postTurnYield
+        if pendingQueue.isEmpty && !ownerHolding && !inYieldWindow {
             let refusal = startCompletion(parsed, call, created: created, chat: chat)
             guard let refusal else { return }
             if refusal == .notReady {
@@ -330,12 +354,17 @@ final class LocalAPIServer: ObservableObject {
             return call.finish(LocalAPICore.error(status: 503, "The model is not ready yet (loading or stopped).",
                                            type: "server_error"))
         }
+        call.inQueue = true
         guard pendingQueue.enqueue(QueuedCall(parsed: parsed, call: call, created: created, authKey: key),
                                    now: now, isCancelled: { $0.call.gone.isSet }) else {
+            call.inQueue = false
             return call.finish(LocalAPICore.error(status: 503, Self.busyMessage, type: "server_error"))
         }
-        if ownerTyping || ownerBusy?() == true || Date() < holdQueueUntil {
+        if !call.requestComplete { net.async { self.watchDisconnect(call) } }
+        if ownerHolding {
             scheduleDrain(delay: 0.5)
+        } else if inYieldWindow {
+            scheduleDrain(delay: max(0.01, Self.postTurnYield - sinceLastFinish))
         }
         Task { @MainActor [weak self] in
             try? await Task.sleep(for: .seconds(Self.queueTimeout))
@@ -373,6 +402,7 @@ final class LocalAPIServer: ObservableObject {
                         promptTokens: stats.promptTokens, completionTokens: stats.generatedTokens)))
                 }
                 Task { @MainActor [weak self] in
+                    self?.lastAPIFinish = Date()
                     self?.served += 1
                     self?.lastCaller = call.host
                     if stats.decodeTokPerSec > 0 { self?.lastTokensPerSecond = stats.decodeTokPerSec }
@@ -444,6 +474,13 @@ private final class APICall: @unchecked Sendable {
     let host: String
     let gone = Latch()
     var started = false
+    var requestComplete = false
+    private let qLock = NSLock()
+    private var _inQueue = false
+    var inQueue: Bool {
+        get { qLock.lock(); defer { qLock.unlock() }; return _inQueue }
+        set { qLock.lock(); _inQueue = newValue; qLock.unlock() }
+    }
 
     init(conn: NWConnection, host: String) {
         self.conn = conn
