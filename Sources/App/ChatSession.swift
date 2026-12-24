@@ -537,14 +537,7 @@ final class ChatSession: ObservableObject {
         extendedContext = on
         EventLog.add("extended context (16K) \(on ? "on" : "off")")
         if phase == .ready || phase.isFailure {
-            if on {
-                let actual = EngineMemory.contextTokens(for: selectedModel)
-                markFreshStart(actual >= 16_384
-                    ? "Switched to 16K context."
-                    : "Extended context (16K) is on, but free memory is below 5.6 GB so 4K context was kept.")
-            } else {
-                markFreshStart("Switched to 4K context.")
-            }
+            markFreshStart(on ? "Extended context (16K) switched on." : "Switched to 4K context.")
             reload()
         }
     }
