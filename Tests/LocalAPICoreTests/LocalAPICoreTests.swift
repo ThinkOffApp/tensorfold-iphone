@@ -88,4 +88,18 @@ final class LocalAPICoreTests: XCTestCase {
         XCTAssertTrue(ev.contains(#""finish_reason":null"#))
         XCTAssertTrue(String(data: LocalAPICore.error(status: 401, "no"), encoding: .utf8)!.hasPrefix("HTTP/1.1 401 Unauthorized"))
     }
+
+    func testModelsAdvertisesContextWindowWhenProvided() throws {
+        let plain = LocalAPICore.models(created: 123)
+        let plainEntry = try XCTUnwrap((plain["data"] as? [[String: Any]])?.first)
+        XCTAssertNil(plainEntry["context_length"])
+        XCTAssertNil(plainEntry["max_model_len"])
+
+        let withCtx = LocalAPICore.models(created: 123, contextWindow: 4096)
+        let entry = try XCTUnwrap((withCtx["data"] as? [[String: Any]])?.first)
+        XCTAssertEqual(entry["context_length"] as? Int, 4096)
+        XCTAssertEqual(entry["max_model_len"] as? Int, 4096)
+        let limits = try XCTUnwrap((entry["capabilities"] as? [String: Any])?["limits"] as? [String: Any])
+        XCTAssertEqual(limits["context_window"] as? Int, 4096)
+    }
 }
