@@ -818,7 +818,7 @@ final class ChatSession: ObservableObject {
     private func primeNow(_ eng: TensorFoldEngine) {
         do {
             let stats = eng.prime()
-            guard stats.rc != 0 || stats.promptTokens > 0 else { return }
+            guard stats.rc != 0 || stats.promptTokens > 0 || stats.contextTokens > 0 else { return }
             if stats.rc == 0 {
                 let held = stats.contextTokens
                 DispatchQueue.main.async { self.contextUsed = held }
@@ -1196,6 +1196,7 @@ final class ChatSession: ObservableObject {
                          depth: Int, contextRetry: Bool = false, room: ((String?) -> Void)? = nil,
                          faceToFace: Bool = false, faceLine: String? = nil, repairing: Bool = false) {
         guard let eng = engine else { return }
+        cancelIdleReprime()
         // Notes from memory (the save_note tool's notes.json): the ones that match this question go in front of it,
         // quoted, under notesCapTokens. Only for a question the user typed, with tools on; not with a document,
         // whose room was measured without them.
@@ -1856,6 +1857,11 @@ final class ChatSession: ObservableObject {
         newChatEngineReset()
     }
 
+    func cancelIdleReprime() {
+        reprimeTask?.cancel()
+        reprimeTask = nil
+    }
+
     func newChat() {
         guard phase == .ready, engine != nil else { return }
         reprimeTask?.cancel()
@@ -1866,6 +1872,7 @@ final class ChatSession: ObservableObject {
 
     private func newChatEngineReset() {
         guard let eng = engine else { return }
+        cancelIdleReprime()
         contextUsed = 0
         queue.async {
             do {

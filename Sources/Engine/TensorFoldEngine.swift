@@ -906,7 +906,7 @@ public final class Qwen4Engine: TensorFoldEngine, @unchecked Sendable {
                 CanvasCore.ruleGiven = false
                 let sys = (family == .qwen4Listed ? ListedModel.manifest?.instructions : nil)
                     .flatMap { $0.isEmpty ? nil : $0 + "\n\n" + custom } ?? custom
-                setenv("TF_QWEN4_SYSTEM", sys, 1)
+                setenv("TF_QWEN4_SYSTEM", Self.withoutNUL(sys), 1)
                 return
             }
             // A small model does not know its own name, and gets no tools or page rule: long instructions confuse it.
