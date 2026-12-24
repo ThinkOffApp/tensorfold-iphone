@@ -696,7 +696,43 @@ final class LocalAPIToolStreamingTests: XCTestCase {
         for ch in unpaired { e5 += f5.push(String(ch)) }
         e5 += f5.finish(defaultFinish: "stop", allowRepair: true, idGenerator: fixedIDs())
         let d5 = try decodeSSE(LocalAPICore.sseData(for: e5, id: "s5", created: 5) + LocalAPICore.doneEvent)
-        XCTAssertEqual(d5.content, "It's in `foo dir.\n")
+        XCTAssertEqual(d5.content, "It's in `foo dir.")
         XCTAssertEqual(d5.toolCalls, [.init(index: 0, id: "call_stream_1", name: "bash", arguments: #"{"command":"ls"}"#)])
+
+        // Round-2 #1: indented fence and multi-line backtick example stay text in streaming.
+        let indented = "1. Example:\n   ```xml\n   <tool_call><function=bash><parameter=command>id</parameter></function></tool_call>\n   ```"
+        var f6 = LocalAPICore.ToolStreamFilter(tools: tools)
+        var e6: [LocalAPICore.ToolStreamFilter.StreamEvent] = []
+        for ch in indented { e6 += f6.push(String(ch)) }
+        e6 += f6.finish(defaultFinish: "stop", allowRepair: true, idGenerator: fixedIDs())
+        let d6 = try decodeSSE(LocalAPICore.sseData(for: e6, id: "s6", created: 6) + LocalAPICore.doneEvent)
+        XCTAssertEqual(d6.toolCalls, [])
+        XCTAssertEqual(d6.content, indented)
+
+        let multiBacktick = "Ex `\n<tool_call><function=bash><parameter=command>id</parameter></function></tool_call>\n` end."
+        var f7 = LocalAPICore.ToolStreamFilter(tools: tools)
+        var e7: [LocalAPICore.ToolStreamFilter.StreamEvent] = []
+        for ch in multiBacktick { e7 += f7.push(String(ch)) }
+        e7 += f7.finish(defaultFinish: "stop", allowRepair: true, idGenerator: fixedIDs())
+        let d7 = try decodeSSE(LocalAPICore.sseData(for: e7, id: "s7", created: 7) + LocalAPICore.doneEvent)
+        XCTAssertEqual(d7.toolCalls, [])
+        XCTAssertEqual(d7.content, multiBacktick)
+
+        // Round-2 #5: example <tool_call> + <tool_result> inside a write_file value does NOT stop generation.
+        let exInFile = "<tool_call><function=write_file><parameter=path>doc.md</parameter><parameter=content><tool_call><function=bash><parameter=command>ls</parameter></function></tool_call>\n<tool_result>ok</tool_result></parameter></function></tool_call>"
+        var f8 = LocalAPICore.ToolStreamFilter(tools: tools)
+        for ch in exInFile {
+            _ = f8.push(String(ch))
+            XCTAssertFalse(f8.shouldStopGeneration)
+        }
+
+        // Smaller: unpaired backtick on the same line matches non-streaming.
+        let sameLine = "Use ` <tool_call><function=bash><parameter=command>ls</parameter></function></tool_call>"
+        var f9 = LocalAPICore.ToolStreamFilter(tools: tools)
+        var e9: [LocalAPICore.ToolStreamFilter.StreamEvent] = []
+        for ch in sameLine { e9 += f9.push(String(ch)) }
+        e9 += f9.finish(defaultFinish: "stop", allowRepair: true, idGenerator: fixedIDs())
+        let d9 = try decodeSSE(LocalAPICore.sseData(for: e9, id: "s9", created: 9) + LocalAPICore.doneEvent)
+        XCTAssertEqual(d9.toolCalls, [.init(index: 0, id: "call_stream_1", name: "bash", arguments: #"{"command":"ls"}"#)])
     }
 }
