@@ -65,8 +65,12 @@ final class ChatSession: ObservableObject {
     @Published var selectedModel: ModelFamily
     @Published var availableModels: [ModelFamily] = []
     @Published var cacheMB: Int
+    /// Active engine context window (opt-in 16K on 10+ GiB RAM devices for Qwen4).
+    @Published private(set) var activeContextTokens = ChatSession.contextTokens
     /// Qwen4 fast mode (4-bit always-loaded weights, a larger cache; faster and less exact). See `FastMode`.
     @Published var fastMode = FastMode.isOn
+    /// Opt-in 16K Qwen4 context on 10+ GiB RAM devices (default off -> 4096). See `ExtendedContext`.
+    @Published var extendedContext = ExtendedContext.isOn
     /// Bytes the draft-head update downloads at most, while the model on the phone lacks the current head (it then runs
     /// without it, Fast mode unchanged); nil when it is current or the update was dismissed.
     @Published private(set) var draftHeadUpdateBytes: Int64?
@@ -537,6 +541,18 @@ final class ChatSession: ObservableObject {
         }
     }
 
+    /// Turns opt-in 16K Qwen4 context on or off and reloads the model.
+    func setExtendedContext(_ on: Bool) {
+        guard on != extendedContext, phase != .generating, phase != .loading else { return }
+        UserDefaults.standard.set(on, forKey: ExtendedContext.key)
+        extendedContext = on
+        EventLog.add("extended context (16K) \(on ? "on" : "off")")
+        if phase == .ready || phase.isFailure {
+            markFreshStart(on ? "Extended context (16K) switched on." : "Switched to 4K context.")
+            reload()
+        }
+    }
+
     /// The reload that follows starts the model with no memory of the chat, so the chat says so where it happens.
     private func markFreshStart(_ what: String) {
         guard messages.contains(where: { $0.role != .note }) else { return }
@@ -720,7 +736,8 @@ final class ChatSession: ObservableObject {
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.2) { [weak self] in self?.load() }
             return
         }
-        if EngineMemory.voiceLoaded, !EngineMemory.fitsBesideLoadedVoice(family), let releaseVoice {
+        let ctxTokens = EngineMemory.contextTokens(for: family)
+        if EngineMemory.voiceLoaded, !EngineMemory.fitsBesideLoadedVoice(family, contextTokens: ctxTokens), let releaseVoice {
             releaseVoice { [weak self] in self?.load() }
             return
         }
@@ -728,13 +745,15 @@ final class ChatSession: ObservableObject {
         // Ask for the setting's size every load (cacheMB holds the last fitted size, which only ever shrinks).
         let wanted = EngineMemory.wantedCacheMB(for: family)
         EngineMemory.voiceInstalled = CaramelVoice.installed
-        let effectiveCache = EngineMemory.effectiveCacheMB(for: family, requestedMB: wanted)
-        EngineMemory.willLoad(family, cacheMB: effectiveCache)
-        EventLog.add("load, cache \(effectiveCache) MB of \(wanted) MB wanted")
+        let effectiveCache = EngineMemory.effectiveCacheMB(for: family, requestedMB: wanted, contextTokens: ctxTokens)
+        EngineMemory.willLoad(family, cacheMB: effectiveCache + EngineMemory.extraKVMB(for: family, contextTokens: ctxTokens))
+        EventLog.add("load, ctx \(ctxTokens), cache \(effectiveCache) MB of \(wanted) MB wanted")
+        activeContextTokens = ctxTokens
         cacheMB = effectiveCache
         phase = .loading
         lastDecodeTokPerSec = nil
-        status = "loading \(family.shortName)\(family.isSmall ? "" : " · cache \(EngineMemory.formatMB(effectiveCache))") · limit \(EngineMemory.formatGiB(EngineMemory.availableBytes()))"
+        let ctxNote = ctxTokens > Self.contextTokens ? " · ctx \(ctxTokens)" : ""
+        status = "loading \(family.shortName)\(family.isSmall ? "" : " · cache \(EngineMemory.formatMB(effectiveCache))")\(ctxNote) · limit \(EngineMemory.formatGiB(EngineMemory.availableBytes()))"
         print("TF before load [\(family.rawValue)]: \(status), footprint \(EngineMemory.formatGiB(EngineMemory.footprint().now)), thermal \(ProcessInfo.processInfo.thermalState.rawValue)")
 
         let manifest = ActiveManifests.manifest(family)
@@ -742,7 +761,7 @@ final class ChatSession: ObservableObject {
         // The update downloads into the app's own model folder; a folder copied in by hand is not offered one.
         draftHeadUpdateBytes = (head?.ready ?? true) || draftHeadDismissed || dir.lastPathComponent != manifest?.folder
             ? nil : head?.updateBytes
-        let config = EngineConfig(modelDir: dir, contextTokens: Self.contextTokens, cacheMB: effectiveCache,
+        let config = EngineConfig(modelDir: dir, contextTokens: ctxTokens, cacheMB: effectiveCache,
                                   draftHead: head?.ready ?? true)
         let newEngine = EngineFactory.make(family)
         engineNote = ""
@@ -1148,7 +1167,7 @@ final class ChatSession: ObservableObject {
     func documentBudgetChars(questionChars: Int = 0) -> Int {
         let held = contextUsed > 0 ? contextUsed : Self.systemReserveTokens
         let question = max(64, Int((Double(questionChars) / 3.0).rounded(.up)))
-        let tokens = Self.contextTokens - held - Self.replyTokens - 1 - Self.documentFramingTokens - question
+        let tokens = activeContextTokens - held - Self.replyTokens - 1 - Self.documentFramingTokens - question
         return max(0, Int(Double(tokens) * Self.capCharsPerToken))
     }
 
@@ -1238,7 +1257,7 @@ final class ChatSession: ObservableObject {
         let replyBudget = workBudget ?? (pageTurn ? CanvasCore.replyTokens : faceToFace ? faceTokens
             : (room != nil ? Self.roomReplyTokens : (turnCanvas ? CanvasCore.replyTokens : Self.replyTokens)))
         if !hiddenUserTurn, depth == 0, contextUsed > 0,
-           contextUsed + ChatArchive.tokens(notesBlock + question) + replyBudget + 64 > Self.contextTokens {
+           contextUsed + ChatArchive.tokens(notesBlock + question) + replyBudget + 64 > activeContextTokens {
             // This question would not fit after the chat so far: start the model again with the newest part of the chat.
             keepNewestContext(eng)
         }
@@ -1644,7 +1663,7 @@ final class ChatSession: ObservableObject {
                         return
                     } else {
                         let why = stats.errorName == "ContextFull"
-                            ? "This question does not fit in the model's memory (\(Self.contextTokens) tokens), even with "
+                            ? "This question does not fit in the model's memory (\(self.activeContextTokens) tokens), even with "
                               + "the earlier chat left out: shorten it, or start a new chat."
                             : "error: \(stats.errorName)"
                         self.messages.append(ChatMessage(role: .note, text: why))
@@ -1667,7 +1686,7 @@ final class ChatSession: ObservableObject {
                     // The same readings give the same answer; asked again for another one, it only takes twice as long.
                     if !EnvironmentQuestion.matches(line), FaceToFacePrompt.repeated(answer, recent: recent, request: line) {
                         let correction = FaceToFacePrompt.repair(line)
-                        if !repairing, self.contextUsed + ChatArchive.tokens(correction) + replyBudget + 64 <= Self.contextTokens {
+                        if !repairing, self.contextUsed + ChatArchive.tokens(correction) + replyBudget + 64 <= self.activeContextTokens {
                             EventLog.add("face to face: duplicate answer, retrying once")
                             self.messages.remove(at: index)
                             self.runTurn(prompt: correction, hiddenUserTurn: true, depth: depth + 1,
