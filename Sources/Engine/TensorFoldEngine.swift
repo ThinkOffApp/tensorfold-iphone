@@ -306,7 +306,7 @@ public enum ExtendedContext {
 /// Single-slot KV + GDN prefix snapshot cache for Local API turns on 10+ GiB RAM devices.
 /// Cost: ~75 MiB fixed GDN/conv state + ~23.2 MiB per 1K prefix tokens.
 /// - < 10 GiB (8 GB iPhone): disabled (0 MB)
-/// - 10–14 GiB (12 GB iPhone): 256 MB (~7.5K–7.8K prefix tokens)
+/// - 10–14 GiB (12 GB iPhone): 352 MB (~11.9K prefix tokens)
 /// - >= 15 GiB (16 GB iPad Pro): 448 MB (~15K–16K prefix tokens)
 public enum PrefixCache {
     public static let localAPIEnabledKey = "tf.localAPI.enabled"
@@ -314,7 +314,7 @@ public enum PrefixCache {
     public static let highMemoryBytes: UInt64 = 15 * 1024 * 1024 * 1024
     public static func budgetMB(forPhysicalMemory bytes: UInt64) -> Int {
         if bytes >= highMemoryBytes { return 448 }
-        if bytes >= minPhysicalMemoryBytes { return 256 }
+        if bytes >= minPhysicalMemoryBytes { return 352 }
         return 0
     }
     public static var budgetMB: Int { budgetMB(forPhysicalMemory: ProcessInfo.processInfo.physicalMemory) }
@@ -956,7 +956,7 @@ public final class Qwen4Engine: TensorFoldEngine, @unchecked Sendable {
                 CanvasCore.ruleGiven = false
                 let sys = (family == .qwen4Listed ? ListedModel.manifest?.instructions : nil)
                     .flatMap { $0.isEmpty ? nil : $0 + "\n\n" + custom } ?? custom
-                setenv("TF_QWEN4_SYSTEM", sys, 1)
+                setenv("TF_QWEN4_SYSTEM", Self.withoutNUL(sys), 1)
                 return false
             }
             // A small model does not know its own name, and gets no tools or page rule: long instructions confuse it.

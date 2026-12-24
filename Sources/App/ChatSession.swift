@@ -1080,7 +1080,7 @@ final class ChatSession: ObservableObject {
                     self.reload()
                 }
             }
-            guard stats.rc != 0 || stats.promptTokens > 0 else { return }
+            guard stats.rc != 0 || stats.promptTokens > 0 || stats.contextTokens > 0 else { return }
             if stats.rc == 0 {
                 let held = stats.contextTokens
                 DispatchQueue.main.async { self.contextUsed = held }
@@ -1640,6 +1640,7 @@ final class ChatSession: ObservableObject {
         if !hiddenUserTurn, depth == 0, roomPlace == nil { messageTo = nil }
         // Not for a turn that goes on with a question: after the app's own search, or the same words a second time.
         if !hiddenUserTurn, depth == 0, !appRanTool, !contextRetry { Premium.shared.newQuestion() }
+        cancelIdleReprime()
         // Notes from memory (the save_note tool's notes.json): the ones that match this question go in front of it,
         // quoted, under NotesMemory.capTokens. Only for a question the user typed, with tools on; not with a document,
         // whose room was measured without them.
@@ -2491,6 +2492,11 @@ final class ChatSession: ObservableObject {
         newChatEngineReset()
     }
 
+    func cancelIdleReprime() {
+        reprimeTask?.cancel()
+        reprimeTask = nil
+    }
+
     func newChat() {
         guard phase == .ready, engine != nil else { return }
         reprimeTask?.cancel()
@@ -2501,6 +2507,7 @@ final class ChatSession: ObservableObject {
 
     private func newChatEngineReset() {
         guard let eng = engine else { return }
+        cancelIdleReprime()
         contextUsed = 0
         queue.async {
             do {

@@ -50,10 +50,15 @@ final class LocalAPIServer: ObservableObject {
     private static let keyChangedMessage = "The API key changed. Send the new key from LocalFrontier > Connect."
 
     func setEnabled(_ on: Bool) {
+        let changed = enabled != on
         enabled = on
         UserDefaults.standard.set(on, forKey: Self.enabledKey)
         if on { start() } else { stop() }
         updateIdleTimer()
+        if changed, PrefixCache.isSupported, let chat,
+           chat.selectedModel.isQwen4, chat.phase == .ready, chat.messages.isEmpty {
+            chat.reload()
+        }
     }
 
     func setAllowTailscale(_ on: Bool) {
@@ -105,7 +110,12 @@ final class LocalAPIServer: ObservableObject {
     /// Called when the app becomes active or goes to the background.
     func sceneActive(_ active: Bool) {
         self.active = active
-        if active && enabled { start() } else if !active { stop() }
+        if active && enabled {
+            start()
+        } else if !active {
+            chat?.cancelIdleReprime()
+            stop()
+        }
         updateIdleTimer()
     }
 
