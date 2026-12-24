@@ -75,7 +75,8 @@ extension LocalAPICore {
         case "user":
             return "User: \(message.content)\n"
         case "assistant":
-            var line = message.content.isEmpty ? "" : "Assistant: \(message.content)\n"
+            let cleaned = stripRawToolCallTags(message.content)
+            var line = cleaned.isEmpty ? "" : "Assistant: \(cleaned)\n"
             for call in message.toolCalls {
                 line += "Assistant: [tool_call id=\(call.id) \(call.name)(\(call.arguments))]\n"
             }
@@ -85,7 +86,10 @@ extension LocalAPICore {
             if let name = message.name, !name.isEmpty { meta.append(name) }
             if let id = message.toolCallID, !id.isEmpty { meta.append("id=\(id)") }
             let label = meta.isEmpty ? "tool" : meta.joined(separator: ", ")
-            return "<tool_result \(label)>\n\(message.content)\n</tool_result>\n"
+            let safe = message.content.replacingOccurrences(
+                of: "</tool_result>", with: "<\\/tool_result>", options: .caseInsensitive
+            )
+            return "<tool_result \(label)>\n\(safe)\n</tool_result>\n"
         default:
             return ""
         }
@@ -95,7 +99,7 @@ extension LocalAPICore {
         let directive: String
         switch toolChoice {
         case .auto:
-            directive = "Call a tool only when needed; otherwise answer normally."
+            directive = "Call a tool only when needed; otherwise answer normally. When calling a tool, emit the <tool_call> immediately with no preamble."
         case .required:
             directive = "You MUST call at least one tool below. Reply only with tool call(s)."
         case .function(let name):
@@ -259,5 +263,23 @@ extension LocalAPICore {
             }
         }
         return "any"
+    }
+
+    private static func stripRawToolCallTags(_ text: String) -> String {
+        guard text.contains("<tool_call") else { return text }
+        var out = ""
+        var cur = text.startIndex
+        while cur < text.endIndex {
+            guard let open = text.range(of: "<tool_call", range: cur..<text.endIndex) else {
+                out.append(contentsOf: text[cur...])
+                break
+            }
+            out.append(contentsOf: text[cur..<open.lowerBound])
+            let close = ["</tool_calls>", "</tool_call>", "</tool>"]
+                .compactMap { text.range(of: $0, range: open.upperBound..<text.endIndex)?.upperBound }
+                .min()
+            if let close { cur = close } else { break }
+        }
+        return out.trimmingCharacters(in: .whitespacesAndNewlines)
     }
 }

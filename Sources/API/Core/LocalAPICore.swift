@@ -313,29 +313,32 @@ public enum LocalAPICore {
         if let rawType = schema["type"], rawType != .null, rawType != .string("object") {
             return APIError("\(path).type must be \"object\".")
         }
-        if let rawRequired = schema["required"], !isStringArray(rawRequired) {
+        if let rawRequired = schema["required"], rawRequired != .null, !isStringArray(rawRequired) {
             return APIError("\(path).required must be an array of strings.")
         }
-        guard let rawProps = schema["properties"] else { return nil }
+        guard let rawProps = schema["properties"], rawProps != .null else { return nil }
         guard case .object(let props) = rawProps else {
             return APIError("\(path).properties must be an object.")
         }
         for name in props.keys.sorted() {
             guard isNonEmpty(name) else { return APIError("\(path).properties cannot contain an empty property name.") }
+            if case .bool = props[name] { continue }
             guard case .object(let prop) = props[name] else {
                 return APIError("\(path).properties.\(name) must be an object.")
             }
             let pPath = "\(path).properties.\(name)"
             if let err = validateSchemaType(prop["type"], path: "\(pPath).type") { return err }
-            if let desc = prop["description"] {
+            if let desc = prop["description"], desc != .null {
                 guard case .string = desc else { return APIError("\(pPath).description must be a string.") }
             }
-            if let rawEnum = prop["enum"] {
+            if let rawEnum = prop["enum"], rawEnum != .null {
                 guard case .array(let vals) = rawEnum, !vals.isEmpty else { return APIError("\(pPath).enum must be a non-empty array.") }
             }
-            if let rawItems = prop["items"] {
-                guard case .object(let items) = rawItems else { return APIError("\(pPath).items must be an object.") }
-                if let err = validateSchemaType(items["type"], path: "\(pPath).items.type") { return err }
+            if let rawItems = prop["items"], rawItems != .null {
+                if case .object(let items) = rawItems {
+                    if let err = validateSchemaType(items["type"], path: "\(pPath).items.type") { return err }
+                } else if case .bool = rawItems { } else if case .array = rawItems { }
+                else { return APIError("\(pPath).items must be an object.") }
             }
         }
         return nil
@@ -419,12 +422,9 @@ public enum LocalAPICore {
 
     private static func parseMessageToolCalls(_ raw: Any?, role: String, idx: Int) -> Result<[ToolCall], APIError> {
         guard let raw, !(raw is NSNull) else { return .success([]) }
-        guard role == "assistant" else {
-            return .failure(APIError("messages[\(idx)].tool_calls are only allowed on assistant messages."))
-        }
-        guard let entries = raw as? [Any] else {
-            return .failure(APIError("messages[\(idx)].tool_calls must be an array."))
-        }
+        guard let entries = raw as? [Any] else { return .failure(APIError("messages[\(idx)].tool_calls must be an array.")) }
+        if entries.isEmpty { return .success([]) }
+        guard role == "assistant" else { return .failure(APIError("messages[\(idx)].tool_calls are only allowed on assistant messages.")) }
         var calls: [ToolCall] = []
         for (i, entry) in entries.enumerated() {
             let p = "messages[\(idx)].tool_calls[\(i)]"

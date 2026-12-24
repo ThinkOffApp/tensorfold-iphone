@@ -163,6 +163,14 @@ extension LocalAPICore {
                         state = .normal
                         continue loop
                     }
+                    // Unpaired backticks do not span across lines: return to normal after a newline.
+                    if let nl = buffer.firstIndex(of: "\n") {
+                        let lineEnd = buffer.index(after: nl)
+                        emitContent(String(buffer[..<lineEnd]), into: &events)
+                        buffer.removeSubrange(..<lineEnd)
+                        state = .normal
+                        continue loop
+                    }
                     let trailingBackticks = trailingRunCount(in: buffer, matching: "`")
                     if trailingBackticks > 0 {
                         let split = buffer.index(buffer.endIndex, offsetBy: -trailingBackticks)
@@ -339,7 +347,20 @@ extension LocalAPICore {
             }
 
             for marker in Self.toolMarkers {
-                if let r = text.range(of: marker) { consider(r.lowerBound, .toolCall) }
+                var searchFrom = text.startIndex
+                let isBare = !marker.hasPrefix("<")
+                while searchFrom < text.endIndex,
+                      let r = text.range(of: marker, range: searchFrom..<text.endIndex) {
+                    if isBare {
+                        let prev = r.lowerBound > text.startIndex ? text[text.index(before: r.lowerBound)] : prevChar
+                        guard prev == nil || prev!.isWhitespace || prev == ">" else {
+                            searchFrom = r.upperBound
+                            continue
+                        }
+                    }
+                    consider(r.lowerBound, .toolCall)
+                    break
+                }
             }
             if let r = text.range(of: "<thinking>") {
                 consider(r.lowerBound, .think(open: "<thinking>", close: "</thinking>"))
@@ -412,10 +433,25 @@ extension LocalAPICore {
         }
 
         private func hasHallucinatedToolResultAfterClose(_ text: String) -> Bool {
-            let close = text.range(of: "</tool_calls>") ?? text.range(of: "</tool_call>") ?? text.range(of: "</function>")
-            guard let close else { return false }
-            let tail = text[close.upperBound...]
-            return tail.contains("<tool_result>") || tail.contains("<tool_result ")
+            let closers = ["</tool_calls>", "</tool_call>", "</tool>", "</function>"]
+            var cur = text.startIndex
+            while cur < text.endIndex {
+                var earliest: Range<String.Index>?
+                for tag in closers {
+                    if let r = text.range(of: tag, range: cur..<text.endIndex),
+                       earliest == nil || r.lowerBound < earliest!.lowerBound {
+                        earliest = r
+                    }
+                }
+                guard let close = earliest else { return false }
+                var after = close.upperBound
+                while after < text.endIndex, text[after].isWhitespace { after = text.index(after: after) }
+                if text[after...].hasPrefix("<tool_result>") || text[after...].hasPrefix("<tool_result ") {
+                    return true
+                }
+                cur = close.upperBound
+            }
+            return false
         }
 
         private func isClosingFenceLine(_ line: String, char: Character, minCount: Int) -> Bool {
@@ -427,6 +463,7 @@ extension LocalAPICore {
         private func closingCodeSpanEnd(in text: String, count: Int) -> String.Index? {
             var i = text.startIndex
             while i < text.endIndex {
+                if text[i] == "\n" { return nil }
                 if text[i] == "`" {
                     let run = leadingRunCount(in: String(text[i...]), matching: "`")
                     let end = text.index(i, offsetBy: run)
