@@ -30,6 +30,7 @@ extension LocalAPICore {
         private var state: State
         private var buffer = ""
         private var pendingThinkOpen = ""
+        private var pendingCodeOpen = ""
         private var hasNonWhitespaceContent = false
         private var prevChar: Character?
         public private(set) var shouldStopGeneration = false
@@ -70,10 +71,13 @@ extension LocalAPICore {
                 return finishWithParse(candidate: buffer, defaultFinish: defaultFinish, allowRepair: repair, idGenerator: idGenerator)
             case .inThink(_, _, let pendingToolCall) where pendingToolCall:
                 return finishWithParse(candidate: pendingThinkOpen + buffer, defaultFinish: defaultFinish, allowRepair: repair, idGenerator: idGenerator)
+            case .inCodeSpan:
+                return finishWithParse(candidate: pendingCodeOpen + buffer, defaultFinish: defaultFinish, allowRepair: repair, idGenerator: idGenerator)
             default:
                 var events: [StreamEvent] = []
-                let remainder = pendingThinkOpen + buffer
+                let remainder = pendingThinkOpen + pendingCodeOpen + buffer
                 pendingThinkOpen = ""
+                pendingCodeOpen = ""
                 buffer = ""
                 if !remainder.isEmpty {
                     events.append(.content(remainder))
@@ -90,6 +94,7 @@ extension LocalAPICore {
             idGenerator: () -> String
         ) -> [StreamEvent] {
             pendingThinkOpen = ""
+            pendingCodeOpen = ""
             buffer = ""
             let parsed = LocalAPICore.parseToolCalls(
                 from: candidate,
@@ -148,7 +153,8 @@ extension LocalAPICore {
                         continue loop
                     }
                     // No newline yet: flush safe partial line only if it cannot become a closing fence.
-                    if !lineStart || !buffer.hasPrefix(String(char)) {
+                    let afterPrefix = LocalAPICore.skipFencePrefix(in: buffer, from: buffer.startIndex)
+                    if !lineStart || afterPrefix == buffer.endIndex || !buffer[afterPrefix...].hasPrefix(String(char)) {
                         emitContent(buffer, into: &events)
                         buffer.removeAll(keepingCapacity: true)
                         lineStart = false
@@ -158,30 +164,13 @@ extension LocalAPICore {
 
                 case .inCodeSpan(let count):
                     if let closeEnd = closingCodeSpanEnd(in: buffer, count: count) {
-                        emitContent(String(buffer[..<closeEnd]), into: &events)
+                        emitContent(pendingCodeOpen + String(buffer[..<closeEnd]), into: &events)
+                        pendingCodeOpen = ""
                         buffer.removeSubrange(..<closeEnd)
                         state = .normal
                         continue loop
                     }
-                    // Unpaired backticks do not span across lines: return to normal after a newline.
-                    if let nl = buffer.firstIndex(of: "\n") {
-                        let lineEnd = buffer.index(after: nl)
-                        emitContent(String(buffer[..<lineEnd]), into: &events)
-                        buffer.removeSubrange(..<lineEnd)
-                        state = .normal
-                        continue loop
-                    }
-                    let trailingBackticks = trailingRunCount(in: buffer, matching: "`")
-                    if trailingBackticks > 0 {
-                        let split = buffer.index(buffer.endIndex, offsetBy: -trailingBackticks)
-                        if split > buffer.startIndex {
-                            emitContent(String(buffer[..<split]), into: &events)
-                            buffer.removeSubrange(..<split)
-                        }
-                    } else {
-                        emitContent(buffer, into: &events)
-                        buffer.removeAll(keepingCapacity: true)
-                    }
+                    // Keep buffering until a matching close arrives (or finish() reparses unpaired backticks).
                     break loop
 
                 case .inThink(let closeTag, let isBlank, let pendingToolCall):
@@ -292,14 +281,22 @@ extension LocalAPICore {
                         state = .inThink(closeTag: closeTag, isBlank: true, pendingToolCall: false)
                         continue loop
                     case .fence(let char):
+                        let prefixEnd = LocalAPICore.skipFencePrefix(in: buffer, from: buffer.startIndex)
+                        if prefixEnd > buffer.startIndex {
+                            emitContent(String(buffer[..<prefixEnd]), into: &events)
+                            buffer.removeSubrange(..<prefixEnd)
+                        }
                         let run = leadingRunCount(in: buffer, matching: char)
                         if run < 3 {
                             // Could still grow to a 3-char fence on next chunk.
                             if buffer.count == run { break loop }
-                            emitContent(String(buffer.prefix(run)), into: &events)
+                            let opener = String(buffer.prefix(run))
                             buffer.removeFirst(run)
                             if char == "`" {
+                                pendingCodeOpen = opener
                                 state = .inCodeSpan(count: run)
+                            } else {
+                                emitContent(opener, into: &events)
                             }
                             continue loop
                         }
@@ -315,7 +312,7 @@ extension LocalAPICore {
                     case .backtick:
                         let run = leadingRunCount(in: buffer, matching: "`")
                         if buffer.count == run { break loop }
-                        emitContent(String(buffer.prefix(run)), into: &events)
+                        pendingCodeOpen = String(buffer.prefix(run))
                         buffer.removeFirst(run)
                         state = .inCodeSpan(count: run)
                         continue loop
@@ -373,9 +370,12 @@ extension LocalAPICore {
             var i = text.startIndex
             while i < text.endIndex {
                 let ch = text[i]
-                if lineStart && (ch == "`" || ch == "~") {
-                    consider(i, .fence(char: ch))
-                    break
+                if lineStart {
+                    let afterPrefix = LocalAPICore.skipFencePrefix(in: text, from: i)
+                    if afterPrefix < text.endIndex, text[afterPrefix] == "`" || text[afterPrefix] == "~" {
+                        consider(i, .fence(char: text[afterPrefix]))
+                        break
+                    }
                 }
                 if ch == "`" {
                     consider(i, .backtick)
@@ -393,9 +393,10 @@ extension LocalAPICore {
             let lineStartIdx = text.lastIndex(of: "\n").map { text.index(after: $0) } ?? text.startIndex
             let atLineStart = lineStartIdx > text.startIndex || prevChar == nil || prevChar == "\n"
             if atLineStart {
-                let lineTail = text[lineStartIdx...]
+                let afterPrefix = LocalAPICore.skipFencePrefix(in: text, from: lineStartIdx)
+                let lineTail = text[afterPrefix...]
                 if !lineTail.isEmpty, lineTail.allSatisfy({ $0 == "`" || $0 == "~" }), lineTail.count < 3 {
-                    hold = max(hold, lineTail.count)
+                    hold = max(hold, text.distance(from: lineStartIdx, to: text.endIndex))
                 }
             }
             return hold
@@ -433,37 +434,51 @@ extension LocalAPICore {
         }
 
         private func hasHallucinatedToolResultAfterClose(_ text: String) -> Bool {
-            let closers = ["</tool_calls>", "</tool_call>", "</tool>", "</function>"]
+            var toolDepth = 0, funcDepth = 0, inParam = false, sawClose = false
             var cur = text.startIndex
             while cur < text.endIndex {
-                var earliest: Range<String.Index>?
-                for tag in closers {
-                    if let r = text.range(of: tag, range: cur..<text.endIndex),
-                       earliest == nil || r.lowerBound < earliest!.lowerBound {
-                        earliest = r
-                    }
+                let rem = text[cur...]
+                if rem.hasPrefix("<tool_calls>") || rem.hasPrefix("<tool_call>") {
+                    toolDepth += 1; sawClose = false
+                    cur = text.index(cur, offsetBy: rem.hasPrefix("<tool_calls>") ? 12 : 11)
+                } else if rem.hasPrefix("</tool_calls>") || rem.hasPrefix("</tool_call>") || rem.hasPrefix("</tool>") {
+                    let len = rem.hasPrefix("</tool_calls>") ? 13 : (rem.hasPrefix("</tool_call>") ? 12 : 7)
+                    if toolDepth > 0 && len >= 12 { toolDepth -= 1 }
+                    if toolDepth == 0 && funcDepth == 0 && !inParam { sawClose = true }
+                    cur = text.index(cur, offsetBy: len)
+                } else if rem.hasPrefix("<function=") {
+                    funcDepth += 1; sawClose = false
+                    cur = text.index(cur, offsetBy: 10)
+                } else if rem.hasPrefix("</function>") {
+                    if funcDepth > 0 { funcDepth -= 1 }
+                    if toolDepth == 0 && funcDepth == 0 && !inParam { sawClose = true }
+                    cur = text.index(cur, offsetBy: 11)
+                } else if toolDepth <= 1 && funcDepth == 1 && rem.hasPrefix("<parameter=") {
+                    inParam = true; cur = text.index(cur, offsetBy: 11)
+                } else if toolDepth <= 1 && funcDepth == 1 && rem.hasPrefix("</parameter>") {
+                    inParam = false; cur = text.index(cur, offsetBy: 12)
+                } else if sawClose && toolDepth == 0 && funcDepth == 0 && !inParam {
+                    if text[cur].isWhitespace { cur = text.index(after: cur); continue }
+                    if rem.hasPrefix("<tool_result>") || rem.hasPrefix("<tool_result ") { return true }
+                    sawClose = false; cur = text.index(after: cur)
+                } else {
+                    cur = text.index(after: cur)
                 }
-                guard let close = earliest else { return false }
-                var after = close.upperBound
-                while after < text.endIndex, text[after].isWhitespace { after = text.index(after: after) }
-                if text[after...].hasPrefix("<tool_result>") || text[after...].hasPrefix("<tool_result ") {
-                    return true
-                }
-                cur = close.upperBound
             }
             return false
         }
 
         private func isClosingFenceLine(_ line: String, char: Character, minCount: Int) -> Bool {
-            let run = leadingRunCount(in: line, matching: char)
+            let pos = LocalAPICore.skipFencePrefix(in: line, from: line.startIndex)
+            let trimmed = String(line[pos...])
+            let run = leadingRunCount(in: trimmed, matching: char)
             guard run >= minCount else { return false }
-            return line.dropFirst(run).allSatisfy { $0 == " " || $0 == "\t" || $0 == "\n" }
+            return trimmed.dropFirst(run).allSatisfy { $0 == " " || $0 == "\t" || $0 == "\n" }
         }
 
         private func closingCodeSpanEnd(in text: String, count: Int) -> String.Index? {
             var i = text.startIndex
             while i < text.endIndex {
-                if text[i] == "\n" { return nil }
                 if text[i] == "`" {
                     let run = leadingRunCount(in: String(text[i...]), matching: "`")
                     let end = text.index(i, offsetBy: run)

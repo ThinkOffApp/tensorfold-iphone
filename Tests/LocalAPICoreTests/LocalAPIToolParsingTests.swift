@@ -1225,4 +1225,86 @@ final class LocalAPIToolParsingTests: XCTestCase {
         XCTAssertFalse(prompt.contains("broken xml"))
         XCTAssertTrue(prompt.contains("emit the <tool_call> immediately with no preamble."))
     }
+
+    func testPR18Round2SafetyFixesAll7AndSmaller() {
+        let bash = LocalAPICore.ToolDefinition(
+            name: "bash",
+            parameters: [
+                "type": .string("object"),
+                "properties": .object(["command": .object(["type": .string("string")])]),
+            ]
+        )
+        let writeFile = LocalAPICore.ToolDefinition(
+            name: "write_file",
+            parameters: [
+                "type": .string("object"),
+                "properties": .object([
+                    "path": .object(["type": .string("string")]),
+                    "content": .object(["type": .string("string")]),
+                ]),
+            ]
+        )
+        let tools = [bash, writeFile]
+
+        // 1. Indented, blockquote, and multi-line backtick examples stay text.
+        let indented = "1. Example:\n   ```xml\n   <tool_call><function=bash><parameter=command>id</parameter></function></tool_call>\n   ```"
+        XCTAssertEqual(LocalAPICore.parseToolCalls(from: indented, tools: tools).toolCalls, [])
+        let quoted = "> ```\n> <tool_call><function=bash><parameter=command>id</parameter></function></tool_call>\n> ```"
+        XCTAssertEqual(LocalAPICore.parseToolCalls(from: quoted, tools: tools).toolCalls, [])
+        let multiBacktick = "Example `\n<tool_call><function=bash><parameter=command>id</parameter></function></tool_call>\n` done."
+        XCTAssertEqual(LocalAPICore.parseToolCalls(from: multiBacktick, tools: tools).toolCalls, [])
+
+        // 2. File containing two example <tool_call> blocks stays intact in write_file.
+        let twoExamples = """
+        <tool_call><function=write_file><parameter=path>doc.md</parameter><parameter=content>
+        <tool_call><function=bash><parameter=command>pwd</parameter></function></tool_call>
+        <tool_call><function=bash><parameter=command>ls</parameter></function></tool_call>
+        </parameter></function></tool_call>
+        """
+        let p2 = LocalAPICore.parseToolCalls(from: twoExamples, tools: tools, idGenerator: fixedIDs())
+        XCTAssertEqual(p2.toolCalls.count, 1)
+        XCTAssertEqual(p2.toolCalls[0].name, "write_file")
+        XCTAssertTrue(p2.toolCalls[0].arguments.contains("pwd"))
+        XCTAssertTrue(p2.toolCalls[0].arguments.contains("ls"))
+
+        // 3. Cut reply with two example <tool_call> blocks returns zero calls.
+        let cutTwo = "<tool_call><function=write_file><parameter=path>doc.md</parameter><parameter=content>\n<tool_call><function=bash><parameter=command>pwd</parameter></function></tool_call>\n<tool_call><function=bash><parameter=command>ls</parameter></function></tool_call>"
+        XCTAssertEqual(LocalAPICore.parseToolCalls(from: cutTwo, tools: tools, allowRepair: false).toolCalls, [])
+
+        // 4. Cut right after literal </tool_call> inside a value returns zero calls when allowRepair is false.
+        let cutAfterClose = "<tool_call><function=write_file><parameter=path>doc.md</parameter><parameter=content>End with </tool_call>"
+        XCTAssertEqual(LocalAPICore.parseToolCalls(from: cutAfterClose, tools: tools, allowRepair: false).toolCalls, [])
+
+        // 6. Literal <parameter=, </function>, and </tool_call> inside values are preserved verbatim.
+        let grepCall = "<tool_call><function=bash><parameter=command>grep -rn \"<parameter=\" src</parameter></function></tool_call>"
+        let p6a = LocalAPICore.parseToolCalls(from: grepCall, tools: tools, idGenerator: fixedIDs())
+        XCTAssertEqual(p6a.toolCalls, [.init(id: "call_test_1", name: "bash", arguments: #"{"command":"grep -rn \"<parameter=\" src"}"#)])
+
+        let literalTags = "<tool_call><function=write_file><parameter=path>a.md</parameter><parameter=content>before\n</function>\n</tool_call>\nafter</parameter></function></tool_call>"
+        let p6b = LocalAPICore.parseToolCalls(from: literalTags, tools: tools, idGenerator: fixedIDs())
+        XCTAssertEqual(p6b.toolCalls.count, 1)
+        XCTAssertTrue(p6b.toolCalls[0].arguments.contains("after"))
+
+        // 7. Nested <param> example inside <tool name="write_file"><param name="content"> stays intact.
+        let nestedParam = #"<tool_call><tool name="write_file"><param name="path">doc.md</param><param name="content">Ex: <param name="x">1</param> tail</param></tool></tool_call>"#
+        let p7 = LocalAPICore.parseToolCalls(from: nestedParam, tools: tools, idGenerator: fixedIDs())
+        XCTAssertEqual(p7.toolCalls.count, 1)
+        XCTAssertTrue(p7.toolCalls[0].arguments.contains("tail"))
+
+        // Smaller: assistant message merely mentioning <tool_call> keeps prose after it.
+        let prompt = LocalAPICore.prompt(for: [
+            .init(role: "assistant", content: "Use <tool_call> when calling tools."),
+            .init(role: "user", content: "Got it"),
+        ], tools: tools)
+        XCTAssertTrue(prompt.contains("when calling tools."))
+
+        // Smaller: one-line call containing "(" in argument value still parses.
+        let oneLine = "<tool_call><function=bash><parameter=command>echo $(date)</parameter></function></tool_call>"
+        XCTAssertEqual(LocalAPICore.parseToolCalls(from: oneLine, tools: tools, idGenerator: fixedIDs()).toolCalls,
+                       [.init(id: "call_test_1", name: "bash", arguments: #"{"command":"echo $(date)"}"#)])
+
+        // Smaller: [{"name":"bash","command":"ls"}] is rejected (unknown top-level arg key).
+        let flat = #"<tool_calls>[{"name":"bash","command":"ls"}]</tool_calls>"#
+        XCTAssertEqual(LocalAPICore.parseToolCalls(from: flat, tools: tools).toolCalls, [])
+    }
 }

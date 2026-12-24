@@ -3,6 +3,51 @@ import Foundation
 extension LocalAPICore {
     // MARK: - Balanced JSON Scanning & Call-Style Helpers
 
+    /// Skips optional indentation, blockquote (`>`), and list markers before a markdown fence.
+    static func skipFencePrefix(in text: String, from start: String.Index) -> String.Index {
+        var i = start
+        while i < text.endIndex {
+            let before = i
+            while i < text.endIndex, text[i] == " " || text[i] == "\t" { i = text.index(after: i) }
+            if i < text.endIndex, text[i] == ">" {
+                i = text.index(after: i)
+                while i < text.endIndex, text[i] == " " || text[i] == "\t" { i = text.index(after: i) }
+                continue
+            }
+            if i < text.endIndex, text[i] == "-" || text[i] == "*" || text[i] == "+" {
+                let next = text.index(after: i)
+                if next < text.endIndex, text[next] == " " || text[next] == "\t" {
+                    i = text.index(after: next)
+                    continue
+                }
+            }
+            var j = i
+            while j < text.endIndex, text[j].isNumber { j = text.index(after: j) }
+            if j > i, j < text.endIndex, text[j] == "." {
+                let next = text.index(after: j)
+                if next < text.endIndex, text[next] == " " || text[next] == "\t" {
+                    i = text.index(after: next)
+                    continue
+                }
+            }
+            if i == before { break }
+        }
+        return i
+    }
+
+    static func fenceOpen(
+        in text: String, from lineStart: String.Index
+    ) -> (char: Character, count: Int, afterFence: String.Index)? {
+        let pos = skipFencePrefix(in: text, from: lineStart)
+        guard pos < text.endIndex, text[pos] == "`" || text[pos] == "~" else { return nil }
+        let ch = text[pos]
+        var end = pos
+        var count = 0
+        while end < text.endIndex, text[end] == ch { count += 1; end = text.index(after: end) }
+        guard count >= 3 else { return nil }
+        return (ch, count, end)
+    }
+
     static func balancedJSONObjectEnd(in text: String, from start: String.Index) -> String.Index? {
         balancedJSONEnd(in: text, from: start, open: "{", close: "}")
     }
@@ -183,9 +228,29 @@ extension LocalAPICore {
                 guard let pOpenEnd = text[pAttrStart...].firstIndex(of: ">"),
                       let key = xmlAttrValue(in: text[pAttrStart..<pOpenEnd], keys: ["key", "name"]) else { break }
                 let valStart = text.index(after: pOpenEnd)
-                guard let pClose = text.range(of: "</param>", range: valStart..<text.endIndex) else { break }
-                params.append((name: key, value: text[valStart..<pClose.lowerBound]))
-                body = pClose.upperBound
+                var cur = valStart
+                var pDepth = 1
+                var pEnd: String.Index?
+                var nextBody: String.Index?
+                while cur < text.endIndex {
+                    if text[cur...].hasPrefix("<param ") || text[cur...].hasPrefix("<param>") {
+                        pDepth += 1
+                        cur = text.index(cur, offsetBy: 7)
+                    } else if text[cur...].hasPrefix("</param>") {
+                        pDepth -= 1
+                        if pDepth == 0 {
+                            pEnd = cur
+                            nextBody = text.index(cur, offsetBy: 8)
+                            break
+                        }
+                        cur = text.index(cur, offsetBy: 8)
+                    } else {
+                        cur = text.index(after: cur)
+                    }
+                }
+                guard let valEnd = pEnd, let afterParam = nextBody else { break }
+                params.append((name: key, value: text[valStart..<valEnd]))
+                body = afterParam
             }
             guard closed else { break }
             out.append(ToolCall(id: idGenerator(), name: name, arguments: coerceXMLArguments(params, tool: tool).jsonString()))
@@ -241,6 +306,10 @@ extension LocalAPICore {
               let tool = allowed[name] else { return nil }
         let rawArgs = raw["arguments"] ?? raw["parameters"] ?? raw["params"]
         if requireArgumentsKey && rawArgs == nil { return nil }
+        if rawArgs == nil {
+            let metaKeys: Set<String> = ["name", "tool", "tool_name", "function_name", "type", "id"]
+            if raw.keys.contains(where: { !metaKeys.contains($0) }) { return nil }
+        }
         let argsObject: [String: JSONValue]
         if let dict = rawArgs as? [String: Any], case .object(let converted)? = JSONValue(any: dict) {
             argsObject = converted

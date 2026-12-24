@@ -74,18 +74,14 @@ extension LocalAPICore {
                 break
             }
 
-            // 2. Markdown fenced code blocks (``` or ~~~ at line start).
+            // 2. Markdown fenced code blocks (including indented, quoted, and list-prefixed fences).
             let atLineStart = (prevChar == nil || prevChar == "\n")
-            if atLineStart, let ch = slice.first, ch == "`" || ch == "~" {
-                let count = runLength(in: reply, from: index, matching: ch)
-                if count >= 3 {
-                    let afterOpen = reply.index(index, offsetBy: count)
-                    let end = closingFenceEnd(in: reply, from: afterOpen, char: ch, minCount: count) ?? reply.endIndex
-                    prose.append(contentsOf: reply[index..<end])
-                    prevChar = end > index ? reply[reply.index(before: end)] : prevChar
-                    index = end
-                    continue
-                }
+            if atLineStart, let open = fenceOpen(in: reply, from: index) {
+                let end = closingFenceEnd(in: reply, from: open.afterFence, char: open.char, minCount: open.count) ?? reply.endIndex
+                prose.append(contentsOf: reply[index..<end])
+                prevChar = end > index ? reply[reply.index(before: end)] : prevChar
+                index = end
+                continue
             }
 
             // 3. Inline code spans (`...`).
@@ -120,10 +116,13 @@ extension LocalAPICore {
                 }
                 let isXMLCandidate: Bool = {
                     guard afterOpen < reply.endIndex else { return false }
-                    let firstLine = reply[afterOpen...].prefix(while: { $0 != "\n" })
                     if reply[afterOpen...].hasPrefix("<function=") {
-                        return !firstLine.contains("(") || firstLine.contains("()>")
+                        let nameStart = reply.index(afterOpen, offsetBy: 10)
+                        let headerEnd = reply[nameStart...].firstIndex(where: { $0 == ">" || $0 == "\n" }) ?? reply.endIndex
+                        let header = reply[nameStart..<headerEnd]
+                        return !header.contains("(") || header.hasSuffix("()")
                     }
+                    let firstLine = reply[afterOpen...].prefix(while: { $0 != "\n" })
                     if reply[afterOpen...].hasPrefix("function=") && !firstLine.contains("(") { return true }
                     if reply[afterOpen] == ">" { return true }
                     if reply[afterOpen] == "<" && !reply[afterOpen...].hasPrefix("</")
@@ -189,11 +188,10 @@ extension LocalAPICore {
                     index = next
                     continue
                 }
-                // Rejected or cut <tool_call> block: never re-scan inside it.
-                let fallbackEnd = ["</tool_calls>", "</tool_call>", "</tool>"]
-                    .compactMap { reply.range(of: $0, range: afterOpen..<reply.endIndex)?.upperBound }
-                    .min()
-                if let fallbackEnd {
+                // Rejected or cut <tool_call> block: never re-scan anything behind a cut opening.
+                if allowRepair, let fallbackEnd = ["</tool_calls>", "</tool_call>", "</tool>"]
+                    .compactMap({ reply.range(of: $0, range: afterOpen..<reply.endIndex)?.upperBound })
+                    .min() {
                     justClosedToolCall = false
                     prose.append(contentsOf: reply[index..<fallbackEnd])
                     prevChar = reply[reply.index(before: fallbackEnd)]
@@ -426,27 +424,35 @@ extension LocalAPICore {
             guard !paramName.isEmpty, !paramName.contains(where: \.isWhitespace) else { return nil }
             let valueStart = text.index(after: paramNameEnd)
 
-            // Depth-tracking scan so nested <function=...>/<parameter=...> examples stay verbatim inside values.
+            // Depth-tracking scan so nested <tool_call>/<function=...>/<parameter=...> stay verbatim inside values.
             var cur = valueStart
             var paramDepth = 1
             var funcDepth = 0
+            var toolDepth = 0
             var closedParam = false
             while cur < text.endIndex {
                 let rem = text[cur...]
-                if rem.hasPrefix(functionOpen) {
+                if rem.hasPrefix("<tool_calls>") || rem.hasPrefix("<tool_call>") {
+                    toolDepth += 1
+                    cur = text.index(cur, offsetBy: rem.hasPrefix("<tool_calls>") ? 12 : 11)
+                } else if rem.hasPrefix(functionOpen) {
                     funcDepth += 1
                     cur = text.index(cur, offsetBy: functionOpen.count)
                 } else if rem.hasPrefix(functionClose) {
                     if funcDepth > 0 {
                         funcDepth -= 1
                         cur = text.index(cur, offsetBy: functionClose.count)
-                    } else if paramDepth == 1 {
+                    } else if toolDepth == 0 && paramDepth == 1 {
                         let after = skipWhitespace(in: text, from: text.index(cur, offsetBy: functionClose.count))
                         let tail = text[after...]
-                        let endsCall = after == text.endIndex
+                        let hasParamCloseAhead = firstTagDistance(in: text, from: after, target: parameterClose,
+                                                                  stops: [functionOpen, "<tool_call>", "<tool_calls>"]) != nil
+                        let endsCall = !hasParamCloseAhead && (
+                            (allowMissingFunctionClose && after == text.endIndex)
                             || tail.hasPrefix("</tool_calls>") || tail.hasPrefix("</tool_call>")
                             || tail.hasPrefix("</tool>") || tail.hasPrefix("<tool_calls>")
                             || tail.hasPrefix("<tool_call>") || tail.hasPrefix("<function=")
+                        )
                         if endsCall {
                             parameters.append((name: paramName, value: text[valueStart..<cur]))
                             index = cur
@@ -455,17 +461,17 @@ extension LocalAPICore {
                         }
                         cur = text.index(cur, offsetBy: functionClose.count)
                     } else {
-                        cur = text.index(after: cur)
+                        cur = text.index(cur, offsetBy: functionClose.count)
                     }
                 } else if rem.hasPrefix(parameterOpen) {
                     let precededByNewline = cur > valueStart && text[text.index(before: cur)] == "\n"
-                    if funcDepth == 0 && paramDepth == 1 && precededByNewline {
+                    if funcDepth == 0 && toolDepth == 0 && paramDepth == 1 && precededByNewline {
                         parameters.append((name: paramName, value: text[valueStart..<cur]))
                         index = cur
                         closedParam = true
                         break
                     }
-                    paramDepth += 1
+                    if funcDepth > 0 || toolDepth > 0 { paramDepth += 1 }
                     cur = text.index(cur, offsetBy: parameterOpen.count)
                 } else if rem.hasPrefix(parameterClose) {
                     paramDepth -= 1
@@ -476,22 +482,31 @@ extension LocalAPICore {
                         break
                     }
                     cur = text.index(cur, offsetBy: parameterClose.count)
-                } else if funcDepth == 0 && paramDepth == 1 && (
-                    rem.hasPrefix("</tool_calls>") || rem.hasPrefix("</tool_call>") || rem.hasPrefix("</tool>")
-                ) {
+                } else if rem.hasPrefix("</tool_calls>") || rem.hasPrefix("</tool_call>") || rem.hasPrefix("</tool>") {
                     let tagLen = rem.hasPrefix("</tool_calls>") ? 13 : (rem.hasPrefix("</tool_call>") ? 12 : 7)
-                    let after = skipWhitespace(in: text, from: text.index(cur, offsetBy: tagLen))
-                    let tail = text[after...]
-                    let endsFrame = after == text.endIndex
-                        || tail.hasPrefix("<tool_calls>") || tail.hasPrefix("<tool_call>")
-                        || tail.hasPrefix("<tool_result>") || tail.hasPrefix("<tool_result ")
-                    if endsFrame {
-                        parameters.append((name: paramName, value: text[valueStart..<cur]))
-                        index = cur
-                        closedParam = true
-                        break
+                    if toolDepth > 0 && tagLen >= 12 {
+                        toolDepth -= 1
+                        cur = text.index(cur, offsetBy: tagLen)
+                    } else if funcDepth == 0 && toolDepth == 0 && paramDepth == 1 {
+                        let after = skipWhitespace(in: text, from: text.index(cur, offsetBy: tagLen))
+                        let tail = text[after...]
+                        let hasParamCloseAhead = firstTagDistance(in: text, from: after, target: parameterClose,
+                                                                  stops: [functionOpen, "<tool_call>", "<tool_calls>"]) != nil
+                        let endsFrame = !hasParamCloseAhead && (
+                            (allowMissingFunctionClose && after == text.endIndex)
+                            || tail.hasPrefix("<tool_calls>") || tail.hasPrefix("<tool_call>")
+                            || tail.hasPrefix("<tool_result>") || tail.hasPrefix("<tool_result ")
+                        )
+                        if endsFrame {
+                            parameters.append((name: paramName, value: text[valueStart..<cur]))
+                            index = cur
+                            closedParam = true
+                            break
+                        }
+                        cur = text.index(cur, offsetBy: tagLen)
+                    } else {
+                        cur = text.index(cur, offsetBy: tagLen)
                     }
-                    cur = text.index(cur, offsetBy: tagLen)
                 } else {
                     cur = text.index(after: cur)
                 }
@@ -545,16 +560,22 @@ extension LocalAPICore {
         while i < text.endIndex, text[i] == ch { count += 1; i = text.index(after: i) }
         return count
     }
+    private static func firstTagDistance(
+        in text: String, from start: String.Index, target: String, stops: [String]
+    ) -> String.Index? {
+        guard let found = text.range(of: target, range: start..<text.endIndex)?.lowerBound else { return nil }
+        for stop in stops {
+            if let s = text.range(of: stop, range: start..<found)?.lowerBound, s < found { return nil }
+        }
+        return found
+    }
     private static func closingFenceEnd(in text: String, from start: String.Index, char: Character, minCount: Int) -> String.Index? {
         var i = start, lineStart = false
         while i < text.endIndex {
-            if lineStart && text[i] == char {
-                let count = runLength(in: text, from: i, matching: char)
-                if count >= minCount {
-                    var end = text.index(i, offsetBy: count)
-                    while end < text.endIndex, text[end] == " " || text[end] == "\t" { end = text.index(after: end) }
-                    if end == text.endIndex || text[end] == "\n" { return end < text.endIndex ? text.index(after: end) : end }
-                }
+            if lineStart, let open = fenceOpen(in: text, from: i), open.char == char, open.count >= minCount {
+                var end = open.afterFence
+                while end < text.endIndex, text[end] == " " || text[end] == "\t" { end = text.index(after: end) }
+                if end == text.endIndex || text[end] == "\n" { return end < text.endIndex ? text.index(after: end) : end }
             }
             lineStart = (text[i] == "\n"); i = text.index(after: i)
         }
@@ -563,7 +584,6 @@ extension LocalAPICore {
     private static func closingCodeSpanEnd(in text: String, from start: String.Index, count: Int) -> String.Index? {
         var i = start
         while i < text.endIndex {
-            if text[i] == "\n" { return nil }
             if text[i] == "`" {
                 let run = runLength(in: text, from: i, matching: "`")
                 if run == count { return text.index(i, offsetBy: run) }

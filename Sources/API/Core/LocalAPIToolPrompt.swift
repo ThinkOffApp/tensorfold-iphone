@@ -274,11 +274,26 @@ extension LocalAPICore {
                 out.append(contentsOf: text[cur...])
                 break
             }
-            out.append(contentsOf: text[cur..<open.lowerBound])
             let close = ["</tool_calls>", "</tool_call>", "</tool>"]
                 .compactMap { text.range(of: $0, range: open.upperBound..<text.endIndex)?.upperBound }
                 .min()
-            if let close { cur = close } else { break }
+            if let close {
+                out.append(contentsOf: text[cur..<open.lowerBound])
+                cur = close
+                continue
+            }
+            let afterTag = text[open.upperBound...].firstIndex(of: ">").map { text.index(after: $0) }
+            let bodyStart = afterTag.map { skipWhitespace(in: text, from: $0) }
+            let looksLikeCall = bodyStart.map {
+                let s = text[$0...]
+                return s.hasPrefix("<function=") || s.hasPrefix("{") || s.hasPrefix("[")
+            } ?? false
+            if looksLikeCall {
+                out.append(contentsOf: text[cur..<open.lowerBound])
+                break
+            }
+            out.append(contentsOf: text[cur..<open.upperBound])
+            cur = open.upperBound
         }
         return out.trimmingCharacters(in: .whitespacesAndNewlines)
     }
