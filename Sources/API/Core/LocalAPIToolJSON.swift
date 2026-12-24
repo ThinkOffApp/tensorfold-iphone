@@ -4,7 +4,17 @@ extension LocalAPICore {
     // MARK: - Balanced JSON Scanning & Call-Style Helpers
 
     static func balancedJSONObjectEnd(in text: String, from start: String.Index) -> String.Index? {
-        guard start < text.endIndex, text[start] == "{" else { return nil }
+        balancedJSONEnd(in: text, from: start, open: "{", close: "}")
+    }
+
+    static func balancedJSONArrayEnd(in text: String, from start: String.Index) -> String.Index? {
+        balancedJSONEnd(in: text, from: start, open: "[", close: "]")
+    }
+
+    private static func balancedJSONEnd(
+        in text: String, from start: String.Index, open: Character, close: Character
+    ) -> String.Index? {
+        guard start < text.endIndex, text[start] == open else { return nil }
         var depth = 0
         var inString = false
         var escaped = false
@@ -17,8 +27,8 @@ extension LocalAPICore {
                 else if ch == "\"" { inString = false }
             } else {
                 if ch == "\"" { inString = true }
-                else if ch == "{" { depth += 1 }
-                else if ch == "}" {
+                else if ch == open { depth += 1 }
+                else if ch == close {
                     depth -= 1
                     if depth == 0 { return text.index(after: i) }
                 }
@@ -36,25 +46,20 @@ extension LocalAPICore {
             let calls = parseJSONCalls(body, allowed: allowed, requireArgumentsKey: true, idGenerator: idGenerator)
             return calls.isEmpty ? nil : ParsedReply(text: "", toolCalls: calls)
         }
-        guard let open = reply.range(of: "```") else { return nil }
-        let afterTicks = open.upperBound
-        let lineEnd = reply[afterTicks...].firstIndex(of: "\n") ?? reply.endIndex
-        let info = reply[afterTicks..<lineEnd].trimmingCharacters(in: .whitespaces).lowercased()
-        guard info.isEmpty || info == "json", lineEnd < reply.endIndex else { return nil }
-        let contentStart = reply.index(after: lineEnd)
-        guard let close = reply.range(of: "```", options: .backwards, range: contentStart..<reply.endIndex) else {
-            return nil
-        }
-        let inner = reply[contentStart..<close.lowerBound].trimmingCharacters(in: .whitespacesAndNewlines)
+        guard body.hasPrefix("```"), body.hasSuffix("```") else { return nil }
+        let afterTicks = body.index(body.startIndex, offsetBy: 3)
+        guard let lineEnd = body[afterTicks...].firstIndex(of: "\n") else { return nil }
+        let info = body[afterTicks..<lineEnd].trimmingCharacters(in: .whitespaces).lowercased()
+        guard info.isEmpty || info == "json" else { return nil }
+        let contentStart = body.index(after: lineEnd)
+        let closeStart = body.index(body.endIndex, offsetBy: -3)
+        guard contentStart <= closeStart else { return nil }
+        // Only accept a fenced JSON block when it is the entire reply (no earlier closing fence).
+        guard body[contentStart..<closeStart].range(of: "```") == nil else { return nil }
+        let inner = body[contentStart..<closeStart].trimmingCharacters(in: .whitespacesAndNewlines)
         guard inner.hasPrefix("{"), inner.hasSuffix("}") else { return nil }
         let calls = parseJSONCalls(inner, allowed: allowed, requireArgumentsKey: true, idGenerator: idGenerator)
-        guard !calls.isEmpty else { return nil }
-        var lead = reply[..<open.lowerBound].trimmingCharacters(in: .whitespacesAndNewlines)
-        let leadLow = lead.lowercased().trimmingCharacters(in: CharacterSet(charactersIn: "#:* \t"))
-        if leadLow == "tool call" { lead = "" }
-        let tail = reply[close.upperBound...].trimmingCharacters(in: .whitespacesAndNewlines)
-        let rest = [lead, tail].filter { !$0.isEmpty }.joined(separator: "\n")
-        return ParsedReply(text: rest, toolCalls: calls)
+        return calls.isEmpty ? nil : ParsedReply(text: "", toolCalls: calls)
     }
 
     /// Parses one or more call-style entries (`name({...})`, optionally prefixed with `1. `, `<function=`, or `/`).
@@ -85,6 +90,12 @@ extension LocalAPICore {
     }
 
     private static func skipListMarker(in text: String, from start: String.Index) -> String.Index {
+        guard start < text.endIndex else { return start }
+        if (text[start] == "-" || text[start] == "*"),
+           case let next = text.index(after: start),
+           next < text.endIndex, text[next] == " " || text[next] == "\t" {
+            return skipWhitespace(in: text, from: next)
+        }
         var i = start
         while i < text.endIndex, text[i].isNumber { i = text.index(after: i) }
         guard i > start, i < text.endIndex, text[i] == "." else { return start }
@@ -97,6 +108,7 @@ extension LocalAPICore {
         var nameStart = start
         if text[nameStart...].hasPrefix("<function=") { nameStart = text.index(nameStart, offsetBy: 10) }
         else if text[nameStart...].hasPrefix("function=") { nameStart = text.index(nameStart, offsetBy: 9) }
+        else if text[nameStart...].hasPrefix("functions.") { nameStart = text.index(nameStart, offsetBy: 10) }
         else if nameStart < text.endIndex, text[nameStart] == "/" { nameStart = text.index(after: nameStart) }
         var i = nameStart
         while i < text.endIndex {
@@ -104,8 +116,17 @@ extension LocalAPICore {
             if ch.isLetter || ch.isNumber || ch == "_" || ch == "-" || ch == "." { i = text.index(after: i) }
             else { break }
         }
-        guard i > nameStart, let tool = allowed[String(text[nameStart..<i])] else { return nil }
-        let name = tool.name
+        guard i > nameStart else { return nil }
+        let rawName = String(text[nameStart..<i])
+        let matchedTool: ToolDefinition
+        if let exact = allowed[rawName] {
+            matchedTool = exact
+        } else if rawName.hasPrefix("function_"), let stripped = allowed[String(rawName.dropFirst(9))] {
+            matchedTool = stripped
+        } else {
+            return nil
+        }
+        let name = matchedTool.name
         let parenIdx = skipWhitespace(in: text, from: i)
         guard parenIdx < text.endIndex, text[parenIdx] == "(" else { return nil }
         let argStart = skipWhitespace(in: text, from: text.index(after: parenIdx))
@@ -122,44 +143,69 @@ extension LocalAPICore {
             let closeParen = skipWhitespace(in: text, from: jsonEnd)
             guard closeParen < text.endIndex, text[closeParen] == ")" else { return nil }
             args = dict; afterParen = text.index(after: closeParen)
-        } else if let kv = parseKeyValueCallArgs(in: text, from: argStart) {
-            args = kv.args; afterParen = kv.afterParen
-        } else { return nil }
+        } else {
+            return nil
+        }
         // Consume optional stray closing brace/angle-bracket after `<function=name({...})}`.
         if afterParen < text.endIndex, text[afterParen] == "}" || text[afterParen] == ">" {
             afterParen = text.index(after: afterParen)
         }
-        return (ToolCall(id: idGenerator(), name: name, arguments: coerceObject(args, tool: tool).jsonString()), afterParen)
+        return (ToolCall(id: idGenerator(), name: name, arguments: coerceObject(args, tool: matchedTool).jsonString()), afterParen)
     }
 
-    private static func parseKeyValueCallArgs(
-        in text: String, from start: String.Index
-    ) -> (args: [String: JSONValue], afterParen: String.Index)? {
-        var i = start, depth = 0, inStr = false, escaped = false, args: [String: JSONValue] = [:]
-        var pairStart = start
-        while i < text.endIndex {
-            let ch = text[i]
-            if inStr {
-                if escaped { escaped = false } else if ch == "\\" { escaped = true } else if ch == "\"" { inStr = false }
-            } else if ch == "\"" { inStr = true }
-            else if ch == "{" || ch == "[" || ch == "(" { depth += 1 }
-            else if ch == "}" || ch == "]" { depth -= 1; if depth < 0 { return nil } }
-            else if ch == "," && depth == 0 || (ch == ")" && depth == 0) {
-                let seg = text[pairStart..<i].trimmingCharacters(in: .whitespacesAndNewlines)
-                if !seg.isEmpty {
-                    guard let sep = seg.firstIndex(where: { $0 == ":" || $0 == "=" }) else { return nil }
-                    let key = seg[..<sep].trimmingCharacters(in: .whitespacesAndNewlines)
-                        .trimmingCharacters(in: .init(charactersIn: "\"'"))
-                    let val = seg[seg.index(after: sep)...].trimmingCharacters(in: .whitespacesAndNewlines)
-                    guard !key.isEmpty else { return nil }
-                    if let d = val.data(using: .utf8),
-                       let raw = try? JSONSerialization.jsonObject(with: d, options: .fragmentsAllowed),
-                       let jv = JSONValue(any: raw) { args[key] = jv } else { args[key] = .string(val) }
+    /// Parses sequential `<tool name="..."><param key|name="...">val</param></tool>` blocks inside `<tool_call>`.
+    static func scanToolTagCalls(
+        in text: String, from start: String.Index, allowed: [String: ToolDefinition],
+        allowRepair: Bool, idGenerator: () -> String
+    ) -> ([ToolCall], String.Index)? {
+        var cur = start
+        var out: [ToolCall] = []
+        while cur < text.endIndex {
+            var pos = skipWhitespace(in: text, from: cur)
+            while pos < text.endIndex, text[pos] == "*" || text[pos] == "_" { pos = text.index(after: pos) }
+            guard text[pos...].hasPrefix("<tool ") else { break }
+            let attrStart = text.index(pos, offsetBy: 6)
+            guard let openEnd = text[attrStart...].firstIndex(of: ">") else { break }
+            guard let name = xmlAttrValue(in: text[attrStart..<openEnd], keys: ["name"]),
+                  let tool = allowed[name] else { break }
+            var body = text.index(after: openEnd)
+            var params: [(name: String, value: Substring)] = []
+            var closed = false
+            while body < text.endIndex {
+                body = skipWhitespace(in: text, from: body)
+                if text[body...].hasPrefix("</tool>") {
+                    body = text.index(body, offsetBy: 7)
+                    closed = true
+                    break
                 }
-                if ch == ")" { return args.isEmpty ? nil : (args, text.index(after: i)) }
-                pairStart = text.index(after: i)
-            } else if ch == ")" { depth -= 1 }
-            i = text.index(after: i)
+                guard text[body...].hasPrefix("<param ") else { break }
+                let pAttrStart = text.index(body, offsetBy: 7)
+                guard let pOpenEnd = text[pAttrStart...].firstIndex(of: ">"),
+                      let key = xmlAttrValue(in: text[pAttrStart..<pOpenEnd], keys: ["key", "name"]) else { break }
+                let valStart = text.index(after: pOpenEnd)
+                guard let pClose = text.range(of: "</param>", range: valStart..<text.endIndex) else { break }
+                params.append((name: key, value: text[valStart..<pClose.lowerBound]))
+                body = pClose.upperBound
+            }
+            guard closed else { break }
+            out.append(ToolCall(id: idGenerator(), name: name, arguments: coerceXMLArguments(params, tool: tool).jsonString()))
+            cur = body
+        }
+        guard !out.isEmpty else { return nil }
+        let afterClose = consumeOptionalClosingTags(in: text, from: cur, allowTruncatedClose: allowRepair)
+        return (out, afterClose)
+    }
+
+    private static func xmlAttrValue(in attrs: Substring, keys: [String]) -> String? {
+        for key in keys {
+            if let r = attrs.range(of: "\(key)=\"") {
+                let s = r.upperBound
+                if let e = attrs[s...].firstIndex(of: "\"") { return String(attrs[s..<e]) }
+            }
+            if let r = attrs.range(of: "\(key)='") {
+                let s = r.upperBound
+                if let e = attrs[s...].firstIndex(of: "'") { return String(attrs[s..<e]) }
+            }
         }
         return nil
     }
@@ -168,12 +214,19 @@ extension LocalAPICore {
         _ jsonText: String, allowed: [String: ToolDefinition], requireArgumentsKey: Bool, idGenerator: () -> String
     ) -> [ToolCall] {
         guard let data = jsonText.data(using: .utf8),
-              let raw = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] else { return [] }
-        if let list = raw["tool_calls"] as? [[String: Any]] {
-            let parsed = list.compactMap {
+              let parsed = try? JSONSerialization.jsonObject(with: data) else { return [] }
+        if let list = parsed as? [[String: Any]] {
+            let calls = list.compactMap {
                 parseJSONCallDict($0, allowed: allowed, requireArgumentsKey: false, idGenerator: idGenerator)
             }
-            return parsed.count == list.count ? parsed : []
+            return (!list.isEmpty && calls.count == list.count) ? calls : []
+        }
+        guard let raw = parsed as? [String: Any] else { return [] }
+        if let list = raw["tool_calls"] as? [[String: Any]] {
+            let calls = list.compactMap {
+                parseJSONCallDict($0, allowed: allowed, requireArgumentsKey: false, idGenerator: idGenerator)
+            }
+            return (!list.isEmpty && calls.count == list.count) ? calls : []
         }
         return parseJSONCallDict(
             raw, allowed: allowed, requireArgumentsKey: requireArgumentsKey, idGenerator: idGenerator
@@ -183,7 +236,8 @@ extension LocalAPICore {
     private static func parseJSONCallDict(
         _ raw: [String: Any], allowed: [String: ToolDefinition], requireArgumentsKey: Bool, idGenerator: () -> String
     ) -> ToolCall? {
-        guard let name = (raw["name"] as? String) ?? (raw["tool"] as? String) ?? (raw["tool_name"] as? String),
+        guard let name = (raw["name"] as? String) ?? (raw["function_name"] as? String)
+                  ?? (raw["tool"] as? String) ?? (raw["tool_name"] as? String),
               let tool = allowed[name] else { return nil }
         let rawArgs = raw["arguments"] ?? raw["parameters"] ?? raw["params"]
         if requireArgumentsKey && rawArgs == nil { return nil }

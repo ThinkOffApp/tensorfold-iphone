@@ -374,7 +374,7 @@ final class LocalAPICoreTests: XCTestCase {
             ("tool_choice wrong type", #"{"messages":[{"role":"user","content":"hi"}],"tools":[{"type":"function","function":{"name":"f"}}],"tool_choice":{"type":"other","function":{"name":"f"}}}"#),
             ("tool_choice empty name", #"{"messages":[{"role":"user","content":"hi"}],"tools":[{"type":"function","function":{"name":"f"}}],"tool_choice":{"type":"function","function":{"name":""}}}"#),
             ("tool_choice unknown function", #"{"messages":[{"role":"user","content":"hi"}],"tools":[{"type":"function","function":{"name":"f"}}],"tool_choice":{"type":"function","function":{"name":"missing"}}}"#),
-            ("tool_calls on non-assistant", #"{"messages":[{"role":"user","content":"hi","tool_calls":[]}]}"#),
+            ("tool_calls non-empty on non-assistant", #"{"messages":[{"role":"user","content":"hi","tool_calls":[{"id":"c1","type":"function","function":{"name":"f","arguments":"{}"}}]}]}"#),
             ("assistant tool_calls not array", #"{"messages":[{"role":"assistant","content":null,"tool_calls":{}},{"role":"user","content":"hi"}]}"#),
             ("assistant tool_call missing id", #"{"messages":[{"role":"assistant","content":null,"tool_calls":[{"type":"function","function":{"name":"f","arguments":"{}"}}]},{"role":"user","content":"hi"}]}"#),
             ("assistant tool_call missing type", #"{"messages":[{"role":"assistant","content":null,"tool_calls":[{"id":"c1","function":{"name":"f","arguments":"{}"}}]},{"role":"user","content":"hi"}]}"#),
@@ -681,5 +681,38 @@ final class LocalAPICoreTests: XCTestCase {
         let prompt = LocalAPICore.prompt(for: r2.messages, tools: r2.tools)
         XCTAssertTrue(prompt.contains("enum[1|2|3]"))
         XCTAssertTrue(prompt.contains("enum[fast|null|true]"))
+    }
+
+    func testChatRequestAcceptsRelaxedSchemasAndEmptyUserToolCalls() throws {
+        let noTools = #"{"messages":[{"role":"user","content":"hi","tool_calls":[]}]}"#
+        let r0 = try LocalAPICore.chatRequest(Data(noTools.utf8)).get()
+        XCTAssertTrue(r0.messages[0].toolCalls.isEmpty)
+
+        let body = #"""
+        {
+          "messages": [{"role": "user", "content": "check", "tool_calls": []}],
+          "tools": [{
+            "type": "function",
+            "function": {
+              "name": "relaxed",
+              "parameters": {
+                "type": "object",
+                "required": null,
+                "properties": {
+                  "flag": true,
+                  "arr_bool": {"type": "array", "items": true},
+                  "arr_tuple": {"type": "array", "items": [{"type": "string"}, {"type": "integer"}]},
+                  "meta": {"description": null, "enum": null, "items": null}
+                }
+              }
+            }
+          }]
+        }
+        """#
+        let r1 = try LocalAPICore.chatRequest(Data(body.utf8)).get()
+        XCTAssertEqual(r1.tools.count, 1)
+
+        let nullProps = #"{"messages":[{"role":"user","content":"hi"}],"tools":[{"type":"function","function":{"name":"f","parameters":{"type":"object","properties":null}}}]}"#
+        XCTAssertEqual(try LocalAPICore.chatRequest(Data(nullProps.utf8)).get().tools.count, 1)
     }
 }

@@ -216,7 +216,6 @@ final class LocalAPIServer: ObservableObject {
         if stream { call.send(LocalAPICore.streamHead) }
         let roleSent = Latch()
         let text = Accumulator()
-        let hallucinatedStop = Latch()
         let streamFilter = StreamFilterBox(tools: parsed.tools, toolChoice: parsed.toolChoice)
         let trackTools = !parsed.tools.isEmpty && parsed.toolChoice != .none
         let refusal = chat.serveAPI(
@@ -237,15 +236,15 @@ final class LocalAPIServer: ObservableObject {
                         call.send(payload)
                     }
                     if streamFilter.shouldStopGeneration {
-                        hallucinatedStop.set()
                         return true
                     }
                 }
                 return call.gone.isSet
             },
             done: { stats, endedCleanly in
-                let finish = stats.generatedTokens >= parsed.maxTokens ? "length" : "stop"
-                let allowRepair = (endedCleanly || hallucinatedStop.isSet) && finish == "stop"
+                let finish = (stats.generatedTokens >= parsed.maxTokens
+                              || stats.contextTokens >= ChatSession.contextTokens) ? "length" : "stop"
+                let allowRepair = endedCleanly && finish == "stop"
                 if stats.rc != 0 && text.value.isEmpty {
                     let body = LocalAPICore.error(status: 500, "The model stopped with an error: \(stats.errorName)", type: "server_error")
                     if stream { call.finish(LocalAPICore.event(["error": ["message": stats.errorName, "type": "server_error"]]) + LocalAPICore.doneEvent) }

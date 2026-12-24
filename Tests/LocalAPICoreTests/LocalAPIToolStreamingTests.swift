@@ -630,4 +630,73 @@ final class LocalAPIToolStreamingTests: XCTestCase {
             .init(index: 0, id: "call_stream_1", name: "observe_world", arguments: #"{"range":16}"#),
         ])
     }
+
+    func testPR18StreamingSafetyAndUnpairedBacktick() throws {
+        let bash = LocalAPICore.ToolDefinition(
+            name: "bash",
+            parameters: [
+                "type": .string("object"),
+                "properties": .object(["command": .object(["type": .string("string")])]),
+            ]
+        )
+        let writeFile = LocalAPICore.ToolDefinition(
+            name: "write_file",
+            parameters: [
+                "type": .string("object"),
+                "properties": .object([
+                    "path": .object(["type": .string("string")]),
+                    "content": .object(["type": .string("string")]),
+                ]),
+            ]
+        )
+        let tools = [bash, writeFile]
+
+        // Point 1: <tool_result> inside a second write_file call must NOT trigger shouldStopGeneration.
+        let inside = "<tool_call><function=bash><parameter=command>echo ok</parameter></function></tool_call>\n<tool_call><function=write_file><parameter=path>doc.md</parameter><parameter=content><tool_result>ok</tool_result></parameter></function></tool_call>"
+        var f1 = LocalAPICore.ToolStreamFilter(tools: tools)
+        var e1: [LocalAPICore.ToolStreamFilter.StreamEvent] = []
+        for ch in inside {
+            e1 += f1.push(String(ch))
+            XCTAssertFalse(f1.shouldStopGeneration)
+        }
+        e1 += f1.finish(defaultFinish: "stop", allowRepair: true, idGenerator: fixedIDs())
+        let d1 = try decodeSSE(LocalAPICore.sseData(for: e1, id: "s1", created: 1) + LocalAPICore.doneEvent)
+        XCTAssertEqual(d1.toolCalls.count, 2)
+
+        // Point 1: <tool_result> directly after </tool_call> MUST trigger shouldStopGeneration.
+        let afterClose = "<tool_call><function=bash><parameter=command>pwd</parameter></function></tool_call>\n<tool_result>fake</tool_result>"
+        var f2 = LocalAPICore.ToolStreamFilter(tools: tools)
+        for ch in afterClose { _ = f2.push(String(ch)) }
+        XCTAssertTrue(f2.shouldStopGeneration)
+
+        // Point 2: prose + fenced JSON stays text in streaming too.
+        let jsonEx = "Here is what a tool call looks like:\n```json\n{\"name\":\"bash\",\"arguments\":{\"command\":\"ls\"}}\n```"
+        var f3 = LocalAPICore.ToolStreamFilter(tools: tools)
+        var e3: [LocalAPICore.ToolStreamFilter.StreamEvent] = []
+        for ch in jsonEx { e3 += f3.push(String(ch)) }
+        e3 += f3.finish(defaultFinish: "stop", allowRepair: true, idGenerator: fixedIDs())
+        let d3 = try decodeSSE(LocalAPICore.sseData(for: e3, id: "s3", created: 3) + LocalAPICore.doneEvent)
+        XCTAssertEqual(d3.toolCalls, [])
+        XCTAssertEqual(d3.content, jsonEx)
+
+        // Point 5: plain </tool_call> in prose must not trigger capturingTool.
+        let closeProse = "Always end with </tool_call>\nbash({\"command\":\"ls\"})"
+        var f4 = LocalAPICore.ToolStreamFilter(tools: tools)
+        var e4: [LocalAPICore.ToolStreamFilter.StreamEvent] = []
+        for ch in closeProse { e4 += f4.push(String(ch)) }
+        e4 += f4.finish(defaultFinish: "stop", allowRepair: true, idGenerator: fixedIDs())
+        let d4 = try decodeSSE(LocalAPICore.sseData(for: e4, id: "s4", created: 4) + LocalAPICore.doneEvent)
+        XCTAssertEqual(d4.toolCalls, [])
+        XCTAssertEqual(d4.content, closeProse)
+
+        // Smaller: unpaired backtick before a real tool call on the next line.
+        let unpaired = "It's in `foo dir.\n<tool_call><function=bash><parameter=command>ls</parameter></function></tool_call>"
+        var f5 = LocalAPICore.ToolStreamFilter(tools: tools)
+        var e5: [LocalAPICore.ToolStreamFilter.StreamEvent] = []
+        for ch in unpaired { e5 += f5.push(String(ch)) }
+        e5 += f5.finish(defaultFinish: "stop", allowRepair: true, idGenerator: fixedIDs())
+        let d5 = try decodeSSE(LocalAPICore.sseData(for: e5, id: "s5", created: 5) + LocalAPICore.doneEvent)
+        XCTAssertEqual(d5.content, "It's in `foo dir.\n")
+        XCTAssertEqual(d5.toolCalls, [.init(index: 0, id: "call_stream_1", name: "bash", arguments: #"{"command":"ls"}"#)])
+    }
 }
