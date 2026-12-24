@@ -35,9 +35,84 @@ final class CanvasCoreTests: XCTestCase {
 
     func testShownTextFoldsThePage() {
         let reply = "Here is a ball:\n```html\n<html>\n<body></body>\n</html>\n```\nTap to bounce."
-        XCTAssertEqual(CanvasCore.shownText(reply), "Here is a ball:\n\n[HTML page, 4 lines]\n\nTap to bounce.")
+        XCTAssertEqual(CanvasCore.shownText(reply), "Here is a ball:\n\n✅ Your page is ready: 3 lines\n\nTap to bounce.")
         XCTAssertEqual(CanvasCore.shownText("No page here."), "No page here.")
-        XCTAssertEqual(CanvasCore.shownText("```html\n<html><canvas>"), "[HTML page, 1 lines]")
+        XCTAssertEqual(CanvasCore.shownText("```html\n<html><canvas>"), "⚠️ The page isn't finished: 1 line")
+    }
+
+    /// The same cases as Android's CanvasCoreTest.
+    func testPageIsToldWhileItIsWritten() {
+        func w(_ s: String) -> String { CanvasCore.shownText(s, writing: true) }
+        let head = "Here is a ball.\n\n"
+        XCTAssertEqual(w("Just words, a < b and `code`."), "Just words, a < b and `code`.")
+        XCTAssertEqual(w("```python\nprint(1)\n```"), "```python\nprint(1)\n```")
+        for half in ["`", "``", "```", "```h", "```html", "<", "<!", "<!doc", "<!DOCTYPE", "<!DOCTYPE ht", "<ht", "<html"] {
+            XCTAssertEqual(w(head + half).trimmingCharacters(in: .whitespacesAndNewlines), "Here is a ball.", half)
+        }
+        XCTAssertEqual(w(head + "```html\n<!DOCTYPE html>\n<style>"),
+                       head + "🛠 Building your page: 2 lines so far\nFirst how it looks. This can take a few minutes.")
+        XCTAssertEqual(w(head + "```html\n<!DOCTYPE html>\n<style></style>\n<script>\nlet a"),
+                       head + "🛠 Building your page: 4 lines so far\nNow how it works.")
+        XCTAssertTrue(w(head + "<!DOCTYPE html>\n<html>").hasPrefix(head + "🛠 Building your page: 2 lines"))
+        let whole = head + "```html\n<html>\n<body></body>\n</html>\n```\nTap to bounce."
+        XCTAssertEqual(w(whole), head + "🛠 Your page is written: 3 lines\n\nTap to bounce.")
+        XCTAssertEqual(CanvasCore.pageNote(head + "```html\n<html>\n<body>"), "Building your page: 2 lines")
+        XCTAssertEqual(CanvasCore.pageNote("hello"), "")
+        // At no point of the writing does code reach the chat.
+        for all in [whole, whole.replacingOccurrences(of: "```html", with: "```"),
+                    head + "<!DOCTYPE html>\n<html>\n<body></body>\n</html>\nTap."] {
+            for i in 0...all.count {
+                let seen = w(String(all.prefix(i)))
+                XCTAssertFalse(seen.contains("<") || seen.contains("`"), "code seen at \(i): \(seen)")
+            }
+        }
+    }
+
+    /// The review's cases, 23 Dec 2026; the same list as in Android's CanvasCoreTest.
+    func testPageIsToldAsItIs() {
+        let page = "<!DOCTYPE html>\n<html>\n<body><script>\ngo()\n</script></body>\n</html>"
+        let cut = "Here:\n```html\n<!DOCTYPE html>\n<html><body><script>\n" + String(repeating: "step();\n", count: 90) + "function dr"
+        XCTAssertEqual(CanvasCore.shownText(cut), "Here:\n\n⚠️ The page isn't finished: 93 lines")
+        XCTAssertTrue(CanvasCore.isCutOff(cut))
+        for fence in ["```html index.html\n", "```html:index.html\n", "```HTML\n", "```html\r\n"] {
+            XCTAssertEqual(CanvasCore.shownText("Hi\n" + fence + page + "\n```"), "Hi\n\n✅ Your page is ready: 6 lines", fence)
+            XCTAssertEqual(CanvasCore.html(in: "Hi\n" + fence + page + "\n```"), page, fence)
+        }
+        let example = "Hi\n```html\n" + page + "\n```\nTo change it, edit this:\n```html\n<b>x</b>\n```\nEnjoy."
+        XCTAssertEqual(CanvasCore.shownText(example), "Hi\n\n✅ Your page is ready: 6 lines\n\nTo change it, edit this:\n```html\n<b>x</b>\n```\nEnjoy.")
+        XCTAssertEqual(CanvasCore.html(in: example), page)
+        for words in ["Use a button:\n```html\n<button>Go</button>\n```\nThat is all.",
+                      "The main tags are:\n<html> is the root.\n<head> holds the title.\n<body> is what you see.",
+                      "<!DOCTYPE html> says it is HTML5."] {
+            XCTAssertEqual(CanvasCore.shownText(words), words)
+        }
+        XCTAssertNil(CanvasCore.html(in: "The main tags are:\n<html> is the root.\n<head> holds the title."))
+        let tags = "The main tags are:\n<html> is the root.\n<head>"
+        XCTAssertEqual(CanvasCore.shownText(tags, writing: true), tags)
+        for (reply, told) in [("Here it is:\n" + page + "\n```", "Here it is:\n\n✅ Your page is ready: 6 lines"),
+                              ("Here it is:\n" + page + "\n```css\na{}\n```", "Here it is:\n\n✅ Your page is ready: 6 lines\n\n```css\na{}\n```"),
+                              ("```python\nx\n```\n" + page, "```python\nx\n```\n\n✅ Your page is ready: 6 lines"),
+                              ("A ball.\n```html\n" + page, "A ball.\n\n✅ Your page is ready: 6 lines")] {
+            XCTAssertEqual(CanvasCore.shownText(reply), told)
+            XCTAssertEqual(CanvasCore.html(in: reply), page)
+            XCTAssertFalse(CanvasCore.isCutOff(reply))
+        }
+        XCTAssertEqual(CanvasCore.shownText("```html\n<canvas id=c></canvas>\n<script>go()</script>\n```"), "✅ Your page is ready: 2 lines")
+        let two = "First a draft.\n```html\n<html>\n<body>DRAFT</body>\n</html>\n```\nNow the real one:\n```html\n" + page + "\n```\nDone."
+        XCTAssertEqual(CanvasCore.shownText(two), "First a draft.\n\nNow the real one:\n\n✅ Your page is ready: 6 lines\n\nDone.")
+        XCTAssertEqual(CanvasCore.html(in: two), page)
+        for i in 0...two.count {
+            let seen = CanvasCore.shownText(String(two.prefix(i)), writing: true)
+            XCTAssertFalse(seen.contains("<") || seen.contains("`"), "draft's code seen at \(i): \(seen)")
+        }
+    }
+
+    func testPageWithoutAFenceAfterWordsRuns() {
+        let page = "<!DOCTYPE html>\n<html><body></body></html>"
+        XCTAssertEqual(CanvasCore.html(in: "Here it is:\n" + page + "\nEnjoy"), page)
+        XCTAssertFalse(CanvasCore.isCutOff("Here it is:\n" + page + "\nEnjoy"))
+        XCTAssertTrue(CanvasCore.isCutOff("Here it is:\n<!DOCTYPE html>\n<html><body>"))
+        XCTAssertNil(CanvasCore.html(in: "Every page starts with <html> and ends with </html>."))
     }
 
     func testCutOffPage() {

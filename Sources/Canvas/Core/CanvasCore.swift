@@ -102,61 +102,114 @@ public enum CanvasCore {
         return html + "\n" + footer + "\n"
     }
 
-    /// True when the reply's page block was never closed: the reply limit cut it off, so it may not run.
+    /// True when the page was cut off or stopped: it has no end of its own, so it may not run.
     public static func isCutOff(_ reply: String) -> Bool {
-        guard let found = page(in: reply) else { return false }
-        return found.block.upperBound == reply.endIndex && !reply[found.body].hasSuffix("```")
-            && !reply[found.block].hasSuffix("```")
+        findPages(in: reply, writing: false).all.last.map { !complete(reply[$0.body], closed: $0.closed) } ?? false
     }
 
-    /// The page in a reply: the last ```html block (or the last fenced block that looks like HTML); a block cut off
-    /// by the reply limit counts too, so a long page still shows what it has. Nil when there is no page.
+    /// The page in a reply: the last one, or the last ```html block when none is a whole page; one cut off by the reply
+    /// limit counts too, so a long page still shows what it has. Nil when there is no page.
     public static func html(in reply: String) -> String? {
-        if let found = page(in: reply) { return String(reply[found.body]).trimmingCharacters(in: .whitespacesAndNewlines) }
-        let t = reply.trimmingCharacters(in: .whitespacesAndNewlines)
-        let l = t.lowercased()
-        if looksLikeHTML(t[...]) && (l.hasPrefix("<!doctype") || l.hasPrefix("<html")) { return t }
-        return nil
+        let found = findPages(in: reply, writing: false)
+        guard let body = found.all.last?.body ?? found.snippet else { return nil }
+        let code = reply[body].trimmingCharacters(in: .whitespacesAndNewlines)
+        return code.isEmpty ? nil : code
     }
 
-    /// The reply as shown in the chat: the page's code block becomes one line, the text around it stays.
-    public static func shownText(_ reply: String) -> String {
-        guard let found = page(in: reply) else { return reply }
-        let before = reply[..<found.block.lowerBound].trimmingCharacters(in: .whitespacesAndNewlines)
-        let after = reply[found.block.upperBound...].trimmingCharacters(in: .whitespacesAndNewlines)
-        let lines = reply[found.body].split(separator: "\n", omittingEmptySubsequences: false).count
-        return [before, "[HTML page, \(lines) lines]", after].filter { !$0.isEmpty }.joined(separator: "\n\n")
-    }
-
-    /// Where the last page block is: the whole block, fences included, and its code.
-    static func page(in reply: String) -> (block: Range<String.Index>, body: Range<String.Index>)? {
-        var best: (Range<String.Index>, Range<String.Index>)?
-        var pos = reply.startIndex
-        while let open = reply.range(of: "```", range: pos..<reply.endIndex) {
-            let lineEnd = reply[open.upperBound...].firstIndex(of: "\n") ?? reply.endIndex
-            let lang = reply[open.upperBound..<lineEnd].trimmingCharacters(in: .whitespaces).lowercased()
-            let bodyStart = lineEnd < reply.endIndex ? reply.index(after: lineEnd) : lineEnd
-            let body: Range<String.Index>, blockEnd: String.Index
-            if let close = reply.range(of: "```", range: bodyStart..<reply.endIndex) {
-                body = bodyStart..<close.lowerBound
-                blockEnd = close.upperBound
+    /// The reply as shown in the chat: the page's code becomes a line or two that say how far it is, the words around it
+    /// stay (23 Dec 2026: a page being written looked like a chat full of code). The same words as Android's CanvasCore.pageShown.
+    public static func shownText(_ reply: String, writing: Bool = false) -> String {
+        let found = findPages(in: reply, writing: writing)
+        if found.all.isEmpty {
+            return found.half < reply.endIndex ? reply[..<found.half].trimmingCharacters(in: .whitespacesAndNewlines) : reply
+        }
+        var parts: [String] = [], from = reply.startIndex
+        for (i, page) in found.all.enumerated() {
+            parts.append(String(reply[from..<page.block.lowerBound]))
+            from = page.block.upperBound
+            if i < found.all.count - 1 { continue }   // a draft: only the last page counts
+            let code = reply[page.body], count = lineCount(code)
+            if !writing {
+                parts.append((complete(code, closed: page.closed) ? "✅ Your page is ready: " : "⚠️ The page isn't finished: ") + count)
+            } else if page.closed {
+                parts.append("🛠 Your page is written: " + count)
             } else {
-                body = bodyStart..<reply.endIndex
-                blockEnd = reply.endIndex
-            }
-            pos = blockEnd
-            let code = reply[body]
-            if (lang == "html" || lang == "htm" || (lang.isEmpty && looksLikeHTML(code)))
-                && !code.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                best = (open.lowerBound..<blockEnd, body)
+                parts.append("🛠 Building your page: \(count) so far\n" + (code.range(of: "<script", options: .caseInsensitive) != nil
+                    ? "Now how it works." : "First how it looks. This can take a few minutes."))
             }
         }
-        return best.map { (block: $0.0, body: $0.1) }
+        parts.append(String(reply[from..<max(from, found.half)]))
+        return parts.map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty }.joined(separator: "\n\n")
     }
 
-    static func looksLikeHTML(_ s: Substring) -> Bool {
-        let l = s.prefix(400).lowercased()
-        return l.contains("<!doctype html") || l.contains("<html") || l.contains("<canvas") || l.contains("<body")
+    /// The page being written, in a few words for under the face (stage.note), or "".
+    public static func pageNote(_ reply: String) -> String {
+        findPages(in: reply, writing: true).all.last.map { "Building your page: " + lineCount(reply[$0.body]) } ?? ""
+    }
+
+    private static func lineCount(_ code: Substring) -> String {
+        let n = code.trimmingCharacters(in: .whitespacesAndNewlines).split(omittingEmptySubsequences: false) { $0.isNewline }.count
+        return n <= 1 ? "1 line" : "\(n) lines"
+    }
+
+    /// The page has its own end, or is a closed block of a page that names no html or body.
+    private static func complete(_ code: Substring, closed: Bool) -> Bool {
+        let l = code.lowercased()
+        return l.contains("</html>") || l.contains("</body>") || (closed && !l.contains("<html") && !l.contains("<body"))
+    }
+
+    /// One page in a reply: the whole block, its code, and whether its fence (or its own end) was written.
+    struct Page { var block, body: Range<String.Index>; var closed: Bool }
+
+    /// The pages in a reply, in order, other code blocks left out. `half`: where a mark begins that may become a page, at
+    /// the end of a reply still being written, else its end. `snippet`: the last ```html block that is no page.
+    static func findPages(in reply: String, writing: Bool) -> (all: [Page], half: String.Index, snippet: Range<String.Index>?) {
+        // Without a code fence: its first tag starts a line, and no words follow that tag.
+        let bareStart = "(?im)^[ \\t]*(?:<!doctype html[^>\\n]*>|<html(?:\\s[^>\\n]*)?>)(?=[ \\t]*(?:<|\\r?$))"
+        var all: [Page] = [], snippet: Range<String.Index>?, pos = reply.startIndex
+        let end = reply.endIndex
+        while pos < end {
+            let fence = reply.range(of: "```", range: pos..<end)
+            if let bare = reply.range(of: bareStart, options: .regularExpression, range: pos..<(fence?.lowerBound ?? end)) {
+                let close = reply.range(of: "</html>", options: .caseInsensitive, range: bare.lowerBound..<end)
+                let stop = close?.upperBound ?? fence?.lowerBound ?? end
+                let l = reply[bare.lowerBound..<stop].lowercased()
+                // Finished, it must be a page and not a list of tags in words.
+                if writing || close != nil || l.contains("</body>") || l.contains("<script") || l.contains("<style")
+                    || l.range(of: "^\\s*<!doctype html[^>]*>\\s*<html", options: .regularExpression) != nil {
+                    // A closing fence without an opening one belongs to the page.
+                    let stray = reply.range(of: "^\\s*```[ \\t]*(?=\\r?\\n|$)", options: .regularExpression, range: stop..<end)
+                    pos = stray?.upperBound ?? stop
+                    all.append(Page(block: bare.lowerBound..<pos, body: bare.lowerBound..<stop, closed: close != nil))
+                } else {
+                    pos = stop
+                }
+                continue
+            }
+            guard let fence, let lineEnd = reply[fence.upperBound...].firstIndex(where: \.isNewline) else { break }
+            let lang = reply[fence.upperBound..<lineEnd].trimmingCharacters(in: .whitespaces).lowercased()
+                .prefix { $0.isASCII && ($0.isLetter || $0.isNumber) }
+            let bodyStart = reply.index(after: lineEnd)
+            let close = reply.range(of: "```", range: bodyStart..<end)
+            let body = bodyStart..<(close?.lowerBound ?? end)
+            pos = close?.upperBound ?? end
+            let html = lang == "html" || lang == "htm", open = writing && close == nil
+            if !html && !lang.isEmpty { continue }
+            let tagged = (html ? reply[body] : reply[body].prefix(400)).range(
+                of: "(?i)<(?:!doctype html|html|body|canvas|script|style|svg)[\\s>]", options: .regularExpression) != nil
+            // A few lines of HTML that are no page are an answer, shown as code like any other.
+            if tagged || (html && open) {
+                all.append(Page(block: fence.lowerBound..<pos, body: body, closed: close != nil))
+            } else if html {
+                snippet = body
+            } else if open {
+                let begun = reply[body].prefix(80).trimmingCharacters(in: .whitespacesAndNewlines)
+                if begun.count < 60 && (begun.isEmpty || begun.hasPrefix("<")) { return (all, fence.lowerBound, snippet) }
+            }
+        }
+        let half = writing ? reply.range(of: "(?i)(?:^|\\n)[ \\t]*(?:`{1,2}|```[^\\n`]*|<|<![a-z]*|<!doctype[^>\\n]*>?[ \\t]*"
+            + "|<h(?:t(?:ml?)?)?|<html(?:\\s[^>\\n]*)?>?[ \\t]*)$", options: .regularExpression, range: pos..<end)?.lowerBound : nil
+        return (all, half ?? end, snippet)
     }
 
     /// Runs before the page's own scripts and reports to the app, which shows the report under the page with a Fix it

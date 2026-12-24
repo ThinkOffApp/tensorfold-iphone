@@ -67,14 +67,10 @@
           "familyShareable": false,
           "groupNumber": 1,
           "internalID": "9E3B6C21-4D8A-4F0B-8C7E-1A2B3C4D5E6F",
-          "introductoryOffer": {
-            "internalID": "7C1D2E3F-5A6B-4C7D-8E9F-0A1B2C3D4E5F",
-            "paymentMode": "free",
-            "subscriptionPeriod": "P3D"
-          },
+          "introductoryOffer": null,
           "localizations": [
             {
-              "description": "Agent tools, notes memory and new features first",
+              "description": "Bridges: your own accounts for the model",
               "displayName": "LocalFrontier Premium",
               "locale": "en_US"
             }

@@ -142,6 +142,7 @@ final class SlackConnection: NSObject, ASWebAuthenticationPresentationContextPro
             throw error
         }
         hits = nil
+        await Premium.shared.bridgeConnected()
     }
 
     private func current() async throws -> SlackCore.Session {
@@ -166,14 +167,14 @@ final class SlackConnection: NSObject, ASWebAuthenticationPresentationContextPro
 
     /// Sends one message as the user. Only called from the confirm card's Send button, never by the model directly.
     func send(channel: String, text: String) async throws {
-        guard Premium.bridgesOpen, AgentToolsCore.isEnabled, SlackVault.read() != nil else { throw SlackCore.Failure.disabled }
+        guard AgentToolsCore.isEnabled, SlackVault.read() != nil, Premium.openOrAsk() else { throw SlackCore.Failure.disabled }
         let s = try await current()
         _ = try await post("chat.postMessage",token:s.access,json:try SlackCore.sendBody(channel:channel,text:text))
         EventLog.add("Slack send: sent")
     }
 
     func run(_ call: AgentToolsCore.Call) async -> AgentToolsCore.ToolOutcome {
-        guard !working, Premium.bridgesOpen, AgentToolsCore.isEnabled, SlackVault.read() != nil else {
+        guard !working, AgentToolsCore.isEnabled, SlackVault.read() != nil, Premium.openOrAsk() else {
             return .refused(SlackCore.Failure.disabled.rawValue)
         }
         working = true

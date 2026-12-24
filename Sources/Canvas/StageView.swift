@@ -104,6 +104,7 @@ struct StageView: View {
     @AppStorage(StageEyeColor.key) private var eye = StageEyeColor.red.rawValue
     @AppStorage(StageEyeColor.lobsterKey) private var lobsterColor = StageEyeColor.orange.rawValue
     @AppStorage(StageCode.key) private var showCode = true
+    @AppStorage(Christmas.key) private var christmas = true
     @Environment(\.stageLayout) private var layout
     @Environment(\.stageFull) private var full
     @Environment(\.stageSide) private var side
@@ -126,6 +127,12 @@ struct StageView: View {
         return CanvasCore.codeShown(last.text)
     }
 
+    /// How far the page being written is, for under the face.
+    private var note: String {
+        guard chat.phase == .generating, let last = chat.messages.last(where: { $0.role == .assistant }) else { return "" }
+        return CanvasCore.pageNote(last.text)
+    }
+
     /// The talk's last lines for the half the face leaves free, as JSON: "🗨 Fold8: ..." is another speaker's line.
     private var talk: String {
         guard full else { return "[]" }
@@ -145,8 +152,8 @@ struct StageView: View {
         // In half mode the entire other pane is already the live chat and code.
         // Splitting the smaller web view a second time would put both halves above the hinge.
         StageWebView(state: state, code: code, layout: layout == .half && !full ? "folded" : layout.rawValue,
-                     avatar: avatar, eye: eye, lobsterColor: lobsterColor, showCode: showCode && !full, full: full, side: side, talk: talk,
-                     mood: voice.mode == .speaking ? voice.heardMood.face : "calm")
+                     avatar: avatar, eye: eye, lobsterColor: lobsterColor, showCode: showCode && !full, full: full, side: side, talk: talk, note: note,
+                     mood: voice.mode == .speaking ? voice.heardMood.face : "calm", christmas: christmas ? "auto" : "off")
             .accessibilityLabel("Chat animation")
             .accessibilityHint("Double tap for the next layout")
         .background(Color.black)
@@ -195,7 +202,9 @@ struct StageWebView: UIViewRepresentable {
     var full = false
     var side = false
     var talk = "[]"
+    var note = ""
     var mood = "calm"
+    var christmas = "auto"
 
     func makeCoordinator() -> Coordinator { Coordinator() }
 
@@ -233,7 +242,9 @@ struct StageWebView: UIViewRepresentable {
             send("layout", s.layout, view)
             send("set", s.state, view)
             send("mood", s.mood, view)
+            send("christmas", s.christmas, view)
             send("code", s.code, view)
+            send("note", s.note, view)
             if sentFull != "\(s.full), \(s.side)" {
                 sentFull = "\(s.full), \(s.side)"
                 view.evaluateJavaScript("stage.full(\(sentFull))", completionHandler: nil)

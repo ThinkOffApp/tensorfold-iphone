@@ -220,8 +220,18 @@ public enum AgentToolsCore {
         guard let m = innerNameRegex.firstMatch(in: body, options: [], range: NSRange(location: 0, length: ns.length)) else { return name }
         return ns.substring(with: m.range(at: 1))
     }
+    /// "tool_call>" at the start of a line: the tag without its "<", as Qwen4 wrote it on the Duo before a calendar call
+    /// (21 Dec 2026). It stood in a bubble of its own.
+    private static let bareTagRegex = try! NSRegularExpression(
+        pattern: "^[ \\t]*/?tool_call>",
+        options: [.anchorsMatchLines]
+    )
+    private static func withoutBareTags(_ text: String) -> String {
+        bareTagRegex.stringByReplacingMatches(in: text, options: [], range: NSRange(location: 0, length: (text as NSString).length),
+                                              withTemplate: "")
+    }
     private static let callStartRegex = try! NSRegularExpression(
-        pattern: "<tool_call>|<?function=[A-Za-z_]+>|<(?:" + knownTools.sorted().joined(separator: "|") + ")>",
+        pattern: "<tool_call>|(?m:^[ \\t]*tool_call>)|<?function=[A-Za-z_]+>|<(?:" + knownTools.sorted().joined(separator: "|") + ")>",
         options: []
     )
     private static let paramRegex = try! NSRegularExpression(
@@ -282,7 +292,8 @@ public enum AgentToolsCore {
         let matches = found
         if matches.isEmpty, let json = jsonCall(reply) { return json }
         let text = first < found.count ? ns.substring(to: found[first].range.location) : reply
-        let cleaned = text
+        // Only with a call after it: a reply that explains the tag keeps its words.
+        let cleaned = (first < found.count ? withoutBareTags(text) : text)
             .replacingOccurrences(of: "<tool_call>", with: "")
             .replacingOccurrences(of: "</tool_call>", with: "")
             .trimmingCharacters(in: .whitespacesAndNewlines)
@@ -354,7 +365,7 @@ public enum AgentToolsCore {
         let onLine = s.substring(with: NSRange(location: lineStart, length: at - lineStart))
         // Text before it on its line makes it an example, unless that text is a finished sentence ("Sure! " then
         // the call, when the engine dropped the <tool_call> line break). An inline `code` mark always quotes.
-        let lead = onLine.trimmingCharacters(in: .whitespaces)
+        let lead = withoutBareTags(onLine).trimmingCharacters(in: .whitespaces)
         if !lead.isEmpty && (lead.contains("`") || !(lead.hasSuffix(".") || lead.hasSuffix("!") || lead.hasSuffix("?"))) {
             return true
         }
@@ -400,6 +411,13 @@ public enum AgentToolsCore {
             if !suffix.isEmpty, !suffix.contains(">"), knownTools.contains(where: { $0.hasPrefix(suffix) }) {
                 cut = min(cut, open.utf16Offset(in: partial))
             }
+        }
+        // The start of a bare "tool_call>" on a line of its own.
+        if !marks.isEmpty {
+            let nl = ns.range(of: "\n", options: .backwards)
+            let start = nl.location == NSNotFound ? 0 : nl.location + 1
+            let line = ns.substring(from: start).trimmingCharacters(in: .whitespaces)
+            if !line.isEmpty, "tool_call>".hasPrefix(line) { cut = min(cut, start) }
         }
         for mark in marks {
             let maxLen = min(mark.count + 24, ns.length)

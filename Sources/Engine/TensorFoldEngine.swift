@@ -337,7 +337,17 @@ public enum FastMode {
     /// Drafted tokens per forward when drafting is on. 15 Dec 2026: 3 with Qwen's Dec 8 MTP weights (the head must
     /// be that update: the older head drafted ~2.9 tokens a pass at depth 5, the new one ~5). On the Duo, depth 3
     /// measured 36.1 / 37.1 tok/s against 33.0 / 34.6 at depth 4 (antigravity's test app, 59-token Tetris prompt).
-    public static let mtpDepth = "3"
+    /// 22 Dec 2026: 1. At depth 1 the engine's gate (mtp_gate.zig) also leaves out guesses that would not pay; above 1
+    /// every pass drafts. iPhone Duo, 4096 MB cache, a rested phone, the same replies, depth 1 against 3: story 30.8 /
+    /// 22.7 tok/s, Finnish 26.6 / 18.0, code 29.7 / 30.8. Several runs in a row slow the phone by about 40%, so compare
+    /// only runs with a pause of some minutes before each.
+    public static let mtpDepth = "1"
+    /// What names the experts read ahead (TF_QWEN4_EXPERT_FORECAST_SRC). "0": the next layer's router on this layer's
+    /// input, which costs no GPU pass of its own; "1", exact mode's: the next layer's mixer and router, right more
+    /// often. iPhone Duo, 22 Dec 2026, 4096 MB cache, one guess, a rested phone, the same replies: story 31.6 tok/s
+    /// with "0" against 30.7, and a quarter less read from storage (12.2 against 16.1 MB a token). The engine reads it
+    /// once, at its first load, so after a mode switch it follows at the next start of the app.
+    public static let forecastSource = "0"
 
     /// Where fast mode's routed experts come from at the next load.
     public enum Experts: Equatable {
@@ -595,7 +605,6 @@ public final class Qwen4Engine: TensorFoldEngine, @unchecked Sendable {
         ("TF_QWEN4_GPU_WARM", "1"),
         ("TF_QWEN4_GPU_WARM_GAP_US", "1000"),
         ("TF_QWEN4_EXPERT_SPLIT", "1"),
-        ("TF_QWEN4_EXPERT_FORECAST_SRC", "1"),
         ("TF_QWEN4_TG32", "3"),
         ("TF_QWEN4_MOE_SERIAL", "3"),
         ("TF_QWEN4_MOE_SERIAL_T", "1"),
@@ -709,8 +718,8 @@ public final class Qwen4Engine: TensorFoldEngine, @unchecked Sendable {
             if AgentToolsCore.isEnabled && !Self.plainSystemPrompt {
                 sys += "\n" + AgentToolsCore.systemBlock(webSearch: WebSearchKey.isSet, gmail: GmailKeychain.offered(.gmail),
                                                           calendar: GmailKeychain.offered(.calendar), drive: GmailKeychain.offered(.drive),
-                                                          outlook: OutlookKeychain.isConnected && Premium.bridgesOpen,
-                                                          slack: Premium.bridgesOpen && SlackVault.read() != nil,
+                                                          outlook: OutlookKeychain.isConnected,
+                                                          slack: SlackVault.read() != nil,
                                                           pendant: PendantHIDBridge.isAvailable)
             }
             let canvas = !Self.plainSystemPrompt && UserDefaults.standard.bool(forKey: ChatSession.canvasKey)
@@ -720,6 +729,7 @@ public final class Qwen4Engine: TensorFoldEngine, @unchecked Sendable {
         }
         // Set at every load (a launch value still wins), so switching modes changes it at the next load.
         Self.put("TF_QWEN4_EXPERT_FORECAST", String(fourBit ? FastMode.forecastExperts : config.forecastExperts))
+        Self.put("TF_QWEN4_EXPERT_FORECAST_SRC", fourBit ? FastMode.forecastSource : "1")
         setenv("TF_QWEN4_EXPERT_CACHE_MB", String(config.cacheMB), 1)
     }
 
@@ -870,8 +880,8 @@ public final class Qwen4Engine: TensorFoldEngine, @unchecked Sendable {
             if AgentToolsCore.isEnabled && !Self.plainSystemPrompt && !family.isPlain {
                 sys += "\n" + AgentToolsCore.systemBlock(webSearch: WebSearchKey.isSet, gmail: GmailKeychain.offered(.gmail),
                                                           calendar: GmailKeychain.offered(.calendar), drive: GmailKeychain.offered(.drive),
-                                                          outlook: OutlookKeychain.isConnected && Premium.bridgesOpen,
-                                                          slack: Premium.bridgesOpen && SlackVault.read() != nil,
+                                                          outlook: OutlookKeychain.isConnected,
+                                                          slack: SlackVault.read() != nil,
                                                           pendant: PendantHIDBridge.isAvailable)
             }
             let canvas = !family.isPlain && !Self.plainSystemPrompt && UserDefaults.standard.bool(forKey: ChatSession.canvasKey)

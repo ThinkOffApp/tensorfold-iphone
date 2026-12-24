@@ -18,6 +18,8 @@ struct OutlookView: View {
                     Text("Let the model search and read your Outlook mail and upcoming calendar events on demand. Access is strictly read-only — it can never send, delete or modify email or events.")
                 }
 
+                if premium.bridgesOpen, let line = premium.bridgeLine { Section { Text(line) } }
+
                 if !premium.bridgesOpen {
                     Section {
                         Text(chat.outlookOn ? "Outlook is part of Premium. Your Outlook account stays connected and works again once Premium is active."

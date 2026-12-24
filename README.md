@@ -28,9 +28,9 @@
 ---
 
 > [!NOTE]
-> **Version 0.7, Bridges (preview).** Tested on an **iPhone Duo** and, for Qwen4, also on an **iPhone 16 Pro Max** and an **iPhone 18 Pro**. Other iPhones will differ. The engine commits this version is built with are pinned in [`ENGINE_PINS.json`](ENGINE_PINS.json).
+> **Version 0.7.2, Christmas (preview).** Tested on an **iPhone Duo** and, for Qwen4, also on an **iPhone 16 Pro Max** and an **iPhone 18 Pro**. Other iPhones will differ. The engine commits this version is built with are pinned in [`ENGINE_PINS.json`](ENGINE_PINS.json).
 
-**Get it:** [join the TestFlight beta](https://localfrontier.app), or [build it yourself](#build-from-source). Version 0.7 reaches the public TestFlight group when Apple has reviewed it; until then the beta has 0.6.
+**Get it:** [join the TestFlight beta](https://localfrontier.app), or [build it yourself](#build-from-source). Version 0.7.2 reaches the public TestFlight group when Apple has reviewed it; until then the beta has 0.7.1.
 
 ## Models
 
@@ -46,13 +46,21 @@ Tap the model's name at the top of the chat to choose. Each card shows the size,
 
 The small models are quick, but they get more facts wrong than Qwen4. Photos, Canvas and tools work with Qwen4 only.
 
+## New in 0.7.2
+
+- **Fast mode writes ordinary text about a third faster** on our iPhone Duo, with the same replies. [Numbers](#measured-numbers)
+- **Coding with Canvas:** the chat says how far the page is, and no longer fills with code. The layout menu has four choices: Automatic, Big face, Half and half, Small face.
+- **Small models:** the model's own thinking is taken out of the finished answer on the screen, and its tags are never read aloud. The voice can still speak the thinking itself.
+- **"Scroll up"** and "scroll down" in the chat scroll the chat.
+- The lobster wears an elf hat, with snow, until 30 December; Settings switches it off.
+
 ## What It Can Do
 
 - **Chat by text or voice, offline.** Spoken replies use Apple's voices, or **Caramel 2**, a natural English voice that runs on the iPhone (1.4 GB, downloaded once).
 - **Photos:** ask about a picture. Qwen4's own image part reads it on the phone.
 - **Canvas:** Qwen4 writes a small web page or game, and it runs beside the chat.
 - **Tools:** calendar, reminders and notes. You confirm each action.
-- **Bridges, new in 0.7:** connect Google and Slack in Settings, and the model on your iPhone can use your own accounts.
+- **Bridges (since 0.7):** connect Google and Slack in Settings, and the model on your iPhone can use your own accounts.
   Gmail: "search Gmail for my flight" finds the emails, and the model reads them on the phone. Calendar: "add it to my
   calendar". Drive: find and read your documents. Slack: search and read channels; a message is sent only after you tap
   Send. Builds from source need their own Google and Slack client IDs (`GMAIL_OAUTH_CLIENT_ID`, `SLACK_CLIENT_ID`).
@@ -107,6 +115,14 @@ Tokens per second; a token is a little less than a word. Single runs, not averag
 | Phone | Writing | Reading a long prompt |
 | --- | ---: | ---: |
 | iPhone Duo | 37.1 | 379.6 |
+
+**Fast mode: the main change in 0.7.2, on an iPhone Duo** (22 Dec 2026, the same three questions). The model now guesses one token ahead instead of three:
+
+| Question | Three ahead (0.7.1) | One ahead (0.7.2) |
+| --- | ---: | ---: |
+| A short story | 22.7 | 30.8 |
+| An answer in Finnish | 18.0 | 26.6 |
+| Code | 30.8 | 29.7 |
 
 Fast mode is the default. It keeps the always-loaded weights in 4 bits instead of 8, which is faster and less exact: on one 192-token test it chose the same next token as the full-precision weights in 87% of the steps, against 97% for exact mode. You can switch it off in Settings.
 

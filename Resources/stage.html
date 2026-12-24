@@ -12,6 +12,7 @@
     stage.color('#ff1a1a')            HAL's eye color (ThinkOff colors; red by default)
     stage.lobsterColor('#ff8800')     the lobster's color (orange by default: its own shades, turned to that hue)
     stage.code(text)                  the code the model is writing so far (whole text each time)
+    stage.note(text)                  a few words under the face instead of the state, '' for none: "Building your page: 84 lines"
     stage.layout('folded' | 'half' | 'open')
     stage.showCode(true | false)      the code window on or off (a tester: "have toggle for the text on top")
     stage.full(true | false, side)    the whole screen. Half: the face on one half, the chat on the other (side: the hinge
@@ -19,6 +20,7 @@
                                       Open: a double tap shows or hides a small chat under the face
     stage.talk([{ who, text, me }])   the talk's last lines, oldest first
     stage.level(0..1)                 optional: loudness of the voice/mic now (-1 when unavailable)
+    stage.christmas('auto' | 'on' | 'off')  the lobster's elf hat, scarf, candy cane and snow; 'auto': 1 to 30 December
     stage.levels([..], ms)            optional: loudness of this phone's own voice as its microphone hears it, one value
                                       per `ms`, any scale: the face moves with the sound itself
     stage.mood('calm' | 'excited' | 'curious' | 'serious' | 'happy')
@@ -40,6 +42,8 @@
   #avatarStack { position: relative; z-index: 2; width: min(78vmin, 92%); height: min(78vmin, 92%); display: flex; align-items: center; justify-content: center; }
   #avatarStack svg { position: absolute; inset: 0; width: 100%; height: 100%; }
   #lobsterProps { pointer-events: none; z-index: 3; display: none; }
+  /* Own layers: without them Android's WebView draws a second strip of the lobster over the snow. */
+  body.av-lobster #lobster, body.av-lobster #lobsterProps { will-change: transform; }
   body.av-lobster #lobsterProps { display: block; }
   #envBg, #envFg { position: absolute; inset: 0; width: 100%; height: 100%; pointer-events: none; display: none; }
   #envBg { z-index: 1; }
@@ -90,6 +94,10 @@
      between the face alone and the same two halves. Open: a double tap shows or hides a small chat under the face. */
   #talk { display: none; }
   body.full #label { display: none; }
+  /* How far a page is: readable over the face, and in full screen too, above the Talk button. */
+  body.noted #label { left: 50%; right: auto; transform: translateX(-50%); width: max-content; max-width: 94%; padding: 5px 12px; border-radius: 14px;
+    background: rgba(8,8,12,.82); color: #fff; opacity: 1; letter-spacing: .04em; text-transform: none; }
+  body.full.noted #label { display: block; bottom: 88px; }
   body.full.split #root, body.full.split.nocode #root { grid-template-rows: 1fr 1fr; grid-template-columns: 1fr; gap: 0; padding: 0; }
   body.full.split #avatarStack, body.full.split.nocode #avatarStack { width: min(88%, 44vh); height: min(88%, 44vh); }
   body.full.split.side #root, body.full.split.side.nocode #root { grid-template-rows: 1fr; grid-template-columns: 1fr 1fr; }
@@ -135,6 +143,9 @@
   #antenna_right { transform-origin: 117px 55px; }
   #left_claw { transform-origin: 64px 96px; }
   #right_claw { transform-origin: 136px 96px; }
+  #cane_swing { transform-origin: 136px 96px; }
+  #elf_bell { transform-origin: 147px 33px; }
+  body.xmas #think_dots { display: none; }
   #tail_group { transform-origin: 100px 158px; }
   #lid_l { transform-origin: 86px 55px; }
   #lid_r { transform-origin: 114px 55px; }
@@ -282,6 +293,28 @@
             <circle cx="128" cy="40" r="4.8" fill="#f5f7fc"/>
           </g>
 
+          <!-- Christmas (stage.christmas, by itself 1 to 30 December): an elf hat with a bell, a candy cane -->
+          <g id="prop_elfhat" class="prop">
+            <path fill="#669900" stroke="#3f6100" stroke-width="1.6" stroke-linejoin="round" d="M77,49 C80,31 90,15 107,12 C125,9 141,17 147,33 C139,27 130,26 124,29 C122,35 122,42 123,49 Z"/>
+            <path fill="#75e802" fill-opacity=".42" d="M84,44 C87,31 95,20 108,17 C99,24 93,33 92,44 Z"/>
+            <path fill="none" stroke="#3f6100" stroke-width="1.3" stroke-linecap="round" d="M124,29 C121,25 117,23 112,23"/>
+            <path fill="#e0262b" stroke="#961c1c" stroke-width="1.4" stroke-linejoin="round" d="M73,53 L74,44 L82,48 L87,40 L94,47 L100,39 L106,47 L113,40 L118,48 L126,44 L127,53 Q100,47 73,53 Z"/>
+            <g id="elf_bell">
+              <circle cx="148" cy="38" r="5.6" fill="#ffdf34" stroke="#a8780a" stroke-width="1.4"/>
+              <path fill="none" stroke="#a8780a" stroke-width="1.3" stroke-linecap="round" d="M143.6,39.4 Q148,41.4 152.4,39.4"/>
+              <circle cx="148" cy="41.6" r="1.1" fill="#7d5a0a"/>
+              <circle cx="146" cy="35.8" r="1.4" fill="#fff" fill-opacity=".8"/>
+            </g>
+          </g>
+          <g id="prop_candycane" class="prop">
+            <g id="cane_swing">
+              <path fill="none" stroke="#961c1c" stroke-width="8.4" stroke-linecap="round" d="M157,112 L157,42 C157,28 177,28 177,42 L177,46"/>
+              <path fill="none" stroke="#ffffff" stroke-width="6.4" stroke-linecap="round" d="M157,112 L157,42 C157,28 177,28 177,42 L177,46"/>
+              <path fill="none" stroke="#e0262b" stroke-width="6.4" stroke-dasharray="6 7" d="M157,112 L157,42 C157,28 177,28 177,42 L177,46"/>
+              <path fill="#F28C1B" id="claw_front" d="M151,102 C162,108 175,101 177,90 C179,81 171,76 158,78 C152,84 148,94 151,102 Z"/>
+            </g>
+          </g>
+
           <!-- Climbing helmet (altitudeM >= 800) -->
           <g id="prop_helmet" class="prop">
             <path fill="#f4d03f" stroke="#b7950b" stroke-width="1.6" d="M74,54 C76,34 124,34 126,54 Z"/>
@@ -368,8 +401,11 @@
     scarf: document.getElementById('prop_scarf'),
     lamp: document.getElementById('prop_lamp'),
     shoes: document.getElementById('prop_shoes'),
-    car: document.getElementById('prop_car')
+    car: document.getElementById('prop_car'),
+    elfhat: document.getElementById('prop_elfhat'),
+    candycane: document.getElementById('prop_candycane')
   };
+  var cane = document.getElementById('cane_swing'), bell = document.getElementById('elf_bell');
   // Environment canvases (outside #lobster so hue-rotate never tints them)
   var bgC = document.getElementById('envBg'), fgC = document.getElementById('envFg');
   var bgCtx = bgC.getContext('2d'), fgCtx = fgC.getContext('2d');
@@ -391,6 +427,7 @@
   }
   var envData = { weather: 'none', time: 'default', light: 'default', altitudeM: 0, moving: false, speedKmh: 0, info: '' };
   var infoVisible = false;
+  var note = '';
   var words = { idle: '', listening: 'listening', thinking: 'thinking', speaking: '' };
   var moods = ['calm', 'excited', 'curious', 'serious', 'happy'];
 
@@ -444,6 +481,14 @@
   function clamp01(x) { return x < 0 ? 0 : (x > 1 ? 1 : x); }
   function lerp(a, b, f) { return a + (b - a) * f; }
 
+  // Christmas: 'auto' goes by this phone's own date.
+  var christmas = 'auto', xmas = false;
+  function isChristmas() {
+    if (christmas !== 'auto') return christmas === 'on';
+    var d = new Date();
+    return d.getMonth() === 11 && d.getDate() <= 30;
+  }
+
   function updatePropsAndBubble() {
     var w = envData.weather || 'none';
     var tm = envData.time || 'default';
@@ -451,10 +496,15 @@
     var high = typeof envData.altitudeM === 'number' && envData.altitudeM >= 800;
     var fast = envData.moving && typeof envData.speedKmh === 'number' && envData.speedKmh >= 20;
 
+    xmas = isChristmas();
+    var hat = xmas && !high && w !== 'rain';
+    body.classList.toggle('xmas', xmas);
+    props.elfhat.classList.toggle('on', hat);
+    props.candycane.classList.toggle('on', xmas);
     props.umbrella.classList.toggle('on', w === 'rain');
-    props.scarf.classList.toggle('on', w === 'snow');
+    props.scarf.classList.toggle('on', w === 'snow' || xmas);
     props.helmet.classList.toggle('on', high);
-    props.nightcap.classList.toggle('on', tm === 'night' && !high);
+    props.nightcap.classList.toggle('on', tm === 'night' && !high && !hat);
     props.sunglasses.classList.toggle('on', lt === 'daylight' || lt === 'sunlight');
     props.lamp.classList.toggle('on', lt === 'dark');
     props.car.classList.toggle('on', !!fast);
@@ -594,6 +644,7 @@
       tGazeY = -0.5 - env * 0.9;
     }
 
+    if (xmas) { tAntL -= 15; tAntR += 15; }   // out from under the hat
     var smooth = Math.min(1, dt * 11);
     rig.headY = lerp(rig.headY, tHeadY, smooth);
     rig.headRot = lerp(rig.headRot, tHeadRot, smooth);
@@ -612,6 +663,10 @@
     clawR.setAttribute('transform', 'rotate(' + rig.clawR.toFixed(2) + ')');
     antL.setAttribute('transform', 'rotate(' + rig.antL.toFixed(2) + ')');
     antR.setAttribute('transform', 'rotate(' + rig.antR.toFixed(2) + ')');
+    if (xmas) {
+      cane.setAttribute('transform', 'rotate(' + rig.clawR.toFixed(2) + ')');
+      bell.setAttribute('transform', 'rotate(' + (Math.sin(t / 330) * (7 + 16 * slowEnv) - rig.headRot * 1.6).toFixed(2) + ')');
+    }
     tailG.setAttribute('transform', 'rotate(' + (Math.sin(t / 520) * (2.5 + 3.5 * slowEnv)).toFixed(2) + ')');
     pupilL.setAttribute('transform', 'translate(' + rig.gazeX.toFixed(2) + ',' + rig.gazeY.toFixed(2) + ')');
     pupilR.setAttribute('transform', 'translate(' + rig.gazeX.toFixed(2) + ',' + rig.gazeY.toFixed(2) + ')');
@@ -661,14 +716,17 @@
     var isNight = tm === 'night' || lt === 'dark';
     var isDusk = tm === 'dusk';
     var isSun = w === 'clear' && !isNight && !isDusk || lt === 'daylight' || lt === 'sunlight';
-    var isSnow = w === 'snow';
+    var isSnow = w === 'snow' || (xmas && w === 'none');
     var isRain = w === 'rain';
     var isCloudy = w === 'cloudy' || (envData.altitudeM && envData.altitudeM >= 800);
     var wind = envData.moving ? 0.14 : (isSnow ? 0.025 : 0.01);
 
     if (isNight || isDusk || isSnow || isRain || isSun) {
       var g = bgCtx.createRadialGradient(cw * 0.5, ch * 0.38, cw * 0.05, cw * 0.5, ch * 0.5, Math.max(cw, ch) * 0.72);
-      if (isSnow) {
+      if (xmas && w === 'none') {
+        g.addColorStop(0, 'rgba(204,0,204,0.30)');
+        g.addColorStop(1, 'rgba(8,8,12,0)');
+      } else if (isSnow) {
         g.addColorStop(0, isNight ? 'rgba(34,58,96,0.52)' : 'rgba(72,112,158,0.42)');
         g.addColorStop(1, 'rgba(8,8,12,0)');
       } else if (isRain) {
@@ -806,8 +864,9 @@
   window.stage = {
     set: function (s) {
       if (!words.hasOwnProperty(s)) return;
-      state = s; cls('s-', s, Object.keys(words)); label.textContent = words[s];
+      state = s; cls('s-', s, Object.keys(words)); label.textContent = note || words[s];
     },
+    note: function (text) { note = String(text || ''); body.classList.toggle('noted', !!note); label.textContent = note || words[state]; },
     avatar: function (a) {
       avatar = a === 'lobster' ? 'lobster' : 'hal';
       cls('av-', avatar, ['hal', 'lobster']);
@@ -822,7 +881,8 @@
       var max = Math.max(r, g, b), d = max - Math.min(r, g, b), h = 0;
       if (d > 0) h = max === r ? 60 * (((g - b) / d) % 6) : max === g ? 60 * ((b - r) / d + 2) : 60 * ((r - g) / d + 4);
       var turn = Math.round(h - 31);
-      document.getElementById('lobster').style.filter = d === 0 || turn === 0 ? '' : 'hue-rotate(' + turn + 'deg)';
+      document.getElementById('lobster').style.filter = document.getElementById('claw_front').style.filter =
+        d === 0 || turn === 0 ? '' : 'hue-rotate(' + turn + 'deg)';
     },
     layout: function (l) { if (['folded', 'half', 'open'].indexOf(l) >= 0) { cls('', l, ['folded', 'half', 'open']); showText(); } },
     full: function (on, side) {
@@ -869,6 +929,7 @@
       if (typeof cfg.info === 'string' || Array.isArray(cfg.info)) envData.info = cfg.info;
       updatePropsAndBubble();
     },
+    christmas: function (v) { if (['auto', 'on', 'off'].indexOf(v) >= 0) { christmas = v; updatePropsAndBubble(); } },
     toggleInfo: function (force) {
       infoVisible = typeof force === 'boolean' ? force : !infoVisible;
       updatePropsAndBubble();
@@ -883,6 +944,7 @@
   stage.set(q.get('state') || 'idle');
   if (q.get('code') === '0') stage.showCode(false);
   if (q.get('mood')) stage.mood(q.get('mood'));
+  stage.christmas(q.get('christmas') || 'auto');
   var initEnv = {};
   if (q.get('weather')) initEnv.weather = q.get('weather');
   if (q.get('time')) initEnv.time = q.get('time');

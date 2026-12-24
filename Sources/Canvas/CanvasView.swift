@@ -20,7 +20,7 @@ struct CanvasSplit<Chat: View>: View {
     @State private var fullScreen: CanvasPage?
 
     @Environment(\.horizontalSizeClass) private var widthClass
-    @State private var picked: StageLayout?
+    @State private var picked: StagePick?
 
     // The fold can change without a resize. Read the system region on the whole
     // window here: neither already-split child is guaranteed to overlap the crease.
@@ -42,8 +42,7 @@ struct CanvasSplit<Chat: View>: View {
             // 3D content, half folded across the screen: it takes both panels, over the chat (which keeps its state).
             let fold3D = page?.threeD != nil && fullScreen == nil && pose.division.map { $0.width > $0.height } == true
             let shown = !fold3D && (page != nil || stage != nil)
-            let half = picked == .half && page == nil && stage != nil
-            let shape = CanvasPartition(size: geo.size, division: pose.division, manualHalf: half)
+            let shape = CanvasPartition(size: geo.size, division: pose.division, pick: page == nil && stage != nil ? picked : nil)
             let wide = shape.sideBySide
             let layout = wide ? AnyLayout(HStackLayout(spacing: 0)) : AnyLayout(VStackLayout(spacing: 0))
             layout {
@@ -57,7 +56,8 @@ struct CanvasSplit<Chat: View>: View {
                     top
                 }
             }
-            .environment(\.stageLayout, picked ?? pose.layout)
+            .animation(.easeInOut(duration: 0.25), value: picked)
+            .environment(\.stageLayout, picked == nil ? pose.layout : .folded)
             .onChange(of: pose.layout) { _, _ in picked = nil }
             .overlay {
                 if fold3D, let page, let threeD = page.threeD {
@@ -91,27 +91,26 @@ struct CanvasSplit<Chat: View>: View {
     }
 }
 
-/// Manual choice for older SDKs and for previewing a layout without moving the phone.
+/// The person's own split of the window, and the buttons on the face.
 private struct StageControls: View {
-    @Environment(\.stageLayout) private var layout
-    @Binding var picked: StageLayout?
+    @Binding var picked: StagePick?
     let content: AnyView
     var onClose: (() -> Void)? = nil
     let onFull: () -> Void
 
     var body: some View {
         content
-            .simultaneousGesture(TapGesture(count: 2).onEnded { picked = layout.next })
+            .simultaneousGesture(TapGesture(count: 2).onEnded { picked = StagePick.after(picked) })
             .overlay(alignment: .topLeading) {
                 Menu {
                     Picker("Layout", selection: $picked) {
-                        Text("Automatic").tag(StageLayout?.none)
-                        Text("Face only").tag(StageLayout?.some(.folded))
-                        Text("Half fold").tag(StageLayout?.some(.half))
-                        Text("Open").tag(StageLayout?.some(.open))
+                        Text("Automatic").tag(StagePick?.none)
+                        Text("Big face").tag(StagePick?.some(.big))
+                        Text("Half and half").tag(StagePick?.some(.half))
+                        Text("Small face").tag(StagePick?.some(.small))
                     }
                 } label: {
-                    Image(systemName: layout == .half ? "rectangle.split.1x2" : "rectangle.3.group")
+                    Image(systemName: picked == .half ? "rectangle.split.1x2" : "rectangle.3.group")
                         .foregroundStyle(.white)
                         .padding(9)
                         .background(.black.opacity(0.65), in: Circle())

@@ -55,6 +55,8 @@ struct GoogleServiceView: View {
                     Text(intro)
                 }
 
+                if premium.bridgesOpen, let line = premium.bridgeLine { Section { Text(line) } }
+
                 if !premium.bridgesOpen {
                     Section {
                         Text(on ? "\(service.title) is part of Premium. It stays connected and works again once Premium is active."

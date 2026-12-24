@@ -59,8 +59,9 @@ enum GmailKeychain {
     /// This service's scope is granted on the connected Google account.
     static func has(_ service: GoogleService) -> Bool { grantedScopes.contains(service.scope) }
 
-    /// The model is offered this service's tools: connected, and Premium is active (all three are Premium).
-    static func offered(_ service: GoogleService) -> Bool { has(service) && Premium.bridgesOpen }
+    /// The model is offered this service's tools: connected. After the free day the call opens the Premium screen
+    /// (Premium.openOrAsk in the runner), so asking for it is what asks to subscribe.
+    static func offered(_ service: GoogleService) -> Bool { has(service) }
 
     /// The app's own OAuth Client ID from Info.plist (`GMAIL_OAUTH_CLIENT_ID`), set at build time; "" when none.
     private static var plistClientId: String {

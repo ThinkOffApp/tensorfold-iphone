@@ -1,3 +1,4 @@
+import Combine
 import SwiftUI
 import UIKit
 import UniformTypeIdentifiers
@@ -118,8 +119,11 @@ struct Bubble: View {
                     } else {
                         let page = onOpenCanvas == nil ? nil : CanvasCore.html(in: message.text)
                         let scene = page != nil || onOpenScene == nil ? nil : HologramCore.scene(in: message.text)
-                        PacedText(text: page != nil ? CanvasCore.shownText(message.text)
-                                    : (scene != nil ? HologramCore.shownText(message.text) : message.text), streaming: isStreaming)
+                        // While it is written a page is told by how far it is, never by its code.
+                        let told = page != nil || (isStreaming && onOpenCanvas != nil && scene == nil)
+                            ? CanvasCore.shownText(message.text, writing: isStreaming)
+                            : (scene != nil ? HologramCore.shownText(message.text) : message.text)
+                        PacedText(text: told.isEmpty ? "…" : told, streaming: isStreaming)
                             .font(.body)
                             .lineSpacing(3)
                             .foregroundStyle(TFTheme.textSoft)
@@ -230,10 +234,11 @@ private struct FollowEnd: ViewModifier {
     let proxy: ScrollViewProxy
     let lastText: String?
     let count: Int
+    let asked: PassthroughSubject<ChatScroll, Never>
 
     func body(content: Content) -> some View {
         if #available(iOS 18.0, *) {
-            content.modifier(FollowEndByGeometry(proxy: proxy, count: count))
+            content.modifier(FollowEndByGeometry(proxy: proxy, count: count, asked: asked))
         } else {
             content
                 .onChange(of: lastText) { _, _ in proxy.scrollTo("end", anchor: .bottom) }
@@ -246,6 +251,11 @@ private struct FollowEnd: ViewModifier {
 private struct FollowEndByGeometry: ViewModifier {
     let proxy: ScrollViewProxy
     let count: Int
+    let asked: PassthroughSubject<ChatScroll, Never>
+    @State private var position = ScrollPosition()
+    /// Where the list is, for ChatScroll. In a class, so that scrolling does not redraw the chat.
+    private final class Place { var y = 0.0, screen = 0.0, end = 0.0 }
+    @State private var place = Place()
     @State private var overflows = false
     /// Whether the chat follows the end as it grows. Only the reader's own scrolling turns it off (they dragged away
     /// from the end) or back on (they scrolled back to it). Judging it from the geometry on every change stopped the
@@ -281,6 +291,19 @@ private struct FollowEndByGeometry: ViewModifier {
         .onScrollPhaseChange { _, phase in
             dragging = phase == .interacting || phase == .decelerating
             if !dragging { following = atEnd || !overflows }
+        }
+        .scrollPosition($position)
+        .onScrollGeometryChange(for: [Double].self) { g in
+            let seen = g.containerSize.height - g.contentInsets.top - g.contentInsets.bottom
+            return [g.contentOffset.y + g.contentInsets.top, seen, g.contentSize.height - seen]
+        } action: { _, now in
+            (place.y, place.screen, place.end) = (now[0], now[1], now[2])
+        }
+        .onReceive(asked) { way in
+            following = way == .bottom   // where the scroll ends decides it after that (onScrollPhaseChange)
+            withAnimation(.easeInOut(duration: 0.3)) {
+                position.scrollTo(y: way.target(from: place.y, screen: place.screen, end: place.end))
+            }
         }
         // A new message, the reader's own or the start of a reply, brings the end back into view wherever they were.
         .onChange(of: count) { _, _ in
@@ -486,6 +509,7 @@ struct ContentView: View {
     }
 
     @State private var stageFull = false
+    @AppStorage(Christmas.key) private var christmas = true
 
     /// The name this phone goes by on the stage: the room's, in builds that have rooms.
     private var stageName: String {
@@ -543,7 +567,8 @@ struct ContentView: View {
                         .scrollClipDisabled()
                         // Keeps the list below the navigation bar instead of under it: FollowEnd says why.
                         .padding(.top, 0.5)
-                        .modifier(FollowEnd(proxy: proxy, lastText: chat.messages.last?.text, count: chat.messages.count))
+                        .modifier(FollowEnd(proxy: proxy, lastText: chat.messages.last?.text, count: chat.messages.count,
+                                            asked: chat.scrollAsked))
                     }
 
                     if case .failed(let why) = chat.phase, !chat.messages.isEmpty {
@@ -933,9 +958,15 @@ struct ContentView: View {
             room.sceneActive(phase == .active)
             faceToFace.sceneActive(phase == .active)
             #endif
-            if phase == .active { Task { await tipJar.load(); await premium.load(); await premium.refresh() } }
+            if phase == .active { Task { await tipJar.load(); await premium.load(); await premium.refresh(); bridgeDay() } }
         }
-        .task { await tipJar.load(); await premium.load() }
+        .task { await tipJar.load(); await premium.load(); await premium.refresh(); bridgeDay() }
+        // A bridge was asked for after the free day, or the day has just ended.
+        .onChange(of: premium.asking) { _, on in if on { premium.asking = false; showPremium = true } }
+    }
+
+    private func bridgeDay() {
+        premium.bridgeDay(connected: chat.slackOn || chat.outlookOn || GoogleService.allCases.contains(where: chat.googleOn))
     }
 
     private func attachDocument(_ result: Result<[URL], Error>) {
@@ -1388,7 +1419,7 @@ struct ContentView: View {
 
     @ViewBuilder var placeholder: some View {
         VStack(spacing: 16) {
-            ZStack {
+            if christmas, !chat.canvasMode, Christmas.season() { ChristmasLobster() } else { ZStack {
                 Circle()
                     .fill(TFTheme.magenta.opacity(0.14))
                     .frame(width: 78, height: 78)
@@ -1398,7 +1429,7 @@ struct ContentView: View {
                     .frame(width: 64, height: 64)
                     .overlay(Circle().stroke(TFTheme.hotpink.opacity(0.35), lineWidth: 1))
                 TensorFoldLogoIcon(size: 46)
-            }
+            } }
 
             VStack(spacing: 6) {
                 Text(chat.selectedModel.displayName)

@@ -1,22 +1,22 @@
 {
-  "version": "0.7",
-  "title": "What's new in LocalFrontier 0.7",
+  "version": "0.7.2",
+  "title": "What's new in LocalFrontier 0.7.2",
   "items": [
     {
-      "title": "Bridges to your accounts",
-      "text": "Connect Google and Slack in Settings. The model on your iPhone can then use Gmail, Google Calendar, Google Drive and Slack for you."
+      "title": "Merry Christmas!",
+      "text": "The lobster wears an elf hat, with snow, until 30 December. You can switch it off in Settings."
     },
     {
-      "title": "Gmail and Calendar",
-      "text": "Ask \"search Gmail for my flight\", then \"add it to my calendar\": the event is added directly. The emails are read on your iPhone."
+      "title": "Faster answers with Qwen4",
+      "text": "Fast Mode writes ordinary text about a third faster on our iPhone Duo. The answers stay the same."
     },
     {
-      "title": "Slack",
-      "text": "Search and read your channels. A message is sent only after you tap Send."
+      "title": "Coding with Canvas",
+      "text": "While the model writes a page, the chat says how far it is. The code no longer fills the chat."
     },
     {
-      "title": "Faster follow-ups",
-      "text": "A follow-up question no longer makes the model read the whole chat again."
+      "title": "Small models",
+      "text": "The model's own thinking no longer slips into the answer, on the screen or aloud."
     }
   ]
 }

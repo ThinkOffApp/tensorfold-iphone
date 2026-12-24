@@ -1,8 +1,8 @@
 import StoreKit
 import SwiftUI
 
-/// LocalFrontier Premium: one auto-renewing monthly subscription sold through the App Store (StoreKit 2), with the
-/// 3-day free trial set as its introductory offer in App Store Connect. The free app (chat, voice, Live Canvas,
+/// LocalFrontier Premium: one auto-renewing monthly subscription sold through the App Store (StoreKit 2). The free
+/// day comes before it, in the app (BridgeDay); an introductory offer set in App Store Connect would show too. The free app (chat, voice, Live Canvas,
 /// Connect, model downloads) never needs it. Crew access is an App Store offer code, redeemed in Apple's own sheet;
 /// the app has no unlock codes of its own (App Store Review Guideline 3.1.1).
 ///
@@ -57,6 +57,7 @@ final class Premium: ObservableObject {
             }
         }
         Task { await refresh() }
+        Task { await askWhereFrom() }
     }
 
     deinit { updates?.cancel() }
@@ -69,14 +70,62 @@ final class Premium: ObservableObject {
         guard let until = UserDefaults.standard.object(forKey: cacheKey) as? Date else { return false }
         return until.addingTimeInterval(offlineGraceDays * 86_400) > Date()
     }
-    /// The account bridges (Gmail, Google Calendar, Google Drive, Slack, Outlook) are free while the app is in
-    /// testing (TestFlight, a tester 21 Dec 2026). Set this to false before the public App Store release: they are
-    /// Premium there.
-    nonisolated static let bridgesFree = true
+    /// The account bridges (Gmail, Google Calendar, Google Drive, Slack, Outlook): one free day from the first
+    /// connected account, then Premium (22 Dec 2026). Testers keep them open without the day and are never
+    /// asked to subscribe: one build serves TestFlight and the App Store, so the app looks at where it came from.
+    /// The BRIDGES_DAY flag gives a test copy the App Store behaviour, to try the day and the Premium screen.
+    nonisolated static var bridgesFree: Bool {
+        #if BRIDGES_DAY || targetEnvironment(simulator)
+        return false
+        #else
+        return BridgeDay.isTester(receiptName: receiptName,
+                                  sandboxStore: UserDefaults.standard.object(forKey: sandboxKey) as? Bool)
+        #endif
+    }
+    nonisolated private static let receiptName = Bundle.main.appStoreReceiptURL?.lastPathComponent
+    nonisolated private static let sandboxKey = "premium.sandboxStore"
+
+    /// The App Store's own word on where this install came from, kept for the next start. Only asked in a store or
+    /// TestFlight install: a copy from Xcode (it carries a provisioning profile) could get a sign-in prompt.
+    private func askWhereFrom() async {
+        #if !targetEnvironment(simulator)
+        guard Bundle.main.url(forResource: "embedded", withExtension: "mobileprovision") == nil,
+              case .verified(let app)? = try? await AppTransaction.shared else { return }
+        UserDefaults.standard.set(app.environment == .sandbox, forKey: Self.sandboxKey)
+        objectWillChange.send()
+        #endif
+    }
     /// Whether the bridges may be used, off the main actor (engine, tool runner).
-    nonisolated static var bridgesOpen: Bool { bridgesFree || cachedActive }
+    nonisolated static var bridgesOpen: Bool { bridgesFree || cachedActive || BridgeDayStore.state() != .over }
     /// Whether the bridges may be used, for the views (follows isPremium).
-    var bridgesOpen: Bool { Self.bridgesFree || isPremium }
+    var bridgesOpen: Bool { Self.bridgesFree || isPremium || BridgeDayStore.state() != .over }
+    /// "Free day: 5 hours left…", "Your free day is over…", or nil with Premium.
+    var bridgeLine: String? { Self.bridgesFree || isPremium ? nil : BridgeDayStore.line() }
+
+    /// The app shows the Premium screen when this turns true (a bridge was asked for after the free day, or it ended).
+    @Published var asking = false
+
+    /// For a tool about to use a bridge: true when it may. After the free day it opens the Premium screen instead.
+    nonisolated static func openOrAsk() -> Bool {
+        if bridgesOpen { return true }
+        Task { @MainActor in shared.asking = true }
+        return false
+    }
+
+    /// An account was connected: the first one starts the free day.
+    func bridgeConnected() {
+        guard !Self.bridgesFree, !isPremium else { return }
+        BridgeDayStore.start()
+        objectWillChange.send()
+    }
+
+    /// When the app comes to the front: the day starts for accounts connected before there was one, and the Premium
+    /// screen opens once when it is over.
+    func bridgeDay(connected: Bool) {
+        if connected { bridgeConnected() }
+        if !bridgesOpen, BridgeDayStore.askOnce() { asking = true }
+    }
+
     /// True once the App Store has returned the product: the menu row and the paywall show only then.
     var isAvailable: Bool { monthly != nil }
 
@@ -219,6 +268,83 @@ final class Premium: ObservableObject {
     }
 }
 
+/// When the free day of the bridges began and the latest time seen since. In the Keychain, so that deleting the app
+/// and installing it again does not give another day; a copy in UserDefaults keeps the frequent reads cheap.
+enum BridgeDayStore {
+    private static let startKey = "bridge.day.start", latestKey = "bridge.day.latest", askedKey = "bridge.day.asked"
+    private static let service = "app.localfrontier.bridgeday"
+
+    /// Read from the Keychain once per launch, when this install has no start of its own yet.
+    private static let restored: Void = {
+        let d = UserDefaults.standard
+        guard d.object(forKey: startKey) == nil, let saved = read() else { return }
+        d.set(saved, forKey: startKey)
+        d.set(saved, forKey: latestKey)
+    }()
+
+    private static var times: (start: Date?, latest: Date?) {
+        _ = restored
+        let d = UserDefaults.standard
+        return (d.object(forKey: startKey) as? Date, d.object(forKey: latestKey) as? Date)
+    }
+
+    static func state(now: Date = Date()) -> BridgeDay.State {
+        let t = times
+        // Kept to the minute, so a look at the badge is not a write every time.
+        if t.start != nil, now > (t.latest ?? .distantPast).addingTimeInterval(60) { UserDefaults.standard.set(now, forKey: latestKey) }
+        return BridgeDay.state(start: t.start, latest: t.latest, now: now)
+    }
+
+    static func line(now: Date = Date()) -> String {
+        let t = times
+        return BridgeDay.line(state(now: now), hours: BridgeDay.hoursLeft(start: t.start, latest: t.latest, now: now))
+    }
+
+    /// Starts the day, once. Connecting again, or another account, does not restart it.
+    static func start(now: Date = Date()) {
+        guard times.start == nil else { return }
+        UserDefaults.standard.set(now, forKey: startKey)
+        UserDefaults.standard.set(now, forKey: latestKey)
+        write(now)
+        EventLog.add("bridges: the free day has started")
+    }
+
+    /// True the first time only.
+    static func askOnce() -> Bool {
+        guard !UserDefaults.standard.bool(forKey: askedKey) else { return false }
+        UserDefaults.standard.set(true, forKey: askedKey)
+        return true
+    }
+
+    private static var query: [String: Any] {
+        [kSecClass as String: kSecClassGenericPassword, kSecAttrService as String: service, kSecAttrAccount as String: "start"]
+    }
+
+    private static func read() -> Date? {
+        var q = query
+        q[kSecReturnData as String] = true
+        q[kSecMatchLimit as String] = kSecMatchLimitOne
+        var out: AnyObject?
+        guard SecItemCopyMatching(q as CFDictionary, &out) == errSecSuccess, let data = out as? Data,
+              let seconds = String(data: data, encoding: .utf8).flatMap(TimeInterval.init) else { return nil }
+        return Date(timeIntervalSince1970: seconds)
+    }
+
+    private static func write(_ date: Date) {
+        SecItemDelete(query as CFDictionary)
+        var q = query
+        q[kSecValueData as String] = Data(String(date.timeIntervalSince1970).utf8)
+        q[kSecAttrAccessible as String] = kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly
+        SecItemAdd(q as CFDictionary, nil)
+    }
+
+    /// Tests only: as if no account had ever been connected.
+    static func forget() {
+        for k in [startKey, latestKey, askedKey] { UserDefaults.standard.removeObject(forKey: k) }
+        SecItemDelete(query as CFDictionary)
+    }
+}
+
 /// The Premium screen: what it adds, the price and trial as the App Store gives them, Subscribe, Restore purchases,
 /// Redeem code (Apple's offer-code sheet) and, once subscribed, Manage subscription. The auto-renewal terms and the
 /// Terms of Use and Privacy links are on the screen itself, as App Review requires for subscriptions.
@@ -231,16 +357,13 @@ struct PremiumView: View {
     static let termsURL = URL(string: "https://www.apple.com/legal/internet-services/itunes/dev/stdeula/")!
     static let privacyURL = URL(string: "https://localfrontier.app/privacy/")!
 
-    /// What Premium adds. Free stays free: chat, voice, Live Canvas, Connect and model downloads.
+    /// Only what Premium really adds: the bridges. Phone tools and notes work without it.
     static let features: [(icon: String, title: String, detail: String)] = [
-        ("wand.and.stars", "Agent tools", "Calendar, reminders, timers and messages, each confirmed by you."),
-        ("number", "Slack (read-only)", "Find and read Slack messages with your workspace’s permission."),
+        ("number", "Slack", "Find Slack messages, and send one after you tap Send."),
         ("envelope", "Gmail (read-only)", "The model searches and reads your mail when you ask, straight from Google to this iPhone."),
         ("calendar", "Google Calendar (read-only)", "The model looks up your events when you ask, straight from Google to this iPhone."),
         ("doc.text", "Google Drive (read-only)", "The model finds and reads your documents when you ask, straight from Google to this iPhone."),
         ("envelope.badge", "Outlook (read-only)", "The model searches your Outlook mail and reads upcoming calendar events when you ask, straight from Microsoft to this iPhone."),
-        ("note.text", "Notes memory", "The chat remembers what you asked it to keep, on this phone only."),
-        ("sparkles", "New features first", "Group chats, colour themes and layouts for new iPhones as they land."),
     ]
 
     var body: some View {
@@ -257,10 +380,15 @@ struct PremiumView: View {
                         }
                         .padding(.top, 8)
 
-                        Text("Everything still runs on this phone. Chat, voice, Live Canvas and Connect stay free; Premium adds:")
+                        Text("The model still runs on this phone. Chat, voice, Canvas, phone tools and notes stay free. Premium is for Bridges, your own accounts:")
                             .font(.subheadline)
                             .foregroundStyle(TFTheme.textSoft)
                             .fixedSize(horizontal: false, vertical: true)
+
+                        if let line = premium.bridgeLine {
+                            Text(line).font(.subheadline.weight(.semibold)).foregroundStyle(.white)
+                                .fixedSize(horizontal: false, vertical: true)
+                        }
 
                         VStack(spacing: 10) {
                             ForEach(Self.features, id: \.title) { f in

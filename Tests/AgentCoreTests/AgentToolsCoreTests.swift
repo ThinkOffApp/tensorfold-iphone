@@ -214,6 +214,24 @@ final class AgentToolsCoreTests: XCTestCase {
         XCTAssertEqual(parsed.calls[1].arg("input"), "Helsinki")
     }
 
+    /// The Duo, 21 Dec 2026: "tool_call>" without its "<" stood in a bubble above the calendar card.
+    func testTagWithoutItsFirstMarkIsNeitherShownNorInTheWay() {
+        let call = "<function=add_event>\n<parameter=title>\nFlight LF718\n</parameter>\n<parameter=start>\n2026-12-22 10:00\n</parameter>\n</function>\n</tool_call>"
+        for (reply, words) in [("tool_call>\n" + call, ""), ("tool_call>" + call, ""), ("Sure.\ntool_call>\n" + call, "Sure.")] {
+            let parsed = AgentToolsCore.parse(reply)
+            XCTAssertEqual(parsed.calls.map(\.name), ["add_event"], reply)
+            XCTAssertEqual(parsed.text, words)
+            for end in 1...reply.count {
+                let shown = AgentToolsCore.visible(String(reply.prefix(end)))
+                XCTAssertTrue(words.hasPrefix(shown), "showed \(shown)")
+            }
+        }
+        // An answer about the tag keeps it.
+        let about = "Qwen4 starts a call with the tag tool_call> and then the name."
+        XCTAssertEqual(AgentToolsCore.parse(about).text, about)
+        XCTAssertEqual(AgentToolsCore.visible(about), about)
+    }
+
     func testVisibleHidesFullAndPartialMarkers() {
         XCTAssertEqual(AgentToolsCore.visible("Hello world"), "Hello world")
         XCTAssertEqual(AgentToolsCore.visible("Setting it now <tool_call>\n<function=set_timer>"), "Setting it now")

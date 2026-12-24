@@ -387,7 +387,7 @@ final class iOSAgentRunner: ObservableObject {
         guard case .success(.gmailSearch(let query)) = AgentToolsCore.validate(call) else {
             return .refused("invalid Gmail search query")
         }
-        guard Premium.bridgesOpen else { return .refused("Gmail is part of Premium. It works again once Premium is active") }
+        guard Premium.openOrAsk() else { return .refused("Gmail is part of Premium. It works again once Premium is active") }
         do {
             let token = try await GmailAuthSession.validAccessToken()
             let results = try await GmailCore.searchMessages(accessToken: token, query: query)
@@ -416,7 +416,7 @@ final class iOSAgentRunner: ObservableObject {
     /// day still ahead (read-only; only the query and the ids leave the phone). Without any day ahead in them: the
     /// plain result list. The log gets counts only.
     func gmailNext(query: String) async -> AgentToolsCore.ToolOutcome {
-        guard Premium.bridgesOpen else { return .refused("Gmail is part of Premium. It works again once Premium is active") }
+        guard Premium.openOrAsk() else { return .refused("Gmail is part of Premium. It works again once Premium is active") }
         do {
             let token = try await GmailAuthSession.validAccessToken()
             let results = try await GmailCore.searchMessages(accessToken: token, query: query)
@@ -451,7 +451,7 @@ final class iOSAgentRunner: ObservableObject {
         guard case .success(.gmailRead(let id)) = AgentToolsCore.validate(call) else {
             return .refused("the email id is empty")
         }
-        guard Premium.bridgesOpen else { return .refused("Gmail is part of Premium. It works again once Premium is active") }
+        guard Premium.openOrAsk() else { return .refused("Gmail is part of Premium. It works again once Premium is active") }
         do {
             let token = try await GmailAuthSession.validAccessToken()
             let detail = try await GmailCore.readMessage(accessToken: token, id: id)
@@ -487,7 +487,7 @@ final class iOSAgentRunner: ObservableObject {
         case .failure(let err): return .refused(err.message)
         case .success(let a): action = a
         }
-        guard Premium.bridgesOpen else { return Self.outcome(GoogleFailure.premium(service)) }
+        guard Premium.openOrAsk() else { return Self.outcome(GoogleFailure.premium(service)) }
         do {
             let token = try await GmailAuthSession.accessToken(for: service)
             switch action {
@@ -538,7 +538,7 @@ final class iOSAgentRunner: ObservableObject {
         guard case .success(.outlookSearch(let query)) = AgentToolsCore.validate(call) else {
             return .refused("invalid Outlook search query")
         }
-        guard Premium.bridgesOpen else { return .refused("Outlook is part of Premium. It works again once Premium is active") }
+        guard Premium.openOrAsk() else { return .refused("Outlook is part of Premium. It works again once Premium is active") }
         do {
             let token = try await OutlookAuthSession.validAccessToken()
             let results = try await OutlookCore.searchMessages(accessToken: token, query: query)
@@ -570,7 +570,7 @@ final class iOSAgentRunner: ObservableObject {
         guard case .success(.outlookRead(let id)) = AgentToolsCore.validate(call) else {
             return .refused("the email id is empty")
         }
-        guard Premium.bridgesOpen else { return .refused("Outlook is part of Premium. It works again once Premium is active") }
+        guard Premium.openOrAsk() else { return .refused("Outlook is part of Premium. It works again once Premium is active") }
         do {
             let token = try await OutlookAuthSession.validAccessToken()
             let detail = try await OutlookCore.readMessage(accessToken: token, id: id)
@@ -600,7 +600,7 @@ final class iOSAgentRunner: ObservableObject {
         guard case .success(.outlookCalendar(let days)) = AgentToolsCore.validate(call) else {
             return .refused("invalid calendar days")
         }
-        guard Premium.bridgesOpen else { return .refused("Outlook is part of Premium. It works again once Premium is active") }
+        guard Premium.openOrAsk() else { return .refused("Outlook is part of Premium. It works again once Premium is active") }
         do {
             let token = try await OutlookAuthSession.validAccessToken()
             let events = try await OutlookCore.upcomingEvents(accessToken: token, days: days)

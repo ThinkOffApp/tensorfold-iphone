@@ -57,8 +57,8 @@ final class SimulatorStandInEngine: TensorFoldEngine, @unchecked Sendable {
         }
         // TF_SIM_REPLAY=<file>: a Canvas turn answers with that file's text, a few characters at a time, so a reply a
         // real phone wrote can be watched arriving in the chat screen. TF_SIM_REPLAY_CPS sets characters per second.
-        // A replay is not a measurement of anything.
-        if prompt.contains("(Canvas is on:"), let path = ProcessInfo.processInfo.environment["TF_SIM_REPLAY"],
+        // TF_SIM_REPLAY_CHAT=1: every turn does. A replay is not a measurement of anything.
+        if prompt.contains("(Canvas is on:") || ProcessInfo.processInfo.environment["TF_SIM_REPLAY_CHAT"] == "1", let path = ProcessInfo.processInfo.environment["TF_SIM_REPLAY"],
            let text = try? String(contentsOfFile: path, encoding: .utf8) {
             let cps = Double(ProcessInfo.processInfo.environment["TF_SIM_REPLAY_CPS"] ?? "") ?? 200
             var rest = Substring(text)

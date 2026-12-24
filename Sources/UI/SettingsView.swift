@@ -41,6 +41,7 @@ struct SettingsView: View {
         chat.phase == .generating || chat.phase == .loading
     }
 
+    @AppStorage(Christmas.key) private var christmas = true
     @AppStorage(CaramelVoice.Quality.key) private var caramelQuality = CaramelVoice.Quality.best.rawValue
 
     private var selectedVoiceLabel: String {
@@ -255,6 +256,15 @@ struct SettingsView: View {
                                 )
                             )
                             if chat.canvasMode { StageSettingsRow().padding(.horizontal, 16).padding(.vertical, 8) }
+                            if Christmas.season() {
+                                rowDivider
+                                toggleRow(
+                                    icon: "snowflake",
+                                    title: "Christmas edition",
+                                    subtitle: "The lobster wears an elf hat, with snow, until 30 December",
+                                    isOn: $christmas
+                                )
+                            }
 
                             rowDivider
                             actionRow(
@@ -498,7 +508,7 @@ struct SettingsView: View {
                                 actionRow(
                                     icon: "star.circle",
                                     title: "Premium",
-                                    subtitle: "Support development and unlock extras",
+                                    subtitle: "Bridges: Gmail, Calendar, Drive, Slack and Outlook",
                                     badge: premium.isPremium ? "Active" : nil,
                                     badgeColor: Color.green
                                 ) {

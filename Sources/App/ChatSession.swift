@@ -1,3 +1,4 @@
+import Combine
 import Darwin
 import Foundation
 import SwiftUI
@@ -152,6 +153,16 @@ final class ChatSession: ObservableObject {
     @Published private(set) var canvasMode = ChatSession.savedCanvas() || ChatSession.canvasTest
     /// The page to show now (set when a Canvas answer ends, or by "Open Canvas" on a reply).
     @Published var canvasPage: CanvasPage?
+    /// "Scroll up" and the like, for the chat screen (ChatScroll).
+    let scrollAsked = PassthroughSubject<ChatScroll, Never>()
+
+    /// The app is in front and alone on the screen. Behind another app, or beside one, a scroll is meant for that app.
+    private static var fillsScreen: Bool {
+        guard let scene = UIApplication.shared.connectedScenes.compactMap({ $0 as? UIWindowScene })
+            .first(where: { $0.activationState == .foregroundActive }) else { return false }
+        let window = scene.coordinateSpace.bounds.size, screen = scene.screen.coordinateSpace.bounds.size
+        return window.width >= screen.width - 1 && window.height >= screen.height - 1
+    }
     nonisolated static let canvasKey = "tf.canvas.on"
     /// The saved Canvas setting. Builds before 0.5 (14) saved it whenever a starter or remix chip was tapped, so it
     /// could be on without the reader ever choosing it: that saved value is cleared once.
@@ -572,6 +583,7 @@ final class ChatSession: ObservableObject {
             let before = GoogleService.allCases.map(googleOn)
             readGoogle()
             let got = services.filter(googleOn), missed = services.filter { !googleOn($0) }
+            if !got.isEmpty { Premium.shared.bridgeConnected() }
             EventLog.add("\(got.map(\.rawValue).joined(separator: ", ")) connected (read-only)")
             if before != GoogleService.allCases.map(googleOn) && agentToolsEnabled && (phase == .ready || phase.isFailure) {
                 if phase == .ready { markFreshStart("\(GoogleScopes.names(got)) (read-only) connected.") }
@@ -607,6 +619,7 @@ final class ChatSession: ObservableObject {
             let changed = !outlookOn
             outlookOn = OutlookKeychain.isConnected
             outlookEmail = email
+            Premium.shared.bridgeConnected()
             EventLog.add("outlook connected (read-only)")
             if changed && agentToolsEnabled && (phase == .ready || phase.isFailure) {
                 if phase == .ready { markFreshStart("Outlook (read-only) connected.") }
@@ -1013,6 +1026,15 @@ final class ChatSession: ObservableObject {
         }
         let photo = attachedImage
         guard phase == .ready, (!text.isEmpty || photo != nil), engine != nil else { return false }
+        // "Scroll up" with this chat in front: the chat scrolls. No line is added, since every new line brings the end
+        // back into view.
+        if photo == nil, canvasPage == nil, autochatPrompt() == nil, Self.fillsScreen, let way = ChatScroll.command(text) {
+            EventLog.add("chat scroll: \(way)")
+            onTurnStart?()
+            scrollAsked.send(way)
+            onAssistantDone?()   // nothing to say: a spoken conversation listens on
+            return true
+        }
         attachedImage = nil
         let effectivePrompt = text.isEmpty ? "Describe what is in this photo concisely." : text
         #if SENSORS_ENABLED
@@ -1073,7 +1095,7 @@ final class ChatSession: ObservableObject {
                 EventLog.add("pendant direct done: \(outcome.shown)")
                 self.messages.append(ChatMessage(role: .note, text: outcome.shown))
                 self.saveChat()
-                self.agentRunner.onAllClosed?()
+                self.onAssistantDone?()   // ends the turn for the voice, which then listens again
             }
             return true
         }
@@ -1313,6 +1335,7 @@ final class ChatSession: ObservableObject {
             }
         }
 
+        let mayThink = selectedModel.isPlain   // see Thoughts
         var rawReply = ""
         var spokenPrefixLen = 0
         var guardCut = false
@@ -1325,7 +1348,8 @@ final class ChatSession: ObservableObject {
             let tokenCallback: (String) -> Bool = { piece in
                 DispatchQueue.main.async {
                     rawReply += piece
-                    let shown = toolsOn ? AgentToolsCore.visible(rawReply) : rawReply
+                    let seen = mayThink ? Thoughts.answer(rawReply, finished: false) : rawReply
+                    let shown = toolsOn ? AgentToolsCore.visible(seen) : seen
                     if guarded {
                         // Only a tool call is expected here. Prose is neither shown nor spoken, and a long one is cut.
                         if shown.count > 240, !guardCut { guardCut = true; flag.isStopped = true }
@@ -1348,6 +1372,13 @@ final class ChatSession: ObservableObject {
                         if words.count > canvasSpoken {
                             self.onAssistantPiece?(String(words.dropFirst(canvasSpoken)))
                             canvasSpoken = words.count
+                        }
+                    } else if mayThink {
+                        let flow = Thoughts.flow(rawReply, finished: false)
+                        let told = toolsOn ? AgentToolsCore.visible(flow) : flow
+                        if told.count > spokenPrefixLen {
+                            self.onAssistantPiece?(String(told.dropFirst(spokenPrefixLen)))
+                            spokenPrefixLen = told.count
                         }
                     } else if toolsOn {
                         if shown.count > spokenPrefixLen {
@@ -1401,6 +1432,12 @@ final class ChatSession: ObservableObject {
                 if loopCut {
                     EventLog.add("reply repeated itself: cut after \(stats.generatedTokens) tokens")
                     rawReply = LoopGuard.trimmed(rawReply)
+                }
+                if mayThink {
+                    rawReply = Thoughts.answer(rawReply, finished: true)
+                    if !rawReply.isEmpty, !guarded, index < self.messages.count {
+                        self.messages[index].text = toolsOn ? AgentToolsCore.visible(rawReply) : rawReply
+                    }
                 }
                 self.stopFlag = nil
                 EventLog.add("turn end, rc \(stats.rc) \(stats.errorName), prefill \(stats.promptTokens) tok" + String(format: " %.2f s, decode ", stats.prefillSeconds) + "\(stats.generatedTokens) tok" + String(format: " %.1f tok/s, stopped ", stats.decodeTokPerSec) + "\(stopped)")

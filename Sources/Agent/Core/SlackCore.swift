@@ -123,7 +123,7 @@ enum SlackCore {
         case storage = "Could not save this Slack connection securely."
         case query = "Give a Slack search query."
         case expired = "Use an id from a recent Slack search."
-        case disabled = "Connect Slack in Settings with Premium active and Phone tools on."
+        case disabled = "Slack needs a connection in Settings, Phone tools on, and the free day or Premium."
         case scope = "Slack has not allowed sending yet. Disconnect and connect Slack again in Settings, then try again."
         case channel = "Slack did not find that channel, or you are not in it. Give the channel name, e.g. #team."
         case message = "Give the channel and the text to send."
