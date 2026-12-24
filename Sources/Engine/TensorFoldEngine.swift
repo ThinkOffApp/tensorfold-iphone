@@ -277,27 +277,24 @@ public protocol TensorFoldEngine: AnyObject, Sendable {
     /// Processes the part every conversation starts with (the system message) ahead of the first turn, so that
     /// turn only has the user's words left to process. Call it on the engine's queue after `load` and `reset`.
     func prime() -> TurnStats
+    var supportsSystemPrompt: Bool { get }
 }
 
 public extension TensorFoldEngine {
+    var supportsSystemPrompt: Bool { false }
     func prime() -> TurnStats { TurnStats(rc: 0) }
     func generateWithImage(prompt: String, imageRowsBF16: [UInt16], gridH: UInt32, gridW: UInt32, maxTokens: Int, temperature: Float, onToken: @escaping (String) -> Bool) -> TurnStats {
         TurnStats(rc: -1, errorName: "VisionUnsupported")
     }
 }
 
-/// Qwen4 fast mode: the always-loaded weights as 4-bit codes instead of 8-bit ones (1.2 GB instead of 2.3 GB), and
-/// the memory that frees given to the expert cache. Faster (iPhone 16 Pro Max, cool, 9 Dec 2026: a five-sentence
-/// story at 8.3 tok/s against 6.8) and less exact: fed the same 192 tokens on a Mac, it chose the same next token
-/// as the full-precision weights in 87% of the steps, where the normal mode's 8-bit weights do in 97%. On by default
-/// since 12 Dec 2026 (an older install is switched to it once); the user can turn it off, the choice is stored, and
-/// `-tf.qwen4.fastMode NO` at launch sets it for one run.
 /// Single-slot KV + GDN prefix snapshot cache for Local API turns on 10+ GiB RAM devices.
 /// Cost: ~75 MiB fixed GDN/conv state + ~23.2 MiB per 1K prefix tokens.
 /// - < 10 GiB (8 GB iPhone): disabled (0 MB)
 /// - 10–14 GiB (12 GB iPhone): 256 MB (~7.5K–7.8K prefix tokens)
 /// - >= 15 GiB (16 GB iPad Pro): 448 MB (~15K–16K prefix tokens)
 public enum PrefixCache {
+    public static let localAPIEnabledKey = "tf.localAPI.enabled"
     public static let minPhysicalMemoryBytes: UInt64 = 10 * 1024 * 1024 * 1024
     public static let highMemoryBytes: UInt64 = 15 * 1024 * 1024 * 1024
     public static func budgetMB(forPhysicalMemory bytes: UInt64) -> Int {
@@ -307,8 +304,16 @@ public enum PrefixCache {
     }
     public static var budgetMB: Int { budgetMB(forPhysicalMemory: ProcessInfo.processInfo.physicalMemory) }
     public static var isSupported: Bool { budgetMB > 0 }
+    public static var isEnabled: Bool { isSupported && UserDefaults.standard.bool(forKey: localAPIEnabledKey) }
+    public static var activeBudgetMB: Int { isEnabled ? budgetMB : 0 }
 }
 
+/// Qwen4 fast mode: the always-loaded weights as 4-bit codes instead of 8-bit ones (1.2 GB instead of 2.3 GB), and
+/// the memory that frees given to the expert cache. Faster (iPhone 16 Pro Max, cool, 9 Dec 2026: a five-sentence
+/// story at 8.3 tok/s against 6.8) and less exact: fed the same 192 tokens on a Mac, it chose the same next token
+/// as the full-precision weights in 87% of the steps, where the normal mode's 8-bit weights do in 97%. On by default
+/// since 12 Dec 2026 (an older install is switched to it once); the user can turn it off, the choice is stored, and
+/// `-tf.qwen4.fastMode NO` at launch sets it for one run.
 public enum FastMode {
     public static let defaultsKey = "tf.qwen4.fastMode"
     private static let defaultOnceKey = "tf.qwen4.fastModeDefault1212"
@@ -449,10 +454,15 @@ public enum EngineMemory {
     /// free memory just after a load looks much larger than it is.
     nonisolated(unsafe) private static var expectedMB = 0
 
+    public static func prefixCacheReserveMB(for family: ModelFamily) -> Int {
+        family.isQwen4 ? PrefixCache.activeBudgetMB : 0
+    }
+
     public static func effectiveCacheMB(for family: ModelFamily, requestedMB: Int? = nil) -> Int {
         let availableMB = Int(availableBytes() / 1048576)
         return cacheMB(wantedMB: requestedMB ?? wantedCacheMB(for: family), availableMB: availableMB,
-                            needMB: family.engineNeedMB, voiceToComeMB: voiceInstalled && !voiceLoaded ? voiceNeedMB : 0, voiceIsComing: voiceLoading)
+                            needMB: family.engineNeedMB + prefixCacheReserveMB(for: family),
+                            voiceToComeMB: voiceInstalled && !voiceLoaded ? voiceNeedMB : 0, voiceIsComing: voiceLoading)
     }
 
     /// The voice loads after the chat model: its memory is kept free when 1024 MB of cache still fit beside it.
@@ -470,12 +480,12 @@ public enum EngineMemory {
     /// does not, the voice is let go before the model loads: the chat matters more, and the system voice speaks.
     public static func fitsBesideLoadedVoice(_ family: ModelFamily) -> Bool {
         let free = Int(availableBytes() / 1048576)
-        return free > 0 && free - family.engineNeedMB >= min(wantedCacheMB(for: family), 1024)
+        return free > 0 && free - family.engineNeedMB - prefixCacheReserveMB(for: family) >= min(wantedCacheMB(for: family), 1024)
     }
 
     /// Call just before a chat model loads.
     public static func willLoad(_ family: ModelFamily, cacheMB: Int) {
-        expectedMB = Int(footprint().now / 1048576) + cacheMB + family.engineNeedMB
+        expectedMB = Int(footprint().now / 1048576) + cacheMB + family.engineNeedMB + prefixCacheReserveMB(for: family)
     }
 
     /// Whether the voice fits beside the chat model with its cache full. Until 17 Dec 2026 only the free memory of the
@@ -602,6 +612,7 @@ private func cErrorString<T>(_ tuple: T) -> String {
 // MARK: - Qwen4 Backend (libtfqwen4.a)
 
 public final class Qwen4Engine: TensorFoldEngine, @unchecked Sendable {
+    public var supportsSystemPrompt: Bool { true }
     /// The prompt as the engine's C call reads it: up to the first NUL, so none may be inside.
     static func withoutNUL(_ text: String) -> String {
         text.contains("\u{0}") ? text.replacingOccurrences(of: "\u{0}", with: "") : text
@@ -747,7 +758,7 @@ public final class Qwen4Engine: TensorFoldEngine, @unchecked Sendable {
         // Set at every load (a launch value still wins), so switching modes changes it at the next load.
         Self.put("TF_QWEN4_EXPERT_FORECAST", String(fourBit ? FastMode.forecastExperts : config.forecastExperts))
         Self.put("TF_QWEN4_EXPERT_FORECAST_SRC", fourBit ? FastMode.forecastSource : "1")
-        Self.put("TF_QWEN4_PREFIX_CACHE_MB", PrefixCache.isSupported ? String(PrefixCache.budgetMB) : nil)
+        Self.put("TF_QWEN4_PREFIX_CACHE_MB", PrefixCache.activeBudgetMB > 0 ? String(PrefixCache.activeBudgetMB) : nil)
         setenv("TF_QWEN4_EXPERT_CACHE_MB", String(config.cacheMB), 1)
     }
 
@@ -893,7 +904,9 @@ public final class Qwen4Engine: TensorFoldEngine, @unchecked Sendable {
         if env["TF_VOICE_TEST"] != nil || (env["TF_QWEN4_AUTOCHAT"] == nil && env["TF_AUTOCHAT"] == nil), Self.launchSystemMessage == nil {
             if Self.plainSystemPrompt, let custom = Self.apiSystemPrompt, !custom.isEmpty {
                 CanvasCore.ruleGiven = false
-                setenv("TF_QWEN4_SYSTEM", custom, 1)
+                let sys = (family == .qwen4Listed ? ListedModel.manifest?.instructions : nil)
+                    .flatMap { $0.isEmpty ? nil : $0 + "\n\n" + custom } ?? custom
+                setenv("TF_QWEN4_SYSTEM", sys, 1)
                 return
             }
             // A small model does not know its own name, and gets no tools or page rule: long instructions confuse it.

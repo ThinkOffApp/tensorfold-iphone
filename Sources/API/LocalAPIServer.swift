@@ -220,9 +220,11 @@ final class LocalAPIServer: ObservableObject {
         let streamFilter = StreamFilterBox(tools: parsed.tools, toolChoice: parsed.toolChoice)
         let trackTools = !parsed.tools.isEmpty && parsed.toolChoice != .none
         let split = LocalAPICore.splitPrompt(for: parsed.messages, tools: parsed.tools, toolChoice: parsed.toolChoice)
+        let fallback = LocalAPICore.prompt(for: parsed.messages, tools: parsed.tools, toolChoice: parsed.toolChoice)
         let refusal = chat.serveAPI(
             prompt: split.userPrompt,
             systemPrompt: split.systemPrefix,
+            fallbackPrompt: fallback,
             maxTokens: parsed.maxTokens,
             temperature: parsed.temperature,
             onPiece: { piece in

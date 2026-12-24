@@ -232,6 +232,7 @@ final class ChatSession: ObservableObject {
     @Published var status = ""
     /// True while answering a network Local API request so the UI keeps its layout steady instead of flashing.
     @Published private(set) var servingLocalAPI = false
+    private var reprimeTask: Task<Void, Never>?
     /// The last reply's measured decode speed (tokens a second), for the stats line's plain-words part; nil until a
     /// reply has been written since the model loaded.
     @Published private(set) var lastDecodeTokPerSec: Double?
@@ -671,6 +672,8 @@ final class ChatSession: ObservableObject {
 
     func reload() {
         guard phase != .generating, phase != .loading else { return }
+        reprimeTask?.cancel()
+        reprimeTask = nil
         let old = engine
         engine = nil
         phase = .idle
@@ -1037,6 +1040,8 @@ final class ChatSession: ObservableObject {
             onAssistantDone?()   // nothing to say: a spoken conversation listens on
             return true
         }
+        reprimeTask?.cancel()
+        reprimeTask = nil
         attachedImage = nil
         let effectivePrompt = text.isEmpty ? "Describe what is in this photo concisely." : text
         #if SENSORS_ENABLED
@@ -1853,6 +1858,8 @@ final class ChatSession: ObservableObject {
 
     func newChat() {
         guard phase == .ready, engine != nil else { return }
+        reprimeTask?.cancel()
+        reprimeTask = nil
         startFreshChat()
         newChatEngineReset()
     }
@@ -1920,40 +1927,52 @@ extension ChatSession {
     /// conversation is not the one on screen). The chat on screen stays as it is and is given back to the model, as with
     /// a long chat, with the next chat message. `onPiece` returns true to stop (the caller went away); Stop in the app
     /// also stops it. `done` runs on the engine queue.
-    func serveAPI(prompt: String, systemPrompt: String? = nil, maxTokens: Int, temperature: Float,
+    func serveAPI(prompt: String, systemPrompt: String? = nil, fallbackPrompt: String? = nil,
+                  maxTokens: Int, temperature: Float,
                   onPiece: @escaping (String) -> Bool,
                   done: @escaping (TurnStats, Bool) -> Void) -> APIRefusal? {
         guard let eng = engine, phase == .ready else { return phase == .generating ? .busy : .notReady }
+        reprimeTask?.cancel()
+        reprimeTask = nil
         servingLocalAPI = true
         phase = .generating
         let shownBefore = status
         status = "answering a local API request..."
         let flag = StopFlag()
         stopFlag = flag
-        EventLog.add("local API request, \(prompt.count) chars, max \(maxTokens) tok")
+        let useSystemPrompt = eng.supportsSystemPrompt
+        let effectivePrompt = useSystemPrompt ? prompt : (fallbackPrompt ?? prompt)
+        EventLog.add("local API request, \(effectivePrompt.count) chars, max \(maxTokens) tok")
         queue.async {
             var stats: TurnStats
             do {
-                Qwen4Engine.plainSystemPrompt = true   // no phone tools for a caller on the network
-                Qwen4Engine.apiSystemPrompt = systemPrompt
-                try eng.reset()
-                let primeStats = eng.prime()
-                Qwen4Engine.apiSystemPrompt = nil
-                Qwen4Engine.plainSystemPrompt = false
-                stats = eng.generate(prompt: prompt, maxTokens: maxTokens, temperature: temperature) { piece in
-                    onPiece(piece) || flag.isStopped
-                }
-                if primeStats.rc == 0 && primeStats.contextTokens > 0 {
-                    stats = TurnStats(
-                        rc: stats.rc, loadSeconds: stats.loadSeconds,
-                        prefillSeconds: primeStats.prefillSeconds + stats.prefillSeconds,
-                        decodeSeconds: stats.decodeSeconds,
-                        prefillTokPerSec: stats.prefillTokPerSec, decodeTokPerSec: stats.decodeTokPerSec,
-                        promptTokens: primeStats.contextTokens + stats.promptTokens,
-                        generatedTokens: stats.generatedTokens, contextTokens: stats.contextTokens,
-                        peakFootprintBytes: stats.peakFootprintBytes,
-                        currentFootprintBytes: stats.currentFootprintBytes, errorName: stats.errorName
-                    )
+                if useSystemPrompt {
+                    Qwen4Engine.plainSystemPrompt = true   // no phone tools for a caller on the network
+                    Qwen4Engine.apiSystemPrompt = systemPrompt
+                    try eng.reset()
+                    let primeStats = eng.prime()
+                    Qwen4Engine.apiSystemPrompt = nil
+                    Qwen4Engine.plainSystemPrompt = false
+                    stats = eng.generate(prompt: effectivePrompt, maxTokens: maxTokens, temperature: temperature) { piece in
+                        onPiece(piece) || flag.isStopped
+                    }
+                    if primeStats.rc == 0 && primeStats.contextTokens > 0 {
+                        stats = TurnStats(
+                            rc: stats.rc, loadSeconds: stats.loadSeconds,
+                            prefillSeconds: primeStats.prefillSeconds + stats.prefillSeconds,
+                            decodeSeconds: stats.decodeSeconds,
+                            prefillTokPerSec: stats.prefillTokPerSec, decodeTokPerSec: stats.decodeTokPerSec,
+                            promptTokens: primeStats.contextTokens + stats.promptTokens,
+                            generatedTokens: stats.generatedTokens, contextTokens: stats.contextTokens,
+                            peakFootprintBytes: stats.peakFootprintBytes,
+                            currentFootprintBytes: stats.currentFootprintBytes, errorName: stats.errorName
+                        )
+                    }
+                } else {
+                    try eng.reset()
+                    stats = eng.generate(prompt: effectivePrompt, maxTokens: maxTokens, temperature: temperature) { piece in
+                        onPiece(piece) || flag.isStopped
+                    }
                 }
             } catch {
                 Qwen4Engine.apiSystemPrompt = nil
@@ -1973,6 +1992,13 @@ extension ChatSession {
                 self.status = shownBefore
                 EventLog.add("local API reply, rc \(result.rc) \(result.errorName), \(result.generatedTokens) tok"
                     + String(format: " %.1f tok/s", result.decodeTokPerSec))
+                if resetOK && useSystemPrompt {
+                    self.reprimeTask = Task { @MainActor [weak self] in
+                        try? await Task.sleep(for: .seconds(60))
+                        guard !Task.isCancelled, let self, self.phase == .ready, let eng = self.engine else { return }
+                        self.queue.async { if (try? eng.reset()) != nil { self.primeNow(eng) } }
+                    }
+                }
             }
             done(result, endedCleanly)
         }
