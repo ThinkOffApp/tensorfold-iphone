@@ -266,6 +266,7 @@ final class ChatSession: ObservableObject {
     static let voiceTest = ProcessInfo.processInfo.environment["TF_VOICE_TEST"] != nil
     var onAssistantDone: (() -> Void)?
     var onLocalAPIReady: (() -> Void)?
+    var onLocalAPIStopped: (() -> Void)?
 
     init() {
         #if SENSORS_ENABLED
@@ -713,6 +714,7 @@ final class ChatSession: ObservableObject {
                 phase = .failed(family.missingModelHint)
             }
             status = "limit \(EngineMemory.formatGiB(EngineMemory.availableBytes())) available"
+            onLocalAPIReady?()
             return
         }
 
@@ -777,7 +779,6 @@ final class ChatSession: ObservableObject {
                     self.contextUsed = 0
                     self.phase = .ready
                     self.engineNote = stats.note
-                    self.onLocalAPIReady?()
                     self.status = String(
                         format: "loaded %@ in %.1f s%@ · peak %@",
                         dir.lastPathComponent,
@@ -785,6 +786,7 @@ final class ChatSession: ObservableObject {
                         family.isSmall ? "" : " · cache " + EngineMemory.formatMB(effectiveCache),
                         EngineMemory.formatGiB(stats.peakFootprintBytes)
                     ) + (stats.note.isEmpty ? "" : " · " + stats.note) + (installed == .sideLoaded ? " · copied in, not verified" : "")
+                    self.onLocalAPIReady?()
                     print("TF " + self.status)
                     if let free = ModelStore.freeBytes(at: dir) { print("TF storage free: \(free / 1_000_000) MB") }
                     if let q = self.autochatPrompt() {
@@ -800,6 +802,7 @@ final class ChatSession: ObservableObject {
                 DispatchQueue.main.async {
                     progressTimer?.invalidate()
                     self.phase = .failed(msg)
+                    self.onLocalAPIReady?()
                 }
             }
         }
@@ -1833,7 +1836,7 @@ final class ChatSession: ObservableObject {
             status = ""
             turnStartAnnounced = false
             EventLog.add("stop tapped while the app searched Gmail")
-            onLocalAPIReady?()
+            onLocalAPIStopped?()
             return true
         }
         guard let flag = stopFlag else { return false }
@@ -1844,6 +1847,7 @@ final class ChatSession: ObservableObject {
         }
         flag.isStopped = true
         EventLog.add(String(format: "stop tapped %.1f s after turn start", age))
+        onLocalAPIStopped?()
         return true
     }
 
