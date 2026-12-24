@@ -286,12 +286,6 @@ public extension TensorFoldEngine {
     }
 }
 
-/// Qwen4 fast mode: the always-loaded weights as 4-bit codes instead of 8-bit ones (1.2 GB instead of 2.3 GB), and
-/// the memory that frees given to the expert cache. Faster (iPhone 16 Pro Max, cool, 9 Dec 2026: a five-sentence
-/// story at 8.3 tok/s against 6.8) and less exact: fed the same 192 tokens on a Mac, it chose the same next token
-/// as the full-precision weights in 87% of the steps, where the normal mode's 8-bit weights do in 97%. On by default
-/// since 12 Dec 2026 (an older install is switched to it once); the user can turn it off, the choice is stored, and
-/// `-tf.qwen4.fastMode NO` at launch sets it for one run.
 /// Opt-in 16K context window for Qwen4 on 10+ GiB RAM devices (off by default so 8 GB phones and short-chat users keep
 /// the full expert cache). Uses ~305 MiB extra memory in Fast Mode (index keys + draft head cache).
 public enum ExtendedContext {
@@ -301,6 +295,12 @@ public enum ExtendedContext {
     public static var supportedOnThisDevice: Bool { ProcessInfo.processInfo.physicalMemory >= minPhysicalBytes }
 }
 
+/// Qwen4 fast mode: the always-loaded weights as 4-bit codes instead of 8-bit ones (1.2 GB instead of 2.3 GB), and
+/// the memory that frees given to the expert cache. Faster (iPhone 16 Pro Max, cool, 9 Dec 2026: a five-sentence
+/// story at 8.3 tok/s against 6.8) and less exact: fed the same 192 tokens on a Mac, it chose the same next token
+/// as the full-precision weights in 87% of the steps, where the normal mode's 8-bit weights do in 97%. On by default
+/// since 12 Dec 2026 (an older install is switched to it once); the user can turn it off, the choice is stored, and
+/// `-tf.qwen4.fastMode NO` at launch sets it for one run.
 public enum FastMode {
     public static let defaultsKey = "tf.qwen4.fastMode"
     private static let defaultOnceKey = "tf.qwen4.fastModeDefault1212"

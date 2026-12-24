@@ -537,7 +537,14 @@ final class ChatSession: ObservableObject {
         extendedContext = on
         EventLog.add("extended context (16K) \(on ? "on" : "off")")
         if phase == .ready || phase.isFailure {
-            markFreshStart(on ? "Switched to 16K context." : "Switched to 4K context.")
+            if on {
+                let actual = EngineMemory.contextTokens(for: selectedModel)
+                markFreshStart(actual >= 16_384
+                    ? "Switched to 16K context."
+                    : "Extended context (16K) is on, but free memory is below 5.6 GB so 4K context was kept.")
+            } else {
+                markFreshStart("Switched to 4K context.")
+            }
             reload()
         }
     }
@@ -739,7 +746,8 @@ final class ChatSession: ObservableObject {
         cacheMB = effectiveCache
         phase = .loading
         lastDecodeTokPerSec = nil
-        status = "loading \(family.shortName)\(family.isSmall ? "" : " · cache \(EngineMemory.formatMB(effectiveCache))") · ctx \(ctxTokens) · limit \(EngineMemory.formatGiB(EngineMemory.availableBytes()))"
+        let ctxNote = ctxTokens > Self.contextTokens ? " · ctx \(ctxTokens)" : ""
+        status = "loading \(family.shortName)\(family.isSmall ? "" : " · cache \(EngineMemory.formatMB(effectiveCache))")\(ctxNote) · limit \(EngineMemory.formatGiB(EngineMemory.availableBytes()))"
         print("TF before load [\(family.rawValue)]: \(status), footprint \(EngineMemory.formatGiB(EngineMemory.footprint().now)), thermal \(ProcessInfo.processInfo.thermalState.rawValue)")
 
         let manifest = ActiveManifests.manifest(family)
