@@ -265,6 +265,10 @@ final class ChatSession: ObservableObject {
     var releaseVoice: ((@escaping @MainActor () -> Void) -> Void)?
     static let voiceTest = ProcessInfo.processInfo.environment["TF_VOICE_TEST"] != nil
     var onAssistantDone: (() -> Void)?
+    /// Called when a running turn or app-side search is cancelled before producing an answer.
+    var onTurnCancelled: (() -> Void)?
+    var onLocalAPIReady: (() -> Void)?
+    var onLocalAPIStopped: (() -> Void)?
 
     init() {
         #if SENSORS_ENABLED
@@ -712,6 +716,7 @@ final class ChatSession: ObservableObject {
                 phase = .failed(family.missingModelHint)
             }
             status = "limit \(EngineMemory.formatGiB(EngineMemory.availableBytes())) available"
+            onLocalAPIReady?()
             return
         }
 
@@ -783,6 +788,7 @@ final class ChatSession: ObservableObject {
                         family.isSmall ? "" : " · cache " + EngineMemory.formatMB(effectiveCache),
                         EngineMemory.formatGiB(stats.peakFootprintBytes)
                     ) + (stats.note.isEmpty ? "" : " · " + stats.note) + (installed == .sideLoaded ? " · copied in, not verified" : "")
+                    self.onLocalAPIReady?()
                     print("TF " + self.status)
                     if let free = ModelStore.freeBytes(at: dir) { print("TF storage free: \(free / 1_000_000) MB") }
                     if let q = self.autochatPrompt() {
@@ -798,6 +804,7 @@ final class ChatSession: ObservableObject {
                 DispatchQueue.main.async {
                     progressTimer?.invalidate()
                     self.phase = .failed(msg)
+                    self.onLocalAPIReady?()
                 }
             }
         }
@@ -1331,6 +1338,7 @@ final class ChatSession: ObservableObject {
                 self.stopFlag = nil
                 self.phase = .ready
                 self.messages.append(ChatMessage(role: .note, text: "⚠️ \(error.localizedDescription)"))
+                self.onLocalAPIReady?()
                 return
             }
         }
@@ -1764,6 +1772,7 @@ final class ChatSession: ObservableObject {
                     self.reload()
                     return
                 }
+                self.onLocalAPIReady?()
                 if isAutochat {
                     print("TF reply: " + (index < self.messages.count ? self.messages[index].text : ""))
                     print("TF rc \(stats.rc)\(stats.rc != 0 ? " " + stats.errorName : "") " + self.status + " · thermal \(ProcessInfo.processInfo.thermalState.rawValue)")
@@ -1829,6 +1838,8 @@ final class ChatSession: ObservableObject {
             status = ""
             turnStartAnnounced = false
             EventLog.add("stop tapped while the app searched Gmail")
+            onTurnCancelled?()
+            onLocalAPIStopped?()
             return true
         }
         guard let flag = stopFlag else { return false }
@@ -1839,6 +1850,7 @@ final class ChatSession: ObservableObject {
         }
         flag.isStopped = true
         EventLog.add(String(format: "stop tapped %.1f s after turn start", age))
+        onLocalAPIStopped?()
         return true
     }
 
@@ -1952,8 +1964,9 @@ extension ChatSession {
                 self.status = shownBefore
                 EventLog.add("local API reply, rc \(result.rc) \(result.errorName), \(result.generatedTokens) tok"
                     + String(format: " %.1f tok/s", result.decodeTokPerSec))
+                done(result)
+                self.onLocalAPIReady?()
             }
-            done(result)
         }
         return nil
     }
