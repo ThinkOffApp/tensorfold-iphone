@@ -300,6 +300,7 @@ final class VoiceChat: NSObject, ObservableObject {
         self.chat = chat
         chat.onAssistantPiece = { [weak self] piece in self?.answerPiece(piece) }
         chat.onAssistantDone = { [weak self] in self?.answerFinished() }
+        chat.onTurnCancelled = { [weak self] in self?.turnCancelled() }
         chat.onTurnStart = { [weak self] in self?.turnStarted() }
         // The calendar editor, Messages or a Send card was up when the answer ended: listening waited for it to close.
         chat.agentRunner.onAllClosed = { [weak self] in self?.listenAgainIfHandsFree() }
@@ -319,7 +320,15 @@ final class VoiceChat: NSObject, ObservableObject {
         }
         // After the chat model, which fits its own cache to the memory that is free when it loads.
         phaseWatch = chat.$phase.sink { [weak self] phase in
-            if phase == .ready { DispatchQueue.main.async { self?.caramel.load() } }
+            if phase == .ready {
+                DispatchQueue.main.async { self?.caramel.load() }
+            } else if phase != .generating {
+                DispatchQueue.main.async {
+                    guard let self else { return }
+                    self.handsFree = false
+                    if self.mode == .speaking { self.stopSpeaking() }
+                }
+            }
         }
     }
 
@@ -367,9 +376,13 @@ final class VoiceChat: NSObject, ObservableObject {
     // MARK: Listening
 
     private func startListening(auto: Bool = false) async {
-        guard !starting, !faceToFaceHolds, mode == .idle, chat?.phase == .ready else { return }
+        guard !starting else { return }
         starting = true
-        defer { starting = false }
+        defer {
+            starting = false
+            if mode != .listening { handsFree = false }
+        }
+        guard !faceToFaceHolds, mode == .idle, chat?.phase == .ready else { return }
 
         guard let recognizer = SpeechCapture.onDeviceRecognizer() else {
             let language = Locale.current.localizedString(forIdentifier: Locale.current.identifier) ?? Locale.current.identifier
@@ -517,8 +530,9 @@ final class VoiceChat: NSObject, ObservableObject {
         // Nothing sent (silence, an empty tap, an interruption): the hands-free conversation ends here.
         guard send, !prompt.isEmpty, let chat, chat.phase == .ready else { handsFree = false; return }
         sentByVoice = true
-        chat.send(prompt)   // turnStarted() runs inside when the turn really starts
+        let accepted = chat.send(prompt)   // turnStarted() runs inside when the turn really starts
         sentByVoice = false
+        if !accepted { handsFree = false }
     }
 
     /// After a spoken yes or no: what came of it is usually said aloud (and listening follows that); if nothing is
@@ -594,6 +608,13 @@ final class VoiceChat: NSObject, ObservableObject {
         voiceTurn = false
         answerDone = true
         finishSpeakingIfDrained()
+    }
+
+    private func turnCancelled() {
+        handsFree = false
+        voiceTurn = false
+        answerDone = true
+        if mode == .speaking || !pending.isEmpty || synthesizer.isSpeaking { stopSpeaking() }
     }
 
     private func speak(_ sentence: String) {

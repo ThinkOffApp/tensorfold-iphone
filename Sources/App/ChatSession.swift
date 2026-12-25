@@ -265,6 +265,8 @@ final class ChatSession: ObservableObject {
     var releaseVoice: ((@escaping @MainActor () -> Void) -> Void)?
     static let voiceTest = ProcessInfo.processInfo.environment["TF_VOICE_TEST"] != nil
     var onAssistantDone: (() -> Void)?
+    /// Called when a running turn or app-side search is cancelled before producing an answer.
+    var onTurnCancelled: (() -> Void)?
     var onLocalAPIReady: (() -> Void)?
     var onLocalAPIStopped: (() -> Void)?
 
@@ -1836,6 +1838,7 @@ final class ChatSession: ObservableObject {
             status = ""
             turnStartAnnounced = false
             EventLog.add("stop tapped while the app searched Gmail")
+            onTurnCancelled?()
             onLocalAPIStopped?()
             return true
         }
