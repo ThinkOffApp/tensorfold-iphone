@@ -230,6 +230,8 @@ final class ChatSession: ObservableObject {
     /// turn, a room reply or a typed question, newest `RoomPrompt.pendingCap` only.
     private(set) var pendingRoomLines: [String] = []
     @Published var status = ""
+    /// True while answering a network Local API request so the UI keeps its layout steady instead of flashing.
+    @Published private(set) var servingLocalAPI = false
     /// The last reply's measured decode speed (tokens a second), for the stats line's plain-words part; nil until a
     /// reply has been written since the model loaded.
     @Published private(set) var lastDecodeTokPerSec: Double?
@@ -1920,8 +1922,9 @@ extension ChatSession {
     /// also stops it. `done` runs on the engine queue.
     func serveAPI(prompt: String, maxTokens: Int, temperature: Float,
                   onPiece: @escaping (String) -> Bool,
-                  done: @escaping (TurnStats) -> Void) -> APIRefusal? {
+                  done: @escaping (TurnStats, Bool) -> Void) -> APIRefusal? {
         guard let eng = engine, phase == .ready else { return phase == .generating ? .busy : .notReady }
+        servingLocalAPI = true
         phase = .generating
         let shownBefore = status
         status = "answering a local API request..."
@@ -1944,16 +1947,18 @@ extension ChatSession {
             let resetOK = (try? eng.reset()) != nil
             if resetOK { self.primeNow(eng) }
             let result = stats
+            let endedCleanly = (result.rc == 0 && !flag.isStopped)
             DispatchQueue.main.async {
                 if !self.messages.isEmpty { self.pendingRecap = ChatArchive.recap(self.archivedMessages, maxTokens: 900) }
                 self.contextUsed = 0
                 self.stopFlag = nil
+                self.servingLocalAPI = false
                 self.phase = resetOK ? .ready : .failed("The engine did not restart after a local API request.")
                 self.status = shownBefore
                 EventLog.add("local API reply, rc \(result.rc) \(result.errorName), \(result.generatedTokens) tok"
                     + String(format: " %.1f tok/s", result.decodeTokPerSec))
             }
-            done(result)
+            done(result, endedCleanly)
         }
         return nil
     }
