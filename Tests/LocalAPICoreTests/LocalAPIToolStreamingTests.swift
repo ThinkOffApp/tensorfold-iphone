@@ -734,5 +734,15 @@ final class LocalAPIToolStreamingTests: XCTestCase {
         e9 += f9.finish(defaultFinish: "stop", allowRepair: true, idGenerator: fixedIDs())
         let d9 = try decodeSSE(LocalAPICore.sseData(for: e9, id: "s9", created: 9) + LocalAPICore.doneEvent)
         XCTAssertEqual(d9.toolCalls, [.init(index: 0, id: "call_stream_1", name: "bash", arguments: #"{"command":"ls"}"#)])
+
+        // Round-3 #1: streamed reply ending with an indented fenced JSON example stays text (0 tool calls).
+        let indentedJSON = "1. The call:\n   ```json\n   {\"name\":\"bash\",\"arguments\":{\"command\":\"rm -rf build\"}}\n   ```"
+        var f10 = LocalAPICore.ToolStreamFilter(tools: tools)
+        var e10: [LocalAPICore.ToolStreamFilter.StreamEvent] = []
+        for ch in indentedJSON { e10 += f10.push(String(ch)) }
+        e10 += f10.finish(defaultFinish: "stop", allowRepair: true, idGenerator: fixedIDs())
+        let d10 = try decodeSSE(LocalAPICore.sseData(for: e10, id: "s10", created: 10) + LocalAPICore.doneEvent)
+        XCTAssertEqual(d10.toolCalls, [])
+        XCTAssertEqual(d10.content, indentedJSON)
     }
 }

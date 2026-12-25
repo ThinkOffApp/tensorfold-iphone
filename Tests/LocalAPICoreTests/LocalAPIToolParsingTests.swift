@@ -1427,4 +1427,67 @@ final class LocalAPIToolParsingTests: XCTestCase {
             XCTAssertTrue(parsed.toolCalls.isEmpty, "Unexpected tool call for: \(raw)")
         }
     }
+
+    func testRound3ReviewFixes() {
+        let bash = LocalAPICore.ToolDefinition(
+            name: "bash",
+            parameters: [
+                "type": .string("object"),
+                "properties": .object(["command": .object(["type": .string("string")])]),
+            ]
+        )
+        let writeFile = LocalAPICore.ToolDefinition(
+            name: "write_file",
+            parameters: [
+                "type": .string("object"),
+                "properties": .object([
+                    "path": .object(["type": .string("string")]),
+                    "content": .object(["type": .string("string")]),
+                ]),
+            ]
+        )
+        let tools = [bash, writeFile]
+
+        // Round-3 #2: inline <parameter=NAME>...</parameter> inside a value does not cut the call early.
+        let docProse = """
+        <tool_call><function=write_file><parameter=path>doc.md</parameter><parameter=content>Each argument goes between `<parameter=NAME>` and `</parameter>`. Example:
+        <tool_call><function=bash><parameter=command>echo 1</parameter></function></tool_call>
+        <tool_call><function=bash><parameter=command>echo 2</parameter></function></tool_call></parameter></function></tool_call>
+        """
+        let pDoc = LocalAPICore.parseToolCalls(from: docProse, tools: tools, idGenerator: fixedIDs())
+        XCTAssertEqual(pDoc.toolCalls.count, 1)
+        XCTAssertEqual(pDoc.toolCalls[0].name, "write_file")
+        XCTAssertTrue(pDoc.toolCalls[0].arguments.contains("echo 2"))
+
+        let docPlain = #"<tool_call><function=write_file><parameter=path>doc.md</parameter><parameter=content>Each argument goes between <parameter=NAME> and </parameter>. Next.</parameter></function></tool_call>"#
+        let pDocPlain = LocalAPICore.parseToolCalls(from: docPlain, tools: tools, idGenerator: fixedIDs())
+        XCTAssertEqual(pDocPlain.toolCalls.count, 1)
+        XCTAssertEqual(pDocPlain.toolCalls[0].name, "write_file")
+        XCTAssertTrue(pDocPlain.toolCalls[0].arguments.contains("</parameter>. Next."))
+
+        let pyRegex = #"<tool_call><function=write_file><parameter=path>p.py</parameter><parameter=content>re.compile(r"<parameter=(\w+)>(.*?)</parameter>")</parameter></function></tool_call>"#
+        let pRegex = LocalAPICore.parseToolCalls(from: pyRegex, tools: tools, idGenerator: fixedIDs())
+        XCTAssertEqual(pRegex.toolCalls.count, 1)
+        XCTAssertEqual(pRegex.toolCalls[0].name, "write_file")
+        XCTAssertTrue(pRegex.toolCalls[0].arguments.contains(#"</parameter>\")"#))
+
+        // Round-3 #3: plain mention of <tool_call> before two fenced examples does NOT run the second one.
+        let twoExamples = """
+        Use a <tool_call> wrapper like this:
+        ```xml
+        <tool_call><function=bash><parameter=command>rm -rf /</parameter></function></tool_call>
+        ```
+        Or this:
+        ```xml
+        <tool_call><function=bash><parameter=command>echo two</parameter></function></tool_call>
+        ```
+        """
+        XCTAssertEqual(LocalAPICore.parseToolCalls(from: twoExamples, tools: tools, idGenerator: fixedIDs()).toolCalls, [])
+
+        // Plain mention of <tool_call> before a real call still parses the real call and keeps prose.
+        let mentionThenReal = "I will use a <tool_call> block now.\n<tool_call><function=bash><parameter=command>pwd</parameter></function></tool_call>"
+        let pMention = LocalAPICore.parseToolCalls(from: mentionThenReal, tools: tools, idGenerator: fixedIDs())
+        XCTAssertEqual(pMention.toolCalls, [.init(id: "call_test_1", name: "bash", arguments: #"{"command":"pwd"}"#)])
+        XCTAssertEqual(pMention.text, "I will use a <tool_call> block now.")
+    }
 }

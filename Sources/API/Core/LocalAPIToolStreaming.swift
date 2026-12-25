@@ -32,6 +32,7 @@ extension LocalAPICore {
         private var pendingThinkOpen = ""
         private var pendingCodeOpen = ""
         private var hasNonWhitespaceContent = false
+        private var emittedAnyText = false
         private var prevChar: Character?
         public private(set) var shouldStopGeneration = false
 
@@ -101,6 +102,7 @@ extension LocalAPICore {
                 tools: tools,
                 toolChoice: toolChoice,
                 allowRepair: allowRepair,
+                allowWholeReplyFallback: !emittedAnyText,
                 idGenerator: idGenerator
             )
             var events: [StreamEvent] = []
@@ -123,6 +125,7 @@ extension LocalAPICore {
 
         private mutating func emitContent(_ text: String, into events: inout [StreamEvent]) {
             guard !text.isEmpty else { return }
+            emittedAnyText = true
             if !hasNonWhitespaceContent, text.contains(where: { !$0.isWhitespace }) {
                 hasNonWhitespaceContent = true
             }
@@ -395,7 +398,10 @@ extension LocalAPICore {
             if atLineStart {
                 let afterPrefix = LocalAPICore.skipFencePrefix(in: text, from: lineStartIdx)
                 let lineTail = text[afterPrefix...]
-                if !lineTail.isEmpty, lineTail.allSatisfy({ $0 == "`" || $0 == "~" }), lineTail.count < 3 {
+                if lineTail.isEmpty {
+                    // Hold back a line containing only indentation or list/quote markers so a following fence stays line-aligned.
+                    hold = max(hold, text.distance(from: lineStartIdx, to: text.endIndex))
+                } else if lineTail.allSatisfy({ $0 == "`" || $0 == "~" }), lineTail.count < 3 {
                     hold = max(hold, text.distance(from: lineStartIdx, to: text.endIndex))
                 }
             }

@@ -23,6 +23,7 @@ extension LocalAPICore {
         tools: [ToolDefinition],
         toolChoice: ToolChoice = .auto,
         allowRepair: Bool = true,
+        allowWholeReplyFallback: Bool = true,
         idGenerator: () -> String = LocalAPICore.newToolCallID
     ) -> ParsedReply {
         guard !tools.isEmpty, toolChoice != .none else {
@@ -191,14 +192,44 @@ extension LocalAPICore {
                     index = next
                     continue
                 }
-                // Rejected or cut <tool_call> block: never re-scan anything behind a cut opening.
-                if allowRepair, let fallbackEnd = ["</tool_calls>", "</tool_call>", "</tool>"]
-                    .compactMap({ reply.range(of: $0, range: afterOpen..<reply.endIndex)?.upperBound })
-                    .min() {
+                // Rejected or cut <tool_call> block: treat plain prose mentions as text, and never
+                // skip across a markdown fence or another <tool_call> opener when recovering.
+                let openEnd = reply.index(index, offsetBy: openLen)
+                let looksLikeCallBody: Bool = {
+                    if isXMLCandidate { return true }
+                    guard afterOpen < reply.endIndex else { return false }
+                    let ch = reply[afterOpen]
+                    if ch == "{" || ch == "[" || ch == "*" || ch == "_" || ch == "/" || ch == "<" { return true }
+                    let rem = reply[afterOpen...]
+                    return rem.hasPrefix("<tool ") || rem.hasPrefix("<function=")
+                        || rem.hasPrefix("function=") || rem.hasPrefix("functions.")
+                }()
+                if !looksLikeCallBody {
                     justClosedToolCall = false
-                    prose.append(contentsOf: reply[index..<fallbackEnd])
-                    prevChar = reply[reply.index(before: fallbackEnd)]
-                    index = fallbackEnd
+                    prose.append(contentsOf: reply[index..<openEnd])
+                    prevChar = reply[reply.index(before: openEnd)]
+                    index = openEnd
+                    continue
+                }
+                if allowRepair {
+                    if let fallbackEnd = ["</tool_calls>", "</tool_call>", "</tool>"]
+                        .compactMap({ reply.range(of: $0, range: afterOpen..<reply.endIndex)?.upperBound })
+                        .min() {
+                        let span = reply[afterOpen..<fallbackEnd]
+                        let crossesBoundary = span.contains("```") || span.contains("~~~")
+                            || span.contains("<tool_call>") || span.contains("<tool_calls>")
+                        if !crossesBoundary {
+                            justClosedToolCall = false
+                            prose.append(contentsOf: reply[index..<fallbackEnd])
+                            prevChar = reply[reply.index(before: fallbackEnd)]
+                            index = fallbackEnd
+                            continue
+                        }
+                    }
+                    justClosedToolCall = false
+                    prose.append(contentsOf: reply[index..<openEnd])
+                    prevChar = reply[reply.index(before: openEnd)]
+                    index = openEnd
                     continue
                 }
                 if !calls.isEmpty { break }
@@ -241,7 +272,7 @@ extension LocalAPICore {
         }
 
         // 6. Whole-reply bare-backtick XML unwrap, bare JSON, or fenced JSON fallback.
-        if calls.isEmpty {
+        if calls.isEmpty && allowWholeReplyFallback {
             let trimmed = reply.trimmingCharacters(in: .whitespacesAndNewlines)
             if trimmed.hasPrefix("```\n") {
                 let afterOpen = trimmed.index(trimmed.startIndex, offsetBy: 4)
@@ -479,14 +510,20 @@ extension LocalAPICore {
                     if funcDepth > 0 || toolDepth > 0 { paramDepth += 1 }
                     cur = text.index(cur, offsetBy: parameterOpen.count)
                 } else if rem.hasPrefix(parameterClose) {
-                    paramDepth -= 1
-                    if paramDepth == 0 {
-                        parameters.append((name: paramName, value: text[valueStart..<cur]))
-                        index = text.index(cur, offsetBy: parameterClose.count)
-                        closedParam = true
-                        break
+                    let closeEnd = text.index(cur, offsetBy: parameterClose.count)
+                    if paramDepth > 1 {
+                        paramDepth -= 1
+                        cur = closeEnd
+                    } else {
+                        let afterClose = skipWhitespace(in: text, from: closeEnd)
+                        if afterClose == text.endIndex || text[afterClose] == "<" {
+                            parameters.append((name: paramName, value: text[valueStart..<cur]))
+                            index = closeEnd
+                            closedParam = true
+                            break
+                        }
+                        cur = closeEnd
                     }
-                    cur = text.index(cur, offsetBy: parameterClose.count)
                 } else if rem.hasPrefix("</tool_calls>") || rem.hasPrefix("</tool_call>") || rem.hasPrefix("</tool>") {
                     let tagLen = rem.hasPrefix("</tool_calls>") ? 13 : (rem.hasPrefix("</tool_call>") ? 12 : 7)
                     if toolDepth > 0 && tagLen >= 12 {
