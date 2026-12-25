@@ -1,0 +1,738 @@
+import XCTest
+@testable import LocalAPICore
+
+final class LocalAPIToolStreamingTests: XCTestCase {
+    // Minimal client-side mirror of LLMChatKit's SSEByteAccumulator + ToolCallAccumulator.
+    private struct TestSSEByteAccumulator {
+        private var byteBuffer: [UInt8] = []
+        private var sseBuffer = ""
+
+        mutating func append(_ byte: UInt8) -> String? {
+            guard byte == UInt8(ascii: "\n") else {
+                byteBuffer.append(byte)
+                return nil
+            }
+            let line = String(bytes: byteBuffer, encoding: .utf8) ?? ""
+            byteBuffer.removeAll(keepingCapacity: true)
+            if line.isEmpty {
+                guard !sseBuffer.isEmpty else { return nil }
+                let payload = sseBuffer
+                sseBuffer = ""
+                return payload
+            }
+            if line.hasPrefix(":") { return nil }
+            if line.hasPrefix("data: ") {
+                let payload = String(line.dropFirst(6))
+                sseBuffer = sseBuffer.isEmpty ? payload : sseBuffer + "\n" + payload
+            }
+            return nil
+        }
+    }
+
+    private struct TestToolCallAccumulator {
+        struct Accumulated: Equatable {
+            let index: Int
+            let id: String
+            let name: String
+            let arguments: String
+        }
+        private var partials: [Int: (id: String, name: String, arguments: String)] = [:]
+
+        mutating func update(from delta: [String: Any]) {
+            guard let index = delta["index"] as? Int else {
+                XCTFail("LLMChatKit requires non-optional Int index in delta.tool_calls")
+                return
+            }
+            let fn = delta["function"] as? [String: Any]
+            let id = delta["id"] as? String
+            let name = fn?["name"] as? String
+            let args = fn?["arguments"] as? String ?? ""
+            if var existing = partials[index] {
+                existing.arguments += args
+                if let name, !name.isEmpty, existing.name.isEmpty { existing.name = name }
+                if let id, !id.isEmpty, existing.id.isEmpty { existing.id = id }
+                partials[index] = existing
+            } else {
+                partials[index] = (id: id ?? "", name: name ?? "", arguments: args)
+            }
+        }
+
+        func finalize() -> [Accumulated] {
+            partials.sorted { $0.key < $1.key }.map { .init(index: $0.key, id: $0.value.id, name: $0.value.name, arguments: $0.value.arguments) }
+        }
+    }
+
+    private struct DecodedStream {
+        var content = ""
+        var toolCalls: [TestToolCallAccumulator.Accumulated] = []
+        var finishReason: String?
+        var sawDone = false
+        var sawRole = false
+    }
+
+    private func decodeSSE(_ raw: Data) throws -> DecodedStream {
+        var acc = TestSSEByteAccumulator()
+        var toolAcc = TestToolCallAccumulator()
+        var out = DecodedStream()
+
+        for byte in raw {
+            guard let payload = acc.append(byte) else { continue }
+            if payload == "[DONE]" {
+                out.sawDone = true
+                break
+            }
+            let obj = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(payload.utf8)) as? [String: Any])
+            let choices = try XCTUnwrap(obj["choices"] as? [[String: Any]])
+            let choice = choices[0]
+            let delta = try XCTUnwrap(choice["delta"] as? [String: Any])
+
+            if (delta["role"] as? String) == "assistant" { out.sawRole = true }
+            if let text = delta["content"] as? String { out.content += text }
+            if let tcs = delta["tool_calls"] as? [[String: Any]] {
+                for tc in tcs { toolAcc.update(from: tc) }
+            }
+            if let fr = choice["finish_reason"] as? String {
+                // Mirror LLMChatKit's quirk: immediately finalize and stop on tool_calls.
+                out.finishReason = fr
+                if fr == "tool_calls" {
+                    XCTAssertNil(delta["tool_calls"], "Must not combine tool_calls and finish_reason=tool_calls in one chunk for LLMChatKit")
+                    out.toolCalls = toolAcc.finalize()
+                }
+            }
+        }
+        if out.toolCalls.isEmpty { out.toolCalls = toolAcc.finalize() }
+        return out
+    }
+
+    private func fixedIDs() -> () -> String {
+        var n = 0
+        return { n += 1; return "call_stream_\(n)" }
+    }
+
+    private func manageChestTool() throws -> LocalAPICore.ToolDefinition {
+        let json = #"""
+        {
+          "messages": [{"role": "user", "content": "hi"}],
+          "tools": [{
+            "type": "function",
+            "function": {
+              "name": "manage_chest",
+              "parameters": {
+                "type": "object",
+                "properties": {
+                  "x": {"type": "integer"},
+                  "dry_run": {"type": "boolean"},
+                  "items": {
+                    "type": "array",
+                    "items": {
+                      "type": "object",
+                      "properties": {
+                        "item": {"type": "string"},
+                        "count": {"type": "integer"}
+                      }
+                    }
+                  },
+                  "options": {
+                    "type": "object",
+                    "properties": {"slot": {"type": "integer"}, "force": {"type": "boolean"}}
+                  },
+                  "label": {"type": "string"}
+                }
+              }
+            }
+          }]
+        }
+        """#
+        return try LocalAPICore.chatRequest(Data(json.utf8)).get().tools[0]
+    }
+
+    func testToolCallChunkAndRoleChunkShape() throws {
+        let role = LocalAPICore.roleChunk(id: "c1", created: 10)
+        let roleDelta = ((role["choices"] as! [[String: Any]])[0]["delta"] as! [String: Any])
+        XCTAssertEqual(roleDelta["role"] as? String, "assistant")
+        XCTAssertTrue(((role["choices"] as! [[String: Any]])[0]["finish_reason"]) is NSNull)
+
+        let header = LocalAPICore.toolCallChunk(id: "c1", created: 10, index: 0, callID: "call_1", name: "go_to", arguments: "")
+        let choice = (header["choices"] as! [[String: Any]])[0]
+        XCTAssertTrue(choice["finish_reason"] is NSNull)
+        let tc = ((choice["delta"] as! [String: Any])["tool_calls"] as! [[String: Any]])[0]
+        XCTAssertEqual(tc["index"] as? Int, 0)
+        XCTAssertEqual(tc["id"] as? String, "call_1")
+        XCTAssertEqual(tc["type"] as? String, "function")
+        XCTAssertEqual((tc["function"] as? [String: Any])?["name"] as? String, "go_to")
+        XCTAssertEqual((tc["function"] as? [String: Any])?["arguments"] as? String, "")
+
+        let cont = LocalAPICore.toolCallChunk(id: "c1", created: 10, index: 0, callID: nil, name: nil, arguments: "{\"x\":10}")
+        let contTC = (((cont["choices"] as! [[String: Any]])[0]["delta"] as! [String: Any])["tool_calls"] as! [[String: Any]])[0]
+        XCTAssertEqual(contTC["index"] as? Int, 0)
+        XCTAssertNil(contTC["id"])
+        XCTAssertNil(contTC["type"])
+        XCTAssertNil((contTC["function"] as? [String: Any])?["name"])
+        XCTAssertEqual((contTC["function"] as? [String: Any])?["arguments"] as? String, "{\"x\":10}")
+    }
+
+    func testStreamingSplitAcrossTagBoundariesRoundTripsThroughLLMChatKitMirror() throws {
+        let tool = try manageChestTool()
+        let pieces = [
+            "Sure! ", "<to", "ol_ca", "ll>\n<fun", "ction=manage_chest>\n",
+            "<parameter=x>10</parameter>\n",
+            "<parameter=dry_run>true</parameter>\n",
+            "<parameter=items>[{\"item\":\"cobblestone\",\"count\":\"16\"}]</parameter>\n",
+            "<parameter=options>{\"slot\":\"2\",\"force\":\"false\"}</parameter>\n",
+            "<parameter=label>123</parameter>\n",
+            "</function>\n</tool_call>",
+        ]
+        var filter = LocalAPICore.ToolStreamFilter(tools: [tool])
+        var events: [LocalAPICore.ToolStreamFilter.StreamEvent] = []
+        for piece in pieces { events += filter.push(piece) }
+        events += filter.finish(defaultFinish: "stop", idGenerator: fixedIDs())
+
+        var raw = LocalAPICore.event(LocalAPICore.roleChunk(id: "chatcmpl-1", created: 1))
+        raw += LocalAPICore.sseData(for: events, id: "chatcmpl-1", created: 1)
+        raw += LocalAPICore.doneEvent
+
+        let decoded = try decodeSSE(raw)
+        XCTAssertTrue(decoded.sawRole)
+        XCTAssertTrue(decoded.sawDone)
+        XCTAssertEqual(decoded.content, "Sure! ")
+        XCTAssertFalse(decoded.content.contains("<tool_call>"))
+        XCTAssertFalse(decoded.content.contains("<function="))
+        XCTAssertFalse(decoded.content.contains("<parameter="))
+        XCTAssertEqual(decoded.finishReason, "tool_calls")
+        XCTAssertEqual(decoded.toolCalls.count, 1)
+        XCTAssertEqual(decoded.toolCalls[0].index, 0)
+        XCTAssertEqual(decoded.toolCalls[0].id, "call_stream_1")
+        XCTAssertEqual(decoded.toolCalls[0].name, "manage_chest")
+
+        let argsObj = try JSONSerialization.jsonObject(with: Data(decoded.toolCalls[0].arguments.utf8))
+        guard case .object(let d)? = LocalAPICore.JSONValue(any: argsObj) else { return XCTFail() }
+        XCTAssertEqual(d["x"], .int(10))
+        XCTAssertEqual(d["dry_run"], .bool(true))
+        XCTAssertEqual(d["items"], .array([.object(["item": .string("cobblestone"), "count": .int(16)])]))
+        XCTAssertEqual(d["options"], .object(["slot": .int(2), "force": .bool(false)]))
+        XCTAssertEqual(d["label"], .string("123"))
+    }
+
+    func testCharacterByCharacterStreamingMultiCallZeroXMLLeak() throws {
+        let tools = [
+            LocalAPICore.ToolDefinition(
+                name: "go_to",
+                parameters: [
+                    "type": .string("object"),
+                    "properties": .object(["x": .object(["type": .string("integer")])]),
+                ]
+            ),
+            LocalAPICore.ToolDefinition(name: "look_around"),
+        ]
+        let reply = "On it.\n<tool_call>\n<function=go_to>\n<parameter=x>5</parameter>\n</function>\n</tool_call>\n<tool_call>\n<function=look_around>\n</function>\n</tool_call>"
+        var filter = LocalAPICore.ToolStreamFilter(tools: tools)
+        var events: [LocalAPICore.ToolStreamFilter.StreamEvent] = []
+        for ch in reply { events += filter.push(String(ch)) }
+        events += filter.finish(defaultFinish: "stop", idGenerator: fixedIDs())
+
+        let raw = LocalAPICore.sseData(for: events, id: "c2", created: 2) + LocalAPICore.doneEvent
+        let decoded = try decodeSSE(raw)
+        XCTAssertEqual(decoded.content.trimmingCharacters(in: .whitespacesAndNewlines), "On it.")
+        XCTAssertFalse(decoded.content.contains("<"))
+        XCTAssertEqual(decoded.finishReason, "tool_calls")
+        XCTAssertEqual(decoded.toolCalls, [
+            .init(index: 0, id: "call_stream_1", name: "go_to", arguments: #"{"x":5}"#),
+            .init(index: 1, id: "call_stream_2", name: "look_around", arguments: "{}"),
+        ])
+    }
+
+    func testPlainTextStreamingAndToolChoiceNone() throws {
+        // Inactive (no tools): zero buffering, immediate passthrough.
+        var inactive = LocalAPICore.ToolStreamFilter(tools: [])
+        XCTAssertEqual(inactive.push("<tool_"), [.content("<tool_")])
+        XCTAssertEqual(inactive.push("call>"), [.content("call>")])
+        XCTAssertEqual(inactive.finish(defaultFinish: "length"), [.finish("length")])
+
+        // tool_choice == .none: passes <tool_call> verbatim without buffering.
+        let tools = [LocalAPICore.ToolDefinition(name: "ping")]
+        var noneFilter = LocalAPICore.ToolStreamFilter(tools: tools, toolChoice: .none)
+        let tcText = "<tool_call><function=ping></function></tool_call>"
+        XCTAssertEqual(noneFilter.push(tcText), [.content(tcText)])
+        XCTAssertEqual(noneFilter.finish(defaultFinish: "stop"), [.finish("stop")])
+
+        // Active with plain prose only: streams content and finishes "stop".
+        var active = LocalAPICore.ToolStreamFilter(tools: tools)
+        var events = active.push("Hello ") + active.push("world!") + active.finish(defaultFinish: "stop")
+        let decoded = try decodeSSE(LocalAPICore.sseData(for: events, id: "c3", created: 3) + LocalAPICore.doneEvent)
+        XCTAssertEqual(decoded.content, "Hello world!")
+        XCTAssertEqual(decoded.finishReason, "stop")
+        XCTAssertTrue(decoded.toolCalls.isEmpty)
+        events.removeAll()
+    }
+
+    func testCodeFenceInlineCodeAndThinkSpans() throws {
+        let tools = [LocalAPICore.ToolDefinition(name: "ping")]
+
+        // Fenced code block streams through as content.
+        let fenced = "Example:\n```xml\n<tool_call><function=ping></function></tool_call>\n```\nDone."
+        var f1 = LocalAPICore.ToolStreamFilter(tools: tools)
+        var e1: [LocalAPICore.ToolStreamFilter.StreamEvent] = []
+        for ch in fenced { e1 += f1.push(String(ch)) }
+        e1 += f1.finish(defaultFinish: "stop", idGenerator: fixedIDs())
+        let d1 = try decodeSSE(LocalAPICore.sseData(for: e1, id: "c4", created: 4) + LocalAPICore.doneEvent)
+        XCTAssertEqual(d1.content, fenced)
+        XCTAssertEqual(d1.finishReason, "stop")
+        XCTAssertTrue(d1.toolCalls.isEmpty)
+
+        // Inline code span streams through as content.
+        let inline = "Run `<function=ping></function>` to test."
+        var f2 = LocalAPICore.ToolStreamFilter(tools: tools)
+        var e2: [LocalAPICore.ToolStreamFilter.StreamEvent] = []
+        for ch in inline { e2 += f2.push(String(ch)) }
+        e2 += f2.finish(defaultFinish: "stop", idGenerator: fixedIDs())
+        let d2 = try decodeSSE(LocalAPICore.sseData(for: e2, id: "c5", created: 5) + LocalAPICore.doneEvent)
+        XCTAssertEqual(d2.content, inline)
+        XCTAssertEqual(d2.finishReason, "stop")
+        XCTAssertTrue(d2.toolCalls.isEmpty)
+
+        // Closed <think> containing a tool call stays text (non-executable).
+        let closedThink = "<think>maybe <tool_call><function=ping></function></tool_call></think>\nNo call."
+        var f3 = LocalAPICore.ToolStreamFilter(tools: tools)
+        var e3: [LocalAPICore.ToolStreamFilter.StreamEvent] = []
+        for ch in closedThink { e3 += f3.push(String(ch)) }
+        e3 += f3.finish(defaultFinish: "stop", idGenerator: fixedIDs())
+        let d3 = try decodeSSE(LocalAPICore.sseData(for: e3, id: "c6", created: 6) + LocalAPICore.doneEvent)
+        XCTAssertEqual(d3.content, closedThink)
+        XCTAssertEqual(d3.finishReason, "stop")
+        XCTAssertTrue(d3.toolCalls.isEmpty)
+
+        // Unclosed blank <think>\n<tool_call>... recovers cleanly without leaking <think> or XML.
+        let unclosedThink = "<think>\n  <tool_call><function=ping></function></tool_call>"
+        var f4 = LocalAPICore.ToolStreamFilter(tools: tools)
+        var e4: [LocalAPICore.ToolStreamFilter.StreamEvent] = []
+        for ch in unclosedThink { e4 += f4.push(String(ch)) }
+        e4 += f4.finish(defaultFinish: "stop", idGenerator: fixedIDs())
+        let d4 = try decodeSSE(LocalAPICore.sseData(for: e4, id: "c7", created: 7) + LocalAPICore.doneEvent)
+        XCTAssertEqual(d4.content, "")
+        XCTAssertEqual(d4.finishReason, "tool_calls")
+        XCTAssertEqual(d4.toolCalls, [.init(index: 0, id: "call_stream_1", name: "ping", arguments: "{}")])
+    }
+
+    func testUnknownToolAndLeadingJSONFallback() throws {
+        let tools = [LocalAPICore.ToolDefinition(name: "ping")]
+
+        // Unknown tool flushes safely as content with finish_reason "stop".
+        let unknown = "<tool_call><function=delete_all></function></tool_call>"
+        var f1 = LocalAPICore.ToolStreamFilter(tools: tools)
+        let e1 = f1.push(unknown) + f1.finish(defaultFinish: "stop", idGenerator: fixedIDs())
+        let d1 = try decodeSSE(LocalAPICore.sseData(for: e1, id: "c8", created: 8) + LocalAPICore.doneEvent)
+        XCTAssertEqual(d1.content, unknown)
+        XCTAssertEqual(d1.finishReason, "stop")
+        XCTAssertTrue(d1.toolCalls.isEmpty)
+
+        // Leading bare JSON tool call recovers cleanly without leaking JSON into content.
+        let bare = #"{"name":"ping","arguments":{}}"#
+        var f2 = LocalAPICore.ToolStreamFilter(tools: tools)
+        var e2: [LocalAPICore.ToolStreamFilter.StreamEvent] = []
+        for ch in bare { e2 += f2.push(String(ch)) }
+        e2 += f2.finish(defaultFinish: "stop", idGenerator: fixedIDs())
+        let d2 = try decodeSSE(LocalAPICore.sseData(for: e2, id: "c9", created: 9) + LocalAPICore.doneEvent)
+        XCTAssertEqual(d2.content, "")
+        XCTAssertEqual(d2.finishReason, "tool_calls")
+        XCTAssertEqual(d2.toolCalls, [.init(index: 0, id: "call_stream_1", name: "ping", arguments: "{}")])
+
+        // Leading bare JSON that is NOT a tool call flushes cleanly as content.
+        let plainJSON = #"{"status":"ok"}"#
+        var f3 = LocalAPICore.ToolStreamFilter(tools: tools)
+        let e3 = f3.push(plainJSON) + f3.finish(defaultFinish: "stop", idGenerator: fixedIDs())
+        let d3 = try decodeSSE(LocalAPICore.sseData(for: e3, id: "c10", created: 10) + LocalAPICore.doneEvent)
+        XCTAssertEqual(d3.content, plainJSON)
+        XCTAssertEqual(d3.finishReason, "stop")
+        XCTAssertTrue(d3.toolCalls.isEmpty)
+    }
+
+    func testLineStartInlineCodeAndLeadingWhitespaceBeforeToolCall() throws {
+        let tools = [LocalAPICore.ToolDefinition(name: "ping")]
+
+        // Inline code starting at line 0 must stay inside code span and not trigger tool capture.
+        let inlineAtStart = "`<tool_call><function=ping></function></tool_call>` is an example."
+        var f1 = LocalAPICore.ToolStreamFilter(tools: tools)
+        var e1: [LocalAPICore.ToolStreamFilter.StreamEvent] = []
+        for ch in inlineAtStart { e1 += f1.push(String(ch)) }
+        e1 += f1.finish(defaultFinish: "stop", idGenerator: fixedIDs())
+        let d1 = try decodeSSE(LocalAPICore.sseData(for: e1, id: "c11", created: 11) + LocalAPICore.doneEvent)
+        XCTAssertEqual(d1.content, inlineAtStart)
+        XCTAssertEqual(d1.finishReason, "stop")
+        XCTAssertTrue(d1.toolCalls.isEmpty)
+
+        // Leading whitespace before <tool_call> does not emit stray whitespace content chunks.
+        var f2 = LocalAPICore.ToolStreamFilter(tools: tools)
+        let e2 = f2.push("\n\n<tool_call><function=ping></function></tool_call>")
+            + f2.finish(defaultFinish: "stop", idGenerator: fixedIDs())
+        let d2 = try decodeSSE(LocalAPICore.sseData(for: e2, id: "c12", created: 12) + LocalAPICore.doneEvent)
+        XCTAssertEqual(d2.content, "")
+        XCTAssertEqual(d2.finishReason, "tool_calls")
+        XCTAssertEqual(d2.toolCalls, [.init(index: 0, id: "call_stream_1", name: "ping", arguments: "{}")])
+    }
+
+    func testStreamingTruncatedLengthDoesNotEmitPartialToolCallAndStripsBareToolCallTag() throws {
+        let shell = LocalAPICore.ToolDefinition(
+            name: "run_shell",
+            parameters: [
+                "type": .string("object"),
+                "properties": .object(["command": .object(["type": .string("string")])]),
+            ]
+        )
+        let cutOff = "<tool_call>\n<function=run_shell>\n<parameter=command>rm -rf /home/me/old"
+        var f1 = LocalAPICore.ToolStreamFilter(tools: [shell])
+        var e1: [LocalAPICore.ToolStreamFilter.StreamEvent] = []
+        for ch in cutOff { e1 += f1.push(String(ch)) }
+        e1 += f1.finish(defaultFinish: "length", allowRepair: false, idGenerator: fixedIDs())
+        let d1 = try decodeSSE(LocalAPICore.sseData(for: e1, id: "c13", created: 13) + LocalAPICore.doneEvent)
+        XCTAssertTrue(d1.toolCalls.isEmpty)
+        XCTAssertEqual(d1.finishReason, "length")
+        XCTAssertEqual(d1.content, cutOff)
+
+        // Bare "tool_call>" (missing leading "<") does not leak into streamed content.
+        let bare = "Working.\ntool_call>\n<function=run_shell>\n<parameter=command>ls</parameter>\n</function>\n</tool_call>"
+        var f2 = LocalAPICore.ToolStreamFilter(tools: [shell])
+        var e2: [LocalAPICore.ToolStreamFilter.StreamEvent] = []
+        for ch in bare { e2 += f2.push(String(ch)) }
+        e2 += f2.finish(defaultFinish: "stop", allowRepair: true, idGenerator: fixedIDs())
+        let d2 = try decodeSSE(LocalAPICore.sseData(for: e2, id: "c14", created: 14) + LocalAPICore.doneEvent)
+        XCTAssertEqual(d2.content, "Working.\n")
+        XCTAssertEqual(d2.finishReason, "tool_calls")
+        XCTAssertEqual(d2.toolCalls, [.init(index: 0, id: "call_stream_1", name: "run_shell", arguments: #"{"command":"ls"}"#)])
+    }
+
+    func testStreamingRun81HybridFormatsAndHallucinatedToolResultEarlyStop() throws {
+        let place = LocalAPICore.ToolDefinition(
+            name: "place",
+            parameters: [
+                "type": .string("object"),
+                "properties": .object([
+                    "x": .object(["type": .string("integer")]),
+                    "y": .object(["type": .string("integer")]),
+                    "z": .object(["type": .string("integer")]),
+                    "block": .object(["type": .string("string")]),
+                ]),
+            ]
+        )
+        let manageChest = LocalAPICore.ToolDefinition(
+            name: "manage_chest",
+            parameters: [
+                "type": .string("object"),
+                "properties": .object([
+                    "direction": .object(["type": .string("string")]),
+                    "items": .object(["type": .string("array")]),
+                ]),
+            ]
+        )
+        let gather = LocalAPICore.ToolDefinition(
+            name: "gather",
+            parameters: [
+                "type": .string("object"),
+                "properties": .object([
+                    "block": .object(["type": .string("string")]),
+                    "count": .object(["type": .string("integer")]),
+                ]),
+            ]
+        )
+        let tools = [place, manageChest, gather]
+
+        let cases: [(String, String, String)] = [
+            (
+                "<tool_call>\n<function=place>\n{\"x\": -59, \"y\": 63, \"z\": 90, \"block\": \"crafting_table\"}\n</tool_call>",
+                "place",
+                #"{"block":"crafting_table","x":-59,"y":63,"z":90}"#
+            ),
+            (
+                "<tool_call>\n{\"tool\": \"manage_chest\", \"parameters\": {\"direction\": \"withdraw\", \"items\": [{\"item\": \"oak_log\", \"count\": 4}]}}",
+                "manage_chest",
+                #"{"direction":"withdraw","items":[{"count":4,"item":"oak_log"}]}"#
+            ),
+            (
+                "<tool_call>\n gather({\"block\":\"oak_log\",\"count\":8})\n</tool_call>",
+                "gather",
+                #"{"block":"oak_log","count":8}"#
+            ),
+        ]
+        for (idx, (raw, expectedName, expectedArgs)) in cases.enumerated() {
+            var f = LocalAPICore.ToolStreamFilter(tools: tools)
+            var events: [LocalAPICore.ToolStreamFilter.StreamEvent] = []
+            for ch in raw { events += f.push(String(ch)) }
+            events += f.finish(defaultFinish: "stop", allowRepair: true, idGenerator: fixedIDs())
+            let decoded = try decodeSSE(LocalAPICore.sseData(for: events, id: "r81_\(idx)", created: idx) + LocalAPICore.doneEvent)
+            XCTAssertEqual(decoded.content, "", raw)
+            XCTAssertEqual(decoded.finishReason, "tool_calls", raw)
+            XCTAssertEqual(decoded.toolCalls, [.init(index: 0, id: "call_stream_1", name: expectedName, arguments: expectedArgs)], raw)
+        }
+
+        // Hallucinated <tool_result> after </tool_call> flips shouldStopGeneration and emits only the first call.
+        var fStop = LocalAPICore.ToolStreamFilter(tools: tools)
+        var eventsStop: [LocalAPICore.ToolStreamFilter.StreamEvent] = []
+        let chunks = [
+            "<tool_call><function=place>",
+            "<parameter=block>torch</parameter>",
+            "</function></tool_call>",
+            "\n<tool_result",
+            ">{\"ok\":true}",
+        ]
+        for (i, chunk) in chunks.enumerated() {
+            eventsStop += fStop.push(chunk)
+            if i == 2 { XCTAssertFalse(fStop.shouldStopGeneration) }
+            if i == 4 { XCTAssertTrue(fStop.shouldStopGeneration) }
+        }
+        eventsStop += fStop.finish(defaultFinish: "stop", allowRepair: true, idGenerator: fixedIDs())
+        let dStop = try decodeSSE(LocalAPICore.sseData(for: eventsStop, id: "r81_stop", created: 99) + LocalAPICore.doneEvent)
+        XCTAssertEqual(dStop.content, "")
+        XCTAssertEqual(dStop.finishReason, "tool_calls")
+        XCTAssertEqual(dStop.toolCalls, [.init(index: 0, id: "call_stream_1", name: "place", arguments: #"{"block":"torch"}"#)])
+    }
+
+    func testSuite75StreamingZeroLeaks() throws {
+        let inventory = LocalAPICore.ToolDefinition(name: "inventory")
+        let wall = LocalAPICore.ToolDefinition(name: "build_perimeter_wall")
+        let manageChest = LocalAPICore.ToolDefinition(
+            name: "manage_chest",
+            parameters: [
+                "type": .string("object"),
+                "properties": .object([
+                    "direction": .object(["type": .string("string")]),
+                    "items": .object(["type": .string("array")]),
+                ]),
+            ]
+        )
+        let postChat = LocalAPICore.ToolDefinition(
+            name: "post_chat",
+            parameters: [
+                "type": .string("object"),
+                "properties": .object(["text": .object(["type": .string("string")])]),
+            ]
+        )
+        let tools = [inventory, wall, manageChest, postChat]
+
+        func runStream(_ raw: String, finish: String = "stop", allowRepair: Bool = true, id: String) throws -> DecodedStream {
+            var f = LocalAPICore.ToolStreamFilter(tools: tools)
+            var events: [LocalAPICore.ToolStreamFilter.StreamEvent] = []
+            for ch in raw { events += f.push(String(ch)) }
+            events += f.finish(defaultFinish: finish, allowRepair: allowRepair, idGenerator: fixedIDs())
+            return try decodeSSE(LocalAPICore.sseData(for: events, id: id, created: 1) + LocalAPICore.doneEvent)
+        }
+
+        // a. Bare-backtick fenced <tool_call>.
+        let a = try runStream("```\n<tool_call>\n<function=inventory>\n</tool_call>\n```", id: "s75_a")
+        XCTAssertEqual(a.content, "")
+        XCTAssertEqual(a.finishReason, "tool_calls")
+        XCTAssertEqual(a.toolCalls, [.init(index: 0, id: "call_stream_1", name: "inventory", arguments: "{}")])
+
+        // b. Malformed >TOOL_NAME> opener.
+        let b = try runStream("<tool_call>\n>build_perimeter_wall>\n</tool_call>", id: "s75_b")
+        XCTAssertEqual(b.content, "")
+        XCTAssertEqual(b.finishReason, "tool_calls")
+        XCTAssertEqual(b.toolCalls, [.init(index: 0, id: "call_stream_1", name: "build_perimeter_wall", arguments: "{}")])
+
+        // c. Prose before <tool_call> with "params".
+        let c = try runStream(
+            "Withdrawing logs.\n<tool_call>\n{\"tool\":\"manage_chest\",\"params\":{\"direction\":\"withdraw\",\"items\":[{\"item\":\"oak_log\",\"count\":4}]}}\n</tool_call>",
+            id: "s75_c"
+        )
+        XCTAssertEqual(c.content, "Withdrawing logs.\n")
+        XCTAssertEqual(c.finishReason, "tool_calls")
+        XCTAssertEqual(c.toolCalls, [.init(index: 0, id: "call_stream_1", name: "manage_chest", arguments: #"{"direction":"withdraw","items":[{"count":4,"item":"oak_log"}]}"#)])
+
+        // d. Complete call #1 + truncated call #2 at finish="length".
+        let d = try runStream(
+            "<tool_call><function=post_chat><parameter=text>CLAIM: wall</parameter></function></tool_call>\n<tool_call>\n<function=build_perimeter_wall><parameter=x>10",
+            finish: "length", allowRepair: false, id: "s75_d"
+        )
+        XCTAssertEqual(d.content, "")
+        XCTAssertEqual(d.finishReason, "length")
+        XCTAssertEqual(d.toolCalls, [.init(index: 0, id: "call_stream_1", name: "post_chat", arguments: #"{"text":"CLAIM: wall"}"#)])
+    }
+
+    func testStreamingMCPBareToolNameMultiCall() throws {
+        let getSleep = LocalAPICore.ToolDefinition(
+            name: "get_sleep",
+            parameters: [
+                "type": .string("object"),
+                "properties": .object(["start": .object(["type": .string("string")])]),
+            ]
+        )
+        let createTask = LocalAPICore.ToolDefinition(
+            name: "vikunja_create_task",
+            parameters: [
+                "type": .string("object"),
+                "properties": .object([
+                    "project_id": .object(["type": .string("integer")]),
+                    "title": .object(["type": .string("string")]),
+                ]),
+            ]
+        )
+        let raw = "<tool_call>\nget_sleep>\n<parameter=start>\n2026-12-01\n</parameter>\n</tool_call>\n<tool_call>\nvikunja_create_task\n<parameter=project_id>\n12\n</parameter>\n<parameter=title>\nShip it\n</parameter>\n</tool_call>"
+        var f = LocalAPICore.ToolStreamFilter(tools: [getSleep, createTask])
+        var events: [LocalAPICore.ToolStreamFilter.StreamEvent] = []
+        for ch in raw { events += f.push(String(ch)) }
+        events += f.finish(defaultFinish: "stop", allowRepair: true, idGenerator: fixedIDs())
+        let decoded = try decodeSSE(LocalAPICore.sseData(for: events, id: "mcp_multi", created: 1) + LocalAPICore.doneEvent)
+        XCTAssertEqual(decoded.content, "")
+        XCTAssertEqual(decoded.finishReason, "tool_calls")
+        XCTAssertEqual(decoded.toolCalls, [
+            .init(index: 0, id: "call_stream_1", name: "get_sleep", arguments: #"{"start":"2026-12-01"}"#),
+            .init(index: 1, id: "call_stream_2", name: "vikunja_create_task", arguments: #"{"project_id":12,"title":"Ship it"}"#),
+        ])
+    }
+
+    func testStreamingPluralToolCallsAndCallStyleVariants() throws {
+        let postChat = LocalAPICore.ToolDefinition(
+            name: "post_chat",
+            parameters: [
+                "type": .string("object"),
+                "properties": .object(["text": .object(["type": .string("string")])]),
+            ]
+        )
+        let gather = LocalAPICore.ToolDefinition(
+            name: "gather",
+            parameters: [
+                "type": .string("object"),
+                "properties": .object([
+                    "resource": .object(["type": .string("string")]),
+                    "count": .object(["type": .string("integer")]),
+                ]),
+            ]
+        )
+        let observe = LocalAPICore.ToolDefinition(
+            name: "observe_world",
+            parameters: [
+                "type": .string("object"),
+                "properties": .object(["range": .object(["type": .string("integer")])]),
+            ]
+        )
+        let tools = [postChat, gather, observe]
+
+        let raw1 = "<tool_calls>\n1. post_chat({\"text\":\"hi\"})\n2. gather({\"resource\":\"oak_log\",\"count\":8})\n</tool_calls>"
+        var f1 = LocalAPICore.ToolStreamFilter(tools: tools)
+        var e1: [LocalAPICore.ToolStreamFilter.StreamEvent] = []
+        for ch in raw1 { e1 += f1.push(String(ch)) }
+        e1 += f1.finish(defaultFinish: "stop", allowRepair: true, idGenerator: fixedIDs())
+        let d1 = try decodeSSE(LocalAPICore.sseData(for: e1, id: "tc_plural", created: 1) + LocalAPICore.doneEvent)
+        XCTAssertEqual(d1.content, "")
+        XCTAssertEqual(d1.finishReason, "tool_calls")
+        XCTAssertEqual(d1.toolCalls, [
+            .init(index: 0, id: "call_stream_1", name: "post_chat", arguments: #"{"text":"hi"}"#),
+            .init(index: 1, id: "call_stream_2", name: "gather", arguments: #"{"count":8,"resource":"oak_log"}"#),
+        ])
+
+        let raw2 = #"<tool_call> <function=observe_world({"range":16})}"#
+        var f2 = LocalAPICore.ToolStreamFilter(tools: tools)
+        var e2: [LocalAPICore.ToolStreamFilter.StreamEvent] = []
+        for ch in raw2 { e2 += f2.push(String(ch)) }
+        e2 += f2.finish(defaultFinish: "stop", allowRepair: true, idGenerator: fixedIDs())
+        let d2 = try decodeSSE(LocalAPICore.sseData(for: e2, id: "tc_func_call", created: 2) + LocalAPICore.doneEvent)
+        XCTAssertEqual(d2.content, "")
+        XCTAssertEqual(d2.finishReason, "tool_calls")
+        XCTAssertEqual(d2.toolCalls, [
+            .init(index: 0, id: "call_stream_1", name: "observe_world", arguments: #"{"range":16}"#),
+        ])
+    }
+
+    func testPR18StreamingSafetyAndUnpairedBacktick() throws {
+        let bash = LocalAPICore.ToolDefinition(
+            name: "bash",
+            parameters: [
+                "type": .string("object"),
+                "properties": .object(["command": .object(["type": .string("string")])]),
+            ]
+        )
+        let writeFile = LocalAPICore.ToolDefinition(
+            name: "write_file",
+            parameters: [
+                "type": .string("object"),
+                "properties": .object([
+                    "path": .object(["type": .string("string")]),
+                    "content": .object(["type": .string("string")]),
+                ]),
+            ]
+        )
+        let tools = [bash, writeFile]
+
+        // Point 1: <tool_result> inside a second write_file call must NOT trigger shouldStopGeneration.
+        let inside = "<tool_call><function=bash><parameter=command>echo ok</parameter></function></tool_call>\n<tool_call><function=write_file><parameter=path>doc.md</parameter><parameter=content><tool_result>ok</tool_result></parameter></function></tool_call>"
+        var f1 = LocalAPICore.ToolStreamFilter(tools: tools)
+        var e1: [LocalAPICore.ToolStreamFilter.StreamEvent] = []
+        for ch in inside {
+            e1 += f1.push(String(ch))
+            XCTAssertFalse(f1.shouldStopGeneration)
+        }
+        e1 += f1.finish(defaultFinish: "stop", allowRepair: true, idGenerator: fixedIDs())
+        let d1 = try decodeSSE(LocalAPICore.sseData(for: e1, id: "s1", created: 1) + LocalAPICore.doneEvent)
+        XCTAssertEqual(d1.toolCalls.count, 2)
+
+        // Point 1: <tool_result> directly after </tool_call> MUST trigger shouldStopGeneration.
+        let afterClose = "<tool_call><function=bash><parameter=command>pwd</parameter></function></tool_call>\n<tool_result>fake</tool_result>"
+        var f2 = LocalAPICore.ToolStreamFilter(tools: tools)
+        for ch in afterClose { _ = f2.push(String(ch)) }
+        XCTAssertTrue(f2.shouldStopGeneration)
+
+        // Point 2: prose + fenced JSON stays text in streaming too.
+        let jsonEx = "Here is what a tool call looks like:\n```json\n{\"name\":\"bash\",\"arguments\":{\"command\":\"ls\"}}\n```"
+        var f3 = LocalAPICore.ToolStreamFilter(tools: tools)
+        var e3: [LocalAPICore.ToolStreamFilter.StreamEvent] = []
+        for ch in jsonEx { e3 += f3.push(String(ch)) }
+        e3 += f3.finish(defaultFinish: "stop", allowRepair: true, idGenerator: fixedIDs())
+        let d3 = try decodeSSE(LocalAPICore.sseData(for: e3, id: "s3", created: 3) + LocalAPICore.doneEvent)
+        XCTAssertEqual(d3.toolCalls, [])
+        XCTAssertEqual(d3.content, jsonEx)
+
+        // Point 5: plain </tool_call> in prose must not trigger capturingTool.
+        let closeProse = "Always end with </tool_call>\nbash({\"command\":\"ls\"})"
+        var f4 = LocalAPICore.ToolStreamFilter(tools: tools)
+        var e4: [LocalAPICore.ToolStreamFilter.StreamEvent] = []
+        for ch in closeProse { e4 += f4.push(String(ch)) }
+        e4 += f4.finish(defaultFinish: "stop", allowRepair: true, idGenerator: fixedIDs())
+        let d4 = try decodeSSE(LocalAPICore.sseData(for: e4, id: "s4", created: 4) + LocalAPICore.doneEvent)
+        XCTAssertEqual(d4.toolCalls, [])
+        XCTAssertEqual(d4.content, closeProse)
+
+        // Smaller: unpaired backtick before a real tool call on the next line.
+        let unpaired = "It's in `foo dir.\n<tool_call><function=bash><parameter=command>ls</parameter></function></tool_call>"
+        var f5 = LocalAPICore.ToolStreamFilter(tools: tools)
+        var e5: [LocalAPICore.ToolStreamFilter.StreamEvent] = []
+        for ch in unpaired { e5 += f5.push(String(ch)) }
+        e5 += f5.finish(defaultFinish: "stop", allowRepair: true, idGenerator: fixedIDs())
+        let d5 = try decodeSSE(LocalAPICore.sseData(for: e5, id: "s5", created: 5) + LocalAPICore.doneEvent)
+        XCTAssertEqual(d5.content, "It's in `foo dir.")
+        XCTAssertEqual(d5.toolCalls, [.init(index: 0, id: "call_stream_1", name: "bash", arguments: #"{"command":"ls"}"#)])
+
+        // Round-2 #1: indented fence and multi-line backtick example stay text in streaming.
+        let indented = "1. Example:\n   ```xml\n   <tool_call><function=bash><parameter=command>id</parameter></function></tool_call>\n   ```"
+        var f6 = LocalAPICore.ToolStreamFilter(tools: tools)
+        var e6: [LocalAPICore.ToolStreamFilter.StreamEvent] = []
+        for ch in indented { e6 += f6.push(String(ch)) }
+        e6 += f6.finish(defaultFinish: "stop", allowRepair: true, idGenerator: fixedIDs())
+        let d6 = try decodeSSE(LocalAPICore.sseData(for: e6, id: "s6", created: 6) + LocalAPICore.doneEvent)
+        XCTAssertEqual(d6.toolCalls, [])
+        XCTAssertEqual(d6.content, indented)
+
+        let multiBacktick = "Ex `\n<tool_call><function=bash><parameter=command>id</parameter></function></tool_call>\n` end."
+        var f7 = LocalAPICore.ToolStreamFilter(tools: tools)
+        var e7: [LocalAPICore.ToolStreamFilter.StreamEvent] = []
+        for ch in multiBacktick { e7 += f7.push(String(ch)) }
+        e7 += f7.finish(defaultFinish: "stop", allowRepair: true, idGenerator: fixedIDs())
+        let d7 = try decodeSSE(LocalAPICore.sseData(for: e7, id: "s7", created: 7) + LocalAPICore.doneEvent)
+        XCTAssertEqual(d7.toolCalls, [])
+        XCTAssertEqual(d7.content, multiBacktick)
+
+        // Round-2 #5: example <tool_call> + <tool_result> inside a write_file value does NOT stop generation.
+        let exInFile = "<tool_call><function=write_file><parameter=path>doc.md</parameter><parameter=content><tool_call><function=bash><parameter=command>ls</parameter></function></tool_call>\n<tool_result>ok</tool_result></parameter></function></tool_call>"
+        var f8 = LocalAPICore.ToolStreamFilter(tools: tools)
+        for ch in exInFile {
+            _ = f8.push(String(ch))
+            XCTAssertFalse(f8.shouldStopGeneration)
+        }
+
+        // Smaller: unpaired backtick on the same line matches non-streaming.
+        let sameLine = "Use ` <tool_call><function=bash><parameter=command>ls</parameter></function></tool_call>"
+        var f9 = LocalAPICore.ToolStreamFilter(tools: tools)
+        var e9: [LocalAPICore.ToolStreamFilter.StreamEvent] = []
+        for ch in sameLine { e9 += f9.push(String(ch)) }
+        e9 += f9.finish(defaultFinish: "stop", allowRepair: true, idGenerator: fixedIDs())
+        let d9 = try decodeSSE(LocalAPICore.sseData(for: e9, id: "s9", created: 9) + LocalAPICore.doneEvent)
+        XCTAssertEqual(d9.toolCalls, [.init(index: 0, id: "call_stream_1", name: "bash", arguments: #"{"command":"ls"}"#)])
+    }
+}
