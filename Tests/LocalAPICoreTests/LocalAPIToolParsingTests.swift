@@ -1307,4 +1307,124 @@ final class LocalAPIToolParsingTests: XCTestCase {
         let flat = #"<tool_calls>[{"name":"bash","command":"ls"}]</tool_calls>"#
         XCTAssertEqual(LocalAPICore.parseToolCalls(from: flat, tools: tools).toolCalls, [])
     }
+
+    func testWallbotIPadProLeakVariantsAndNegatives() {
+        let wall = LocalAPICore.ToolDefinition(
+            name: "build_perimeter_wall",
+            parameters: [
+                "type": .string("object"),
+                "properties": .object([
+                    "adaptWetGate": .object(["type": .string("boolean")]),
+                    "gateSide": .object(["type": .string("string")]),
+                    "height": .object(["type": .string("integer")]),
+                    "margin": .object(["type": .string("integer")]),
+                    "overhang": .object(["type": .string("boolean")]),
+                    "ring": .object(["type": .string("string")]),
+                    "inspect": .object(["type": .string("boolean")]),
+                ]),
+            ]
+        )
+        let gather = LocalAPICore.ToolDefinition(
+            name: "gather",
+            parameters: [
+                "type": .string("object"),
+                "properties": .object([
+                    "block": .object(["type": .string("string")]),
+                    "count": .object(["type": .string("integer")]),
+                    "near": .object(["type": .string("object")]),
+                    "timeout_ms": .object(["type": .string("integer")]),
+                ]),
+            ]
+        )
+        let craft = LocalAPICore.ToolDefinition(
+            name: "craft",
+            parameters: [
+                "type": .string("object"),
+                "properties": .object([
+                    "count": .object(["type": .string("integer")]),
+                    "item": .object(["type": .string("string")]),
+                ]),
+            ]
+        )
+        let tools = [wall, gather, craft]
+
+        // 1a. JSON object with "function" as tool-name key + "parameters" + "id".
+        let jsonParams = """
+        <tool_call>
+        {"function": "build_perimeter_wall", "parameters": {"adaptWetGate": false, "gateSide": "east", "height": 2, "margin": 6, "overhang": true, "ring": "compound"}, "id": "call_abc123"}
+        """
+        let p1a = LocalAPICore.parseToolCalls(from: jsonParams, tools: tools, idGenerator: fixedIDs())
+        XCTAssertEqual(p1a.text, "")
+        XCTAssertEqual(p1a.toolCalls.count, 1)
+        XCTAssertEqual(p1a.toolCalls[0].name, "build_perimeter_wall")
+        XCTAssertEqual(
+            p1a.toolCalls[0].arguments,
+            #"{"adaptWetGate":false,"gateSide":"east","height":2,"margin":6,"overhang":true,"ring":"compound"}"#
+        )
+
+        // 1b. JSON object with "function" as tool-name key + "arguments".
+        let jsonArgs = """
+        <tool_call>
+        {"function": "build_perimeter_wall", "arguments": {"ring": "auto", "adaptWetGate": false, "gateSide": "east", "height": 2, "margin": 1, "overhang": true, "inspect": true}}
+        """
+        let p1b = LocalAPICore.parseToolCalls(from: jsonArgs, tools: tools, idGenerator: fixedIDs())
+        XCTAssertEqual(p1b.text, "")
+        XCTAssertEqual(p1b.toolCalls.count, 1)
+        XCTAssertEqual(p1b.toolCalls[0].name, "build_perimeter_wall")
+        XCTAssertEqual(
+            p1b.toolCalls[0].arguments,
+            #"{"adaptWetGate":false,"gateSide":"east","height":2,"inspect":true,"margin":1,"overhang":true,"ring":"auto"}"#
+        )
+
+        // 2. Truncated </func> closing tag (with and without </tool_call>).
+        let funcCloseNoOuter = """
+        <tool_call>
+        <gather>
+        <parameter=block>
+        dirt
+        </parameter>
+        <parameter=count>
+        22
+        </parameter>
+        </func>
+        """
+        let p2a = LocalAPICore.parseToolCalls(from: funcCloseNoOuter, tools: tools, idGenerator: fixedIDs())
+        XCTAssertEqual(p2a.text, "")
+        XCTAssertEqual(p2a.toolCalls, [.init(id: "call_test_1", name: "gather", arguments: #"{"block":"dirt","count":22}"#)])
+
+        let funcCloseOuter = funcCloseNoOuter + "\n</tool_call>"
+        let p2b = LocalAPICore.parseToolCalls(from: funcCloseOuter, tools: tools, idGenerator: fixedIDs())
+        XCTAssertEqual(p2b.text, "")
+        XCTAssertEqual(p2b.toolCalls, [.init(id: "call_test_1", name: "gather", arguments: #"{"block":"dirt","count":22}"#)])
+
+        // 3. Leading < before NAME(k=v, ...) inside <tool_call> (with and without </tool_call>, and without <).
+        let kwAngle = #"<tool_call>\#n<gather(block="birch_log", count=4, near={"x":347,"y":64,"z":-17}, timeout_ms=120000)"#
+        let p3a = LocalAPICore.parseToolCalls(from: kwAngle, tools: tools, idGenerator: fixedIDs())
+        XCTAssertEqual(p3a.text, "")
+        XCTAssertEqual(
+            p3a.toolCalls,
+            [.init(id: "call_test_1", name: "gather", arguments: #"{"block":"birch_log","count":4,"near":{"x":347,"y":64,"z":-17},"timeout_ms":120000}"#)]
+        )
+
+        let p3b = LocalAPICore.parseToolCalls(from: kwAngle + "\n</tool_call>", tools: tools, allowRepair: false, idGenerator: fixedIDs())
+        XCTAssertEqual(p3b.text, "")
+        XCTAssertEqual(p3b.toolCalls.count, 1)
+
+        let kwPlain = #"<tool_call>\#ngather(block="birch_log", count=4, near={"x":347,"y":64,"z":-17}, timeout_ms=120000)"#
+        let p3c = LocalAPICore.parseToolCalls(from: kwPlain, tools: tools, idGenerator: fixedIDs())
+        XCTAssertEqual(p3c.toolCalls.count, 1)
+        XCTAssertEqual(p3c.toolCalls[0].name, "gather")
+
+        // Negative cases: genuine model noise must NOT be guessed or recovered.
+        let negatives = [
+            #"<tool_call>{"block":"dirt","count":8}</tool_call>"#,
+            "<tool_call><function=check_safe_room></function></tool_call>",
+            #"<tool_call>craft(1, "crafting_table")</tool_call>"#,
+            "<tool_call></tool_call>",
+        ]
+        for raw in negatives {
+            let parsed = LocalAPICore.parseToolCalls(from: raw, tools: tools, idGenerator: fixedIDs())
+            XCTAssertTrue(parsed.toolCalls.isEmpty, "Unexpected tool call for: \(raw)")
+        }
+    }
 }

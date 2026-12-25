@@ -154,7 +154,7 @@ extension LocalAPICore {
         if text[nameStart...].hasPrefix("<function=") { nameStart = text.index(nameStart, offsetBy: 10) }
         else if text[nameStart...].hasPrefix("function=") { nameStart = text.index(nameStart, offsetBy: 9) }
         else if text[nameStart...].hasPrefix("functions.") { nameStart = text.index(nameStart, offsetBy: 10) }
-        else if nameStart < text.endIndex, text[nameStart] == "/" { nameStart = text.index(after: nameStart) }
+        else if nameStart < text.endIndex, text[nameStart] == "/" || text[nameStart] == "<" { nameStart = text.index(after: nameStart) }
         var i = nameStart
         while i < text.endIndex {
             let ch = text[i]
@@ -188,6 +188,8 @@ extension LocalAPICore {
             let closeParen = skipWhitespace(in: text, from: jsonEnd)
             guard closeParen < text.endIndex, text[closeParen] == ")" else { return nil }
             args = dict; afterParen = text.index(after: closeParen)
+        } else if let (kwArgs, closeEnd) = scanKeywordCallArgs(in: text, from: argStart) {
+            args = kwArgs; afterParen = closeEnd
         } else {
             return nil
         }
@@ -196,6 +198,74 @@ extension LocalAPICore {
             afterParen = text.index(after: afterParen)
         }
         return (ToolCall(id: idGenerator(), name: name, arguments: coerceObject(args, tool: matchedTool).jsonString()), afterParen)
+    }
+
+    /// Parses comma-separated `key=value` arguments up to the matching `)`, rejecting positional args.
+    private static func scanKeywordCallArgs(
+        in text: String, from start: String.Index
+    ) -> ([String: JSONValue], String.Index)? {
+        var cur = start
+        var out: [String: JSONValue] = [:]
+        while cur < text.endIndex {
+            cur = skipWhitespace(in: text, from: cur)
+            guard cur < text.endIndex, text[cur].isLetter || text[cur] == "_" else { return nil }
+            let keyStart = cur
+            while cur < text.endIndex, text[cur].isLetter || text[cur].isNumber || text[cur] == "_" || text[cur] == "-" {
+                cur = text.index(after: cur)
+            }
+            let key = String(text[keyStart..<cur])
+            cur = skipWhitespace(in: text, from: cur)
+            guard cur < text.endIndex, text[cur] == "=" else { return nil }
+            cur = skipWhitespace(in: text, from: text.index(after: cur))
+            guard cur < text.endIndex else { return nil }
+            let valText: String
+            let afterVal: String.Index
+            if text[cur] == "{" {
+                guard let end = balancedJSONObjectEnd(in: text, from: cur) else { return nil }
+                valText = String(text[cur..<end]); afterVal = end
+            } else if text[cur] == "[" {
+                guard let end = balancedJSONArrayEnd(in: text, from: cur) else { return nil }
+                valText = String(text[cur..<end]); afterVal = end
+            } else if text[cur] == "\"" {
+                guard let end = balancedJSONStringEnd(in: text, from: cur) else { return nil }
+                valText = String(text[cur..<end]); afterVal = end
+            } else {
+                var end = cur
+                while end < text.endIndex, text[end] != "," && text[end] != ")" { end = text.index(after: end) }
+                let rawToken = text[cur..<end].trimmingCharacters(in: .whitespacesAndNewlines)
+                switch rawToken {
+                case "True": valText = "true"
+                case "False": valText = "false"
+                case "None": valText = "null"
+                default: valText = rawToken
+                }
+                afterVal = end
+            }
+            guard !valText.isEmpty,
+                  let data = valText.data(using: .utf8),
+                  let obj = try? JSONSerialization.jsonObject(with: data, options: .fragmentsAllowed),
+                  let jsonVal = JSONValue(any: obj) else { return nil }
+            out[key] = jsonVal
+            cur = skipWhitespace(in: text, from: afterVal)
+            guard cur < text.endIndex else { return nil }
+            if text[cur] == ")" { return (out, text.index(after: cur)) }
+            guard text[cur] == "," else { return nil }
+            cur = text.index(after: cur)
+        }
+        return nil
+    }
+
+    private static func balancedJSONStringEnd(in text: String, from start: String.Index) -> String.Index? {
+        guard start < text.endIndex, text[start] == "\"" else { return nil }
+        var i = text.index(after: start), escaped = false
+        while i < text.endIndex {
+            let ch = text[i]
+            if escaped { escaped = false }
+            else if ch == "\\" { escaped = true }
+            else if ch == "\"" { return text.index(after: i) }
+            i = text.index(after: i)
+        }
+        return nil
     }
 
     /// Parses sequential `<tool name="..."><param key|name="...">val</param></tool>` blocks inside `<tool_call>`.
@@ -302,12 +372,12 @@ extension LocalAPICore {
         _ raw: [String: Any], allowed: [String: ToolDefinition], requireArgumentsKey: Bool, idGenerator: () -> String
     ) -> ToolCall? {
         guard let name = (raw["name"] as? String) ?? (raw["function_name"] as? String)
-                  ?? (raw["tool"] as? String) ?? (raw["tool_name"] as? String),
+                  ?? (raw["function"] as? String) ?? (raw["tool"] as? String) ?? (raw["tool_name"] as? String),
               let tool = allowed[name] else { return nil }
         let rawArgs = raw["arguments"] ?? raw["parameters"] ?? raw["params"]
         if requireArgumentsKey && rawArgs == nil { return nil }
         if rawArgs == nil {
-            let metaKeys: Set<String> = ["name", "tool", "tool_name", "function_name", "type", "id"]
+            let metaKeys: Set<String> = ["name", "tool", "tool_name", "function", "function_name", "type", "id"]
             if raw.keys.contains(where: { !metaKeys.contains($0) }) { return nil }
         }
         let argsObject: [String: JSONValue]

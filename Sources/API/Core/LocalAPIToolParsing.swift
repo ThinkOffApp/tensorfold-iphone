@@ -126,7 +126,10 @@ extension LocalAPICore {
                     if reply[afterOpen...].hasPrefix("function=") && !firstLine.contains("(") { return true }
                     if reply[afterOpen] == ">" { return true }
                     if reply[afterOpen] == "<" && !reply[afterOpen...].hasPrefix("</")
-                        && !reply[afterOpen...].hasPrefix("<tool ") { return true }
+                        && !reply[afterOpen...].hasPrefix("<tool ") {
+                        let headerEnd = reply[afterOpen...].firstIndex(where: { $0 == ">" || $0 == "\n" }) ?? reply.endIndex
+                        return !reply[afterOpen..<headerEnd].contains("(")
+                    }
                     let trimmedLine = firstLine.trimmingCharacters(in: .whitespacesAndNewlines)
                     let bareName = trimmedLine.hasSuffix(">")
                         ? String(trimmedLine.dropLast()).trimmingCharacters(in: .whitespaces) : trimmedLine
@@ -294,9 +297,8 @@ extension LocalAPICore {
     private static func scanQwenXML(
         in text: String, from start: String.Index, allowMissingFunctionClose: Bool, allowBareTag: Bool = false
     ) -> XMLPayload? {
-        let functionOpen = "<function=", functionClose = "</function>"
+        let functionOpen = "<function=", functionClose = "</function>", funcCloseAlt = "</func>"
         let parameterOpen = "<parameter=", parameterClose = "</parameter>"
-        let implicitParameterClose = "\n" + parameterOpen
 
         var index: String.Index
         var rawName: String
@@ -347,8 +349,9 @@ extension LocalAPICore {
                 index = text.index(index, offsetBy: parameterClose.count)
                 continue
             }
-            if text[index...].hasPrefix(functionClose) {
-                return XMLPayload(name: funcName, parameters: parameters, end: text.index(index, offsetBy: functionClose.count))
+            if text[index...].hasPrefix(functionClose) || text[index...].hasPrefix(funcCloseAlt) {
+                let len = text[index...].hasPrefix(functionClose) ? functionClose.count : funcCloseAlt.count
+                return XMLPayload(name: funcName, parameters: parameters, end: text.index(index, offsetBy: len))
             }
             if allowBareTag && text[index...].hasPrefix(selfCloseTag) {
                 return XMLPayload(name: funcName, parameters: parameters, end: text.index(index, offsetBy: selfCloseTag.count))
@@ -358,7 +361,7 @@ extension LocalAPICore {
             }
             if allowMissingFunctionClose {
                 let rem = text[index...]
-                if functionClose.hasPrefix(rem) || "</tool_calls>".hasPrefix(rem)
+                if functionClose.hasPrefix(rem) || funcCloseAlt.hasPrefix(rem) || "</tool_calls>".hasPrefix(rem)
                     || "</tool_call>".hasPrefix(rem) || "</tool>".hasPrefix(rem) {
                     return XMLPayload(name: funcName, parameters: parameters, end: text.endIndex)
                 }
@@ -389,9 +392,10 @@ extension LocalAPICore {
                     if let wc = wrapperClose, text[afterWS...].hasPrefix(wc) {
                         afterWS = skipWhitespace(in: text, from: text.index(afterWS, offsetBy: wc.count))
                     }
-                    if afterWS < text.endIndex, text[afterWS...].hasPrefix(functionClose) {
+                    if afterWS < text.endIndex, text[afterWS...].hasPrefix(functionClose) || text[afterWS...].hasPrefix(funcCloseAlt) {
+                        let len = text[afterWS...].hasPrefix(functionClose) ? functionClose.count : funcCloseAlt.count
                         return XMLPayload(name: funcName, parameters: [], jsonObject: dict,
-                                          end: text.index(afterWS, offsetBy: functionClose.count))
+                                          end: text.index(afterWS, offsetBy: len))
                     }
                     let hasCloseTag = afterWS < text.endIndex && (
                         text[afterWS...].hasPrefix("</tool_calls>")
@@ -403,7 +407,7 @@ extension LocalAPICore {
                     }
                     guard allowMissingFunctionClose else { return nil }
                     let rem = text[afterWS...]
-                    let endIdx = (!rem.isEmpty && functionClose.hasPrefix(rem)) ? text.endIndex : afterWS
+                    let endIdx = (!rem.isEmpty && (functionClose.hasPrefix(rem) || funcCloseAlt.hasPrefix(rem))) ? text.endIndex : afterWS
                     return XMLPayload(name: funcName, parameters: [], jsonObject: dict, end: endIdx)
                 }
             }
@@ -438,12 +442,13 @@ extension LocalAPICore {
                 } else if rem.hasPrefix(functionOpen) {
                     funcDepth += 1
                     cur = text.index(cur, offsetBy: functionOpen.count)
-                } else if rem.hasPrefix(functionClose) {
+                } else if rem.hasPrefix(functionClose) || rem.hasPrefix(funcCloseAlt) {
+                    let closeLen = rem.hasPrefix(functionClose) ? functionClose.count : funcCloseAlt.count
                     if funcDepth > 0 {
                         funcDepth -= 1
-                        cur = text.index(cur, offsetBy: functionClose.count)
+                        cur = text.index(cur, offsetBy: closeLen)
                     } else if toolDepth == 0 && paramDepth == 1 {
-                        let after = skipWhitespace(in: text, from: text.index(cur, offsetBy: functionClose.count))
+                        let after = skipWhitespace(in: text, from: text.index(cur, offsetBy: closeLen))
                         let tail = text[after...]
                         let hasParamCloseAhead = firstTagDistance(in: text, from: after, target: parameterClose,
                                                                   stops: [functionOpen, "<tool_call>", "<tool_calls>"]) != nil
@@ -459,9 +464,9 @@ extension LocalAPICore {
                             closedParam = true
                             break
                         }
-                        cur = text.index(cur, offsetBy: functionClose.count)
+                        cur = text.index(cur, offsetBy: closeLen)
                     } else {
-                        cur = text.index(cur, offsetBy: functionClose.count)
+                        cur = text.index(cur, offsetBy: closeLen)
                     }
                 } else if rem.hasPrefix(parameterOpen) {
                     let precededByNewline = cur > valueStart && text[text.index(before: cur)] == "\n"
@@ -543,11 +548,11 @@ extension LocalAPICore {
             let i = skipWhitespace(in: text, from: cur)
             if text[i...].hasPrefix("</tool_calls>") { cur = text.index(i, offsetBy: 13) }
             else if text[i...].hasPrefix("</tool_call>") { cur = text.index(i, offsetBy: 12) }
-            else if text[i...].hasPrefix("</tool>") { cur = text.index(i, offsetBy: 7) }
+            else if text[i...].hasPrefix("</func>") || text[i...].hasPrefix("</tool>") { cur = text.index(i, offsetBy: 7) }
             else if allowTruncatedClose {
                 let rem = text[i...]
                 if !rem.isEmpty && ("</tool_calls>".hasPrefix(rem) || "</tool_call>".hasPrefix(rem)
-                    || "</function>".hasPrefix(rem) || "</tool>".hasPrefix(rem)) {
+                    || "</function>".hasPrefix(rem) || "</func>".hasPrefix(rem) || "</tool>".hasPrefix(rem)) {
                     cur = text.endIndex
                 }
                 break
