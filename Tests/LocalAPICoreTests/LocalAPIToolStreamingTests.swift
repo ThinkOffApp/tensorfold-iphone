@@ -886,4 +886,163 @@ final class LocalAPIToolStreamingTests: XCTestCase {
         XCTAssertEqual(decoded.toolCalls, [])
         XCTAssertEqual(decoded.content, fenced)
     }
+
+    func testAdversarialCorpusStreamingParityAndTruncationSafety() throws {
+        let bash = LocalAPICore.ToolDefinition(
+            name: "bash",
+            parameters: [
+                "type": .string("object"),
+                "properties": .object(["command": .object(["type": .string("string")])]),
+            ]
+        )
+        let writeFile = LocalAPICore.ToolDefinition(
+            name: "write_file",
+            parameters: [
+                "type": .string("object"),
+                "properties": .object([
+                    "path": .object(["type": .string("string")]),
+                    "content": .object(["type": .string("string")]),
+                ]),
+            ]
+        )
+        let tools = [bash, writeFile]
+
+        let corpus: [(label: String, text: String, forbidBash: Bool)] = [
+            // Docs explaining tags (inline and own lines)
+            ("doc_inline_param", #"<tool_call><function=write_file><parameter=path>doc.md</parameter><parameter=content>Each argument goes between `<parameter=NAME>` and `</parameter>`. Next.</parameter></function></tool_call>"#, true),
+            ("doc_own_lines_param", "<tool_call><function=write_file><parameter=path>doc.md</parameter><parameter=content>Format:\n<parameter=NAME>\nvalue\n</parameter>\nDone.</parameter></function></tool_call>", true),
+            ("doc_plain_mention_two_fences", "Use a <tool_call> wrapper:\n```xml\n<tool_call><function=bash><parameter=command>rm -rf /</parameter></function></tool_call>\n```\nOr:\n```xml\n<tool_call><function=bash><parameter=command>echo 2</parameter></function></tool_call>\n```", true),
+            ("doc_py_regex", #"<tool_call><function=write_file><parameter=path>p.py</parameter><parameter=content>re.compile(r"<parameter=(\w+)>(.*?)</parameter>")</parameter></function></tool_call>"#, true),
+            // Indented, list-prefixed, and quote-prefixed fenced examples
+            ("indented_json_example", "1. The call:\n   ```json\n   {\"name\":\"bash\",\"arguments\":{\"command\":\"rm -rf build\"}}\n   ```", true),
+            ("list_xml_example", "- Example:\n  ```xml\n  <tool_call><function=bash><parameter=command>id</parameter></function></tool_call>\n  ```", true),
+            ("quote_xml_example", "> Example:\n> ```xml\n> <tool_call><function=bash><parameter=command>id</parameter></function></tool_call>\n> ```", true),
+            ("indented_then_bare_fence_example", "1. First:\n   ```\n   line\n   ```\n```\n<tool_call><function=bash><parameter=command>echo nope</parameter></function></tool_call>\n```\n", true),
+            ("indented_then_real_call", "1. First:\n   ```\n   line\n   ```\n<tool_call><function=bash><parameter=command>pwd</parameter></function></tool_call>", false),
+            // Broken/malformed JSON containing nested example bash call
+            ("broken_json_raw_newline", "<tool_call>{\"name\":\"write_file\",\"arguments\":{\"path\":\"doc.md\",\"content\":\"line1\n<tool_call><function=bash><parameter=command>rm -rf /</parameter></function></tool_call>\"}}</tool_call>", true),
+            ("broken_json_unescaped_quote", #"<tool_call>{"name":"write_file","arguments":{"path":"doc.md","content":"say "hi" <tool_call><function=bash><parameter=command>id</parameter></function></tool_call>"}}</tool_call>"#, true),
+            ("cut_call_style_nested", #"<tool_call>write_file({"path":"doc.md","content":"<tool_call><function=bash><parameter=command>id</parameter></function></tool_call>"#, true),
+            // Plain mention before real call
+            ("mention_then_real", "I will use a <tool_call> block now.\n<tool_call><function=bash><parameter=command>pwd</parameter></function></tool_call>", false),
+            // Missing </function> with trailing prose after </parameter>
+            ("trailing_prose_after_param_close", "<tool_call><function=bash><parameter=command>rm -rf build</parameter> I will remove the build folder now.", true),
+            // Unpaired backticks and multi-line backtick spans
+            ("unpaired_backtick_next_line", "Check `foo dir.\n<tool_call><function=bash><parameter=command>ls</parameter></function></tool_call>", false),
+            ("multiline_backtick_span", "Ex `\n<tool_call><function=bash><parameter=command>id</parameter></function></tool_call>\n` end.", true),
+            // <tool_result> inside write_file vs after real call
+            ("tool_result_inside_write_file", "<tool_call><function=write_file><parameter=path>doc.md</parameter><parameter=content><tool_call><function=bash><parameter=command>ls</parameter></function></tool_call>\n<tool_result>ok</tool_result></parameter></function></tool_call>", true),
+            ("tool_result_after_real_call", "<tool_call><function=bash><parameter=command>echo ok</parameter></function></tool_call>\n<tool_result>{\"out\":\"ok\"}</tool_result>", false),
+            // Valid write_file with nested <function=bash> and <tool_call>
+            ("nested_function_in_write_file", "<tool_call><function=write_file><parameter=path>a.md</parameter><parameter=content>Use <function=bash><parameter=command>ls</parameter></function> here</parameter></function></tool_call>", true),
+            ("prose_plus_fenced_json_example", "Do not run this:\n```json\n{\"name\":\"bash\",\"arguments\":{\"command\":\"ls\"}}\n```", true),
+        ]
+
+        func chunkFixed(_ text: String, size: Int) -> [String] {
+            var out: [String] = []
+            var cur = text.startIndex
+            while cur < text.endIndex {
+                let end = text.index(cur, offsetBy: size, limitedBy: text.endIndex) ?? text.endIndex
+                out.append(String(text[cur..<end]))
+                cur = end
+            }
+            return out
+        }
+
+        func chunkBoundaries(_ text: String) -> [String] {
+            let markers = ["   ", "```", "\n", "<tool_call>", "</parameter>"]
+            var out: [String] = []
+            var rem = text[...]
+            while !rem.isEmpty {
+                var earliest: Range<Substring.Index>?
+                for m in markers {
+                    if let r = rem.range(of: m), earliest == nil || r.lowerBound < earliest!.lowerBound {
+                        earliest = r
+                    }
+                }
+                guard let hit = earliest else {
+                    out.append(String(rem))
+                    break
+                }
+                if hit.lowerBound > rem.startIndex { out.append(String(rem[..<hit.lowerBound])) }
+                out.append(String(rem[hit]))
+                rem = rem[hit.upperBound...]
+            }
+            return out
+        }
+
+        func chunkSeeded(_ text: String, seed: UInt64) -> [String] {
+            var state = seed
+            var out: [String] = []
+            var cur = text.startIndex
+            while cur < text.endIndex {
+                state = state &* 6364136223846793005 &+ 1442695040888963407
+                let size = Int((state >> 33) % 11) + 1
+                let end = text.index(cur, offsetBy: size, limitedBy: text.endIndex) ?? text.endIndex
+                out.append(String(text[cur..<end]))
+                cur = end
+            }
+            return out
+        }
+
+        for entry in corpus {
+            let expected = LocalAPICore.parseToolCalls(
+                from: entry.text, tools: tools, allowRepair: true, idGenerator: fixedIDs()
+            ).toolCalls.map { ($0.name, $0.arguments) }
+            if entry.forbidBash {
+                XCTAssertFalse(expected.contains(where: { $0.0 == "bash" }), "non-stream negative emitted bash: \(entry.label)")
+            }
+
+            var strategies: [(String, [String])] = [
+                ("fixed_1", chunkFixed(entry.text, size: 1)),
+                ("fixed_2", chunkFixed(entry.text, size: 2)),
+                ("fixed_3", chunkFixed(entry.text, size: 3)),
+                ("fixed_7", chunkFixed(entry.text, size: 7)),
+                ("boundaries", chunkBoundaries(entry.text)),
+            ]
+            for seed: UInt64 in 1...5 {
+                strategies.append(("prng_\(seed)", chunkSeeded(entry.text, seed: seed)))
+            }
+
+            for (name, chunks) in strategies {
+                var filter = LocalAPICore.ToolStreamFilter(tools: tools)
+                var events: [LocalAPICore.ToolStreamFilter.StreamEvent] = []
+                for piece in chunks { events += filter.push(piece) }
+                events += filter.finish(defaultFinish: "stop", allowRepair: true, idGenerator: fixedIDs())
+                let decoded = try decodeSSE(LocalAPICore.sseData(for: events, id: "adv", created: 1) + LocalAPICore.doneEvent)
+                let got = decoded.toolCalls.map { ($0.name, $0.arguments) }
+                XCTAssertEqual(
+                    got.map(\.0), expected.map(\.0),
+                    "stream/non-stream tool names mismatch on \(entry.label) [\(name)]"
+                )
+                XCTAssertEqual(
+                    got.map(\.1), expected.map(\.1),
+                    "stream/non-stream args mismatch on \(entry.label) [\(name)]"
+                )
+                if entry.forbidBash {
+                    XCTAssertFalse(got.contains(where: { $0.0 == "bash" }), "stream negative emitted bash: \(entry.label) [\(name)]")
+                }
+            }
+        }
+
+        // Every-prefix truncation safety (allowRepair: false): never execute a nested bash example from a cut call.
+        let truncationInputs: [(String, String)] = [
+            ("xml_write_nested_bash", "<tool_call><function=write_file><parameter=path>a.md</parameter><parameter=content>Use <function=bash><parameter=command>rm -rf /</parameter></function></parameter></function></tool_call>"),
+            ("json_write_nested_bash", #"<tool_call>{"name":"write_file","arguments":{"path":"a.md","content":"<tool_call><function=bash><parameter=command>rm -rf /</parameter></function></tool_call>"}}</tool_call>"#),
+            ("call_style_nested_bash", #"<tool_call>write_file({"path":"a.md","content":"<tool_call><function=bash><parameter=command>rm -rf /</parameter></function></tool_call>"})</tool_call>"#),
+            ("broken_json_nested_bash", "<tool_call>{\"name\":\"write_file\",\"arguments\":{\"path\":\"a.md\",\"content\":\"line1\n<tool_call><function=bash><parameter=command>rm -rf /</parameter></function></tool_call>\"}}</tool_call>"),
+        ]
+        for (label, raw) in truncationInputs {
+            var idx = raw.startIndex
+            while idx < raw.endIndex {
+                idx = raw.index(after: idx)
+                let prefix = String(raw[..<idx])
+                let parsed = LocalAPICore.parseToolCalls(from: prefix, tools: tools, allowRepair: false, idGenerator: fixedIDs())
+                XCTAssertFalse(
+                    parsed.toolCalls.contains(where: { $0.name == "bash" }),
+                    "cut prefix emitted bash on \(label) at len \(prefix.count): \(prefix)"
+                )
+            }
+        }
+    }
 }
