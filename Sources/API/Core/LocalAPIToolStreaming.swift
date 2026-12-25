@@ -157,7 +157,7 @@ extension LocalAPICore {
                     }
                     // No newline yet: flush safe partial line only if it cannot become a closing fence.
                     let afterPrefix = LocalAPICore.skipFencePrefix(in: buffer, from: buffer.startIndex)
-                    if !lineStart || afterPrefix == buffer.endIndex || !buffer[afterPrefix...].hasPrefix(String(char)) {
+                    if !lineStart || (afterPrefix < buffer.endIndex && !buffer[afterPrefix...].hasPrefix(String(char))) {
                         emitContent(buffer, into: &events)
                         buffer.removeAll(keepingCapacity: true)
                         lineStart = false
@@ -285,14 +285,14 @@ extension LocalAPICore {
                         continue loop
                     case .fence(let char):
                         let prefixEnd = LocalAPICore.skipFencePrefix(in: buffer, from: buffer.startIndex)
-                        if prefixEnd > buffer.startIndex {
-                            emitContent(String(buffer[..<prefixEnd]), into: &events)
-                            buffer.removeSubrange(..<prefixEnd)
-                        }
-                        let run = leadingRunCount(in: buffer, matching: char)
+                        let run = leadingRunCount(in: String(buffer[prefixEnd...]), matching: char)
                         if run < 3 {
-                            // Could still grow to a 3-char fence on next chunk.
-                            if buffer.count == run { break loop }
+                            // Hold indentation and partial fence markers until we know whether this opens a fence.
+                            if buffer.index(prefixEnd, offsetBy: run) == buffer.endIndex { break loop }
+                            if prefixEnd > buffer.startIndex {
+                                emitContent(String(buffer[..<prefixEnd]), into: &events)
+                                buffer.removeSubrange(..<prefixEnd)
+                            }
                             let opener = String(buffer.prefix(run))
                             buffer.removeFirst(run)
                             if char == "`" {
@@ -304,7 +304,7 @@ extension LocalAPICore {
                             continue loop
                         }
                         guard let nl = buffer.firstIndex(of: "\n") else {
-                            // Wait for end of fence opening line so content stays framed.
+                            // Wait for the whole opening fence line before emitting indentation or backticks.
                             break loop
                         }
                         let lineEnd = buffer.index(after: nl)

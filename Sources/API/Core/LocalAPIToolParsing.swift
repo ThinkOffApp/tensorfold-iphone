@@ -139,7 +139,7 @@ extension LocalAPICore {
                 }()
                 if isXMLCandidate {
                     if let payload = scanQwenXML(
-                        in: reply, from: afterOpen, allowMissingFunctionClose: allowRepair, allowBareTag: true
+                        in: reply, from: afterOpen, allowMissingFunctionClose: allowRepair, allowBareTag: true, allowed: allowed
                     ), let tool = allowed[payload.name] {
                         let args = payload.jsonObject.map { coerceObject($0, tool: tool) }
                             ?? coerceXMLArguments(payload.parameters, tool: tool)
@@ -192,8 +192,9 @@ extension LocalAPICore {
                     index = next
                     continue
                 }
-                // Rejected or cut <tool_call> block: treat plain prose mentions as text, and never
-                // skip across a markdown fence or another <tool_call> opener when recovering.
+                // Rejected or cut <tool_call> block: treat plain prose mentions as text, and skip a
+                // rejected call to its matching </tool_call> (counting nesting depth) so nested examples
+                // inside a broken or cut call are never executed.
                 let openEnd = reply.index(index, offsetBy: openLen)
                 let looksLikeCallBody: Bool = {
                     if isXMLCandidate { return true }
@@ -201,8 +202,19 @@ extension LocalAPICore {
                     let ch = reply[afterOpen]
                     if ch == "{" || ch == "[" || ch == "*" || ch == "_" || ch == "/" || ch == "<" { return true }
                     let rem = reply[afterOpen...]
-                    return rem.hasPrefix("<tool ") || rem.hasPrefix("<function=")
-                        || rem.hasPrefix("function=") || rem.hasPrefix("functions.")
+                    if rem.hasPrefix("<tool ") || rem.hasPrefix("<function=")
+                        || rem.hasPrefix("function=") || rem.hasPrefix("functions.") {
+                        return true
+                    }
+                    let nameEnd = rem.firstIndex(where: { !$0.isLetter && !$0.isNumber && $0 != "_" && $0 != "-" && $0 != "." }) ?? reply.endIndex
+                    let candidateName = String(reply[afterOpen..<nameEnd])
+                    if !candidateName.isEmpty, allowed[candidateName] != nil {
+                        let afterName = skipWhitespace(in: reply, from: nameEnd)
+                        if afterName < reply.endIndex && (reply[afterName] == "(" || reply[afterName] == "{") {
+                            return true
+                        }
+                    }
+                    return false
                 }()
                 if !looksLikeCallBody {
                     justClosedToolCall = false
@@ -211,25 +223,11 @@ extension LocalAPICore {
                     index = openEnd
                     continue
                 }
-                if allowRepair {
-                    if let fallbackEnd = ["</tool_calls>", "</tool_call>", "</tool>"]
-                        .compactMap({ reply.range(of: $0, range: afterOpen..<reply.endIndex)?.upperBound })
-                        .min() {
-                        let span = reply[afterOpen..<fallbackEnd]
-                        let crossesBoundary = span.contains("```") || span.contains("~~~")
-                            || span.contains("<tool_call>") || span.contains("<tool_calls>")
-                        if !crossesBoundary {
-                            justClosedToolCall = false
-                            prose.append(contentsOf: reply[index..<fallbackEnd])
-                            prevChar = reply[reply.index(before: fallbackEnd)]
-                            index = fallbackEnd
-                            continue
-                        }
-                    }
+                if allowRepair, let fallbackEnd = matchingToolCallCloseEnd(in: reply, from: afterOpen) {
                     justClosedToolCall = false
-                    prose.append(contentsOf: reply[index..<openEnd])
-                    prevChar = reply[reply.index(before: openEnd)]
-                    index = openEnd
+                    prose.append(contentsOf: reply[index..<fallbackEnd])
+                    prevChar = reply[reply.index(before: fallbackEnd)]
+                    index = fallbackEnd
                     continue
                 }
                 if !calls.isEmpty { break }
@@ -239,7 +237,7 @@ extension LocalAPICore {
 
             // 5. Bare <function=NAME>...</function> (if engine stripped <tool_call>).
             if slice.hasPrefix("<function=") {
-                if let payload = scanQwenXML(in: reply, from: index, allowMissingFunctionClose: allowRepair),
+                if let payload = scanQwenXML(in: reply, from: index, allowMissingFunctionClose: allowRepair, allowed: allowed),
                    let tool = allowed[payload.name] {
                     let args = payload.jsonObject.map { coerceObject($0, tool: tool) }
                         ?? coerceXMLArguments(payload.parameters, tool: tool)
@@ -326,7 +324,8 @@ extension LocalAPICore {
     }
 
     private static func scanQwenXML(
-        in text: String, from start: String.Index, allowMissingFunctionClose: Bool, allowBareTag: Bool = false
+        in text: String, from start: String.Index, allowMissingFunctionClose: Bool,
+        allowBareTag: Bool = false, allowed: [String: ToolDefinition] = [:]
     ) -> XMLPayload? {
         let functionOpen = "<function=", functionClose = "</function>", funcCloseAlt = "</func>"
         let parameterOpen = "<parameter=", parameterClose = "</parameter>"
@@ -365,6 +364,11 @@ extension LocalAPICore {
            rawName.count >= 2 { rawName = String(rawName.dropFirst().dropLast()) }
         guard !rawName.isEmpty, !rawName.contains(where: \.isWhitespace) else { return nil }
         let funcName = rawName
+        let allowedParamNames: Set<String>? = {
+            guard let props = allowed[funcName]?.parameters?["properties"],
+                  case .object(let map) = props else { return nil }
+            return Set(map.keys.map { $0.lowercased() })
+        }()
         let selfCloseTag = "</\(funcName)>"
         if selfClosing { return XMLPayload(name: funcName, parameters: [], end: index) }
 
@@ -465,6 +469,7 @@ extension LocalAPICore {
             var funcDepth = 0
             var toolDepth = 0
             var closedParam = false
+            var skippedUnpairedParamClose = false
             while cur < text.endIndex {
                 let rem = text[cur...]
                 if rem.hasPrefix("<tool_calls>") || rem.hasPrefix("<tool_call>") {
@@ -490,6 +495,7 @@ extension LocalAPICore {
                             || tail.hasPrefix("<tool_call>") || tail.hasPrefix("<function=")
                         )
                         if endsCall {
+                            if skippedUnpairedParamClose { return nil }
                             parameters.append((name: paramName, value: text[valueStart..<cur]))
                             index = cur
                             closedParam = true
@@ -500,15 +506,24 @@ extension LocalAPICore {
                         cur = text.index(cur, offsetBy: closeLen)
                     }
                 } else if rem.hasPrefix(parameterOpen) {
+                    let afterPOpen = text.index(cur, offsetBy: parameterOpen.count)
+                    let nextName: String? = text[afterPOpen...].firstIndex(of: ">").map {
+                        text[afterPOpen..<$0].trimmingCharacters(in: .whitespacesAndNewlines)
+                    }
+                    let isRealTag = nextName.map { !$0.isEmpty && !$0.contains(where: \.isWhitespace) } ?? false
                     let precededByNewline = cur > valueStart && text[text.index(before: cur)] == "\n"
-                    if funcDepth == 0 && toolDepth == 0 && paramDepth == 1 && precededByNewline {
+                    let matchesSchema = isRealTag && (nextName.map { name in
+                        allowedParamNames == nil || allowedParamNames!.contains(name.lowercased())
+                    } ?? false)
+                    if funcDepth == 0 && toolDepth == 0 && paramDepth == 1 && precededByNewline && matchesSchema {
+                        if skippedUnpairedParamClose { return nil }
                         parameters.append((name: paramName, value: text[valueStart..<cur]))
                         index = cur
                         closedParam = true
                         break
                     }
-                    if funcDepth > 0 || toolDepth > 0 { paramDepth += 1 }
-                    cur = text.index(cur, offsetBy: parameterOpen.count)
+                    if isRealTag && (funcDepth > 0 || toolDepth > 0 || !matchesSchema) { paramDepth += 1 }
+                    cur = afterPOpen
                 } else if rem.hasPrefix(parameterClose) {
                     let closeEnd = text.index(cur, offsetBy: parameterClose.count)
                     if paramDepth > 1 {
@@ -522,6 +537,7 @@ extension LocalAPICore {
                             closedParam = true
                             break
                         }
+                        skippedUnpairedParamClose = true
                         cur = closeEnd
                     }
                 } else if rem.hasPrefix("</tool_calls>") || rem.hasPrefix("</tool_call>") || rem.hasPrefix("</tool>") {
@@ -540,6 +556,7 @@ extension LocalAPICore {
                             || tail.hasPrefix("<tool_result>") || tail.hasPrefix("<tool_result ")
                         )
                         if endsFrame {
+                            if skippedUnpairedParamClose { return nil }
                             parameters.append((name: paramName, value: text[valueStart..<cur]))
                             index = cur
                             closedParam = true
@@ -554,7 +571,7 @@ extension LocalAPICore {
                 }
             }
             if !closedParam {
-                guard allowMissingFunctionClose else { return nil }
+                guard allowMissingFunctionClose && !skippedUnpairedParamClose else { return nil }
                 parameters.append((name: paramName, value: text[valueStart..<text.endIndex]))
                 index = text.endIndex
             }
@@ -570,6 +587,39 @@ extension LocalAPICore {
         if allowBare {
             if slice.hasPrefix("tool_calls>") { return 11 }
             if slice.hasPrefix("tool_call>") { return 10 }
+        }
+        return nil
+    }
+
+    private static func matchingToolCallCloseEnd(in text: String, from start: String.Index) -> String.Index? {
+        var depth = 1
+        var cur = start
+        while cur < text.endIndex {
+            let rem = text[cur...]
+            if rem.hasPrefix("<tool_calls>") {
+                depth += 1
+                cur = text.index(cur, offsetBy: 12)
+            } else if rem.hasPrefix("<tool_call>") {
+                depth += 1
+                cur = text.index(cur, offsetBy: 11)
+            } else if rem.hasPrefix("</tool_calls>") {
+                depth -= 1
+                let end = text.index(cur, offsetBy: 13)
+                if depth == 0 { return end }
+                cur = end
+            } else if rem.hasPrefix("</tool_call>") {
+                depth -= 1
+                let end = text.index(cur, offsetBy: 12)
+                if depth == 0 { return end }
+                cur = end
+            } else if rem.hasPrefix("</tool>") {
+                depth -= 1
+                let end = text.index(cur, offsetBy: 7)
+                if depth == 0 { return end }
+                cur = end
+            } else {
+                cur = text.index(after: cur)
+            }
         }
         return nil
     }

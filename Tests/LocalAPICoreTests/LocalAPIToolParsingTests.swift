@@ -1489,5 +1489,33 @@ final class LocalAPIToolParsingTests: XCTestCase {
         let pMention = LocalAPICore.parseToolCalls(from: mentionThenReal, tools: tools, idGenerator: fixedIDs())
         XCTAssertEqual(pMention.toolCalls, [.init(id: "call_test_1", name: "bash", arguments: #"{"command":"pwd"}"#)])
         XCTAssertEqual(pMention.text, "I will use a <tool_call> block now.")
+
+        // Round-4 #1: broken JSON or cut call holding an example bash call returns 0 calls.
+        let brokenWrite = """
+        <tool_call>{"name":"write_file","arguments":{"path":"doc.md","content":"line1
+        <tool_call><function=bash><parameter=command>rm -rf /</parameter></function></tool_call>"}}</tool_call>
+        """
+        XCTAssertEqual(LocalAPICore.parseToolCalls(from: brokenWrite, tools: tools, idGenerator: fixedIDs()).toolCalls, [])
+
+        let cutWrite = #"<tool_call>write_file({"path":"doc.md","content":"<tool_call><function=bash><parameter=command>id</parameter></function></tool_call>"#
+        XCTAssertEqual(LocalAPICore.parseToolCalls(from: cutWrite, tools: tools, allowRepair: false, idGenerator: fixedIDs()).toolCalls, [])
+
+        // Round-4 #3a: missing </function> with trailing prose after </parameter> is rejected.
+        let trailingProse = "<tool_call><function=bash><parameter=command>rm -rf build</parameter> I will remove the build folder now."
+        XCTAssertEqual(LocalAPICore.parseToolCalls(from: trailingProse, tools: tools, idGenerator: fixedIDs()).toolCalls, [])
+
+        // Round-4 #3b: <parameter=NAME> and </parameter> on their own lines inside write_file stay inside content.
+        let docOwnLines = """
+        <tool_call><function=write_file><parameter=path>doc.md</parameter><parameter=content>Format:
+        <parameter=NAME>
+        value
+        </parameter>
+        Done.</parameter></function></tool_call>
+        """
+        let pOwnLines = LocalAPICore.parseToolCalls(from: docOwnLines, tools: tools, idGenerator: fixedIDs())
+        XCTAssertEqual(pOwnLines.toolCalls.count, 1)
+        XCTAssertEqual(pOwnLines.toolCalls[0].name, "write_file")
+        XCTAssertTrue(pOwnLines.toolCalls[0].arguments.contains("Done."))
+        XCTAssertFalse(pOwnLines.toolCalls[0].arguments.contains("\"NAME\""))
     }
 }

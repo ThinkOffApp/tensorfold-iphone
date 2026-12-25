@@ -744,5 +744,29 @@ final class LocalAPIToolStreamingTests: XCTestCase {
         let d10 = try decodeSSE(LocalAPICore.sseData(for: e10, id: "s10", created: 10) + LocalAPICore.doneEvent)
         XCTAssertEqual(d10.toolCalls, [])
         XCTAssertEqual(d10.content, indentedJSON)
+
+        // Round-4 #2: indented fence split across indentation, backticks, and newline chunks.
+        let splitPieces = [
+            "1. First:\n", "   ", "```", "\n", "   line\n", "   ", "```", "\n",
+            "```\n", #"<tool_call><function=bash><parameter=command>echo nope</parameter></function></tool_call>"#, "\n", "```\n",
+        ]
+        var f11 = LocalAPICore.ToolStreamFilter(tools: tools)
+        var e11: [LocalAPICore.ToolStreamFilter.StreamEvent] = []
+        for piece in splitPieces { e11 += f11.push(piece) }
+        e11 += f11.finish(defaultFinish: "stop", allowRepair: true, idGenerator: fixedIDs())
+        let d11 = try decodeSSE(LocalAPICore.sseData(for: e11, id: "s11", created: 11) + LocalAPICore.doneEvent)
+        XCTAssertEqual(d11.toolCalls, [])
+        XCTAssertEqual(d11.content, splitPieces.joined())
+
+        let splitThenReal = [
+            "1. First:\n", "   ", "```", "\n", "   line\n", "   ", "```", "\n",
+            "<tool_call><function=bash><parameter=command>pwd</parameter></function></tool_call>",
+        ]
+        var f12 = LocalAPICore.ToolStreamFilter(tools: tools)
+        var e12: [LocalAPICore.ToolStreamFilter.StreamEvent] = []
+        for piece in splitThenReal { e12 += f12.push(piece) }
+        e12 += f12.finish(defaultFinish: "stop", allowRepair: true, idGenerator: fixedIDs())
+        let d12 = try decodeSSE(LocalAPICore.sseData(for: e12, id: "s12", created: 12) + LocalAPICore.doneEvent)
+        XCTAssertEqual(d12.toolCalls, [.init(index: 0, id: "call_stream_1", name: "bash", arguments: #"{"command":"pwd"}"#)])
     }
 }
