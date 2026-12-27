@@ -70,7 +70,7 @@ struct LocalAPIView: View {
                     } header: {
                         Text("Try it from a computer on the same Wi-Fi")
                     } footer: {
-                        Text("One question at a time; while the model answers one, others get “busy”. "
+                        Text("One question at a time; while the model answers one, up to 8 others wait in line (or get “busy” if full). "
                              + "\(api.served) answered since the app opened" + (api.lastCaller.map { ", last from \($0)" } ?? "")
                              + (api.lastTokensPerSecond > 0 ? String(format: ", last at %.1f tokens/s.", api.lastTokensPerSecond) : "."))
                     }

@@ -903,6 +903,7 @@ struct ContentView: View {
             #endif
             chat.load()
             localAPI.chat = chat
+            localAPI.ownerBusy = { [voice] in voice.inConversation }
             #if SENSORS_ENABLED
             room.sceneActive(scenePhase == .active)
             room.attach(chat: chat, voice: voice)
@@ -944,6 +945,7 @@ struct ContentView: View {
             .receive(on: DispatchQueue.main)) { _ in thermal = ProcessInfo.processInfo.thermalState }
         // Room listening keeps its words out of the composer (they go to the room).
         .onChange(of: voice.transcript) { _, heard in if !voice.listeningForRoom { input = heard } }
+        .onChange(of: input) { _, text in localAPI.noteOwnerTyping(!text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty) }
         #if SENSORS_ENABLED
         .onChange(of: voice.mode) { _, mode in if mode != .idle { sensors.stopSounds(); sensors.sonar.stop() } }
         // Face to face and the sensors' own microphone users never run together.
