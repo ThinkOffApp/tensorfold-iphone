@@ -101,6 +101,9 @@ final class LocalAPICoreTests: XCTestCase {
         XCTAssertEqual(entry["max_model_len"] as? Int, 4096)
         let limits = try XCTUnwrap((entry["capabilities"] as? [String: Any])?["limits"] as? [String: Any])
         XCTAssertEqual(limits["context_window"] as? Int, 4096)
+        // The tool capabilities stay beside the context window.
+        XCTAssertEqual(limits["tools"] as? Bool, true)
+        XCTAssertEqual((entry["capabilities"] as? [String: Any])?["text_generation"] as? Bool, true)
     }
 
     // MARK: - Phase 1: Request Decoding (tools, tool_choice, tool messages, JSONValue)

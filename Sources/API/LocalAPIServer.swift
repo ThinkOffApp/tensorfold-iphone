@@ -383,6 +383,7 @@ final class LocalAPIServer: ObservableObject {
         let text = Accumulator()
         let streamFilter = StreamFilterBox(tools: parsed.tools, toolChoice: parsed.toolChoice)
         let trackTools = !parsed.tools.isEmpty && parsed.toolChoice != .none
+        let contextWindow = chat.activeContextTokens   // 16K when extended context is on
         let refusal = chat.serveAPI(
             prompt: LocalAPICore.prompt(for: parsed.messages, tools: parsed.tools, toolChoice: parsed.toolChoice),
             maxTokens: parsed.maxTokens,
@@ -409,7 +410,7 @@ final class LocalAPIServer: ObservableObject {
             },
             done: { stats, endedCleanly in
                 let finish = (stats.generatedTokens >= parsed.maxTokens
-                              || stats.contextTokens >= ChatSession.contextTokens) ? "length" : "stop"
+                              || stats.contextTokens >= contextWindow) ? "length" : "stop"
                 let allowRepair = endedCleanly && !stoppedForToolResult.isSet && finish == "stop"
                 if stats.rc != 0 && text.value.isEmpty {
                     let body = LocalAPICore.error(status: 500, "The model stopped with an error: \(stats.errorName)", type: "server_error")

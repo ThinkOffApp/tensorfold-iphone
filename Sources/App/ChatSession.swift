@@ -1950,7 +1950,7 @@ extension ChatSession {
     /// One local-API request as one turn on a fresh model context (the engine keeps one chat's history, and a caller's
     /// conversation is not the one on screen). The chat on screen stays as it is and is given back to the model, as with
     /// a long chat, with the next chat message. `onPiece` returns true to stop (the caller went away); Stop in the app
-    /// also stops it. `done` runs on the engine queue.
+    /// also stops it. `done` runs on the main thread, once the next request can start.
     func serveAPI(prompt: String, maxTokens: Int, temperature: Float,
                   onPiece: @escaping (String) -> Bool,
                   done: @escaping (TurnStats, Bool) -> Void) -> APIRefusal? {
