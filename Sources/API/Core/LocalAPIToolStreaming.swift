@@ -49,14 +49,23 @@ extension LocalAPICore {
                 return [.content(piece)]
             case .capturingTool, .bufferingLeadingJSON:
                 buffer += piece
-                if case .capturingTool = state, !shouldStopGeneration, hasHallucinatedToolResultAfterClose(buffer) {
-                    shouldStopGeneration = true
-                }
+                if case .capturingTool = state { checkForInventedToolResult(newCharacters: piece.count) }
                 return []
             default:
                 buffer += piece
-                return drain()
+                let events = drain()
+                if case .capturingTool = state { checkForInventedToolResult(newCharacters: buffer.count) }
+                return events
             }
+        }
+
+        /// Reads the whole call only when the new characters complete a `<tool_result` tag. Reading it for every piece
+        /// made a long call slower and slower while the model wrote it.
+        private mutating func checkForInventedToolResult(newCharacters: Int) {
+            let tag = "<tool_result"
+            // The tag counts only with the ">" or space after it, so the part before the new characters is a whole tag long.
+            guard !shouldStopGeneration, buffer.suffix(newCharacters + tag.count).contains(tag) else { return }
+            shouldStopGeneration = hasHallucinatedToolResultAfterClose(buffer)
         }
 
         public mutating func finish(

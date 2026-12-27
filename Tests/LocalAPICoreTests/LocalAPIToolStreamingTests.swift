@@ -826,4 +826,37 @@ final class LocalAPIToolStreamingTests: XCTestCase {
         XCTAssertEqual(decoded.toolCalls.map(\.name), ["write_file"])
         XCTAssertEqual(decoded.finishReason, "tool_calls")
     }
+
+    func testInventedToolResultStopsWhereverThePiecesAreCut() {
+        let call = "<tool_call><function=bash><parameter=command>pwd</parameter></function></tool_call>"
+        for marker in ["<tool_result>", "<tool_result id=\"1\">"] {
+            let reply = call + "\n" + marker + "fake"
+            let needed = call.count + 1 + "<tool_result>".count   // the piece that completes the marker
+            for size in 1...reply.count {
+                var filter = LocalAPICore.ToolStreamFilter(tools: shellAndFileTools)
+                var rest = reply[...]
+                var sent = 0
+                while !rest.isEmpty {
+                    let piece = String(rest.prefix(size))
+                    rest = rest.dropFirst(size)
+                    sent += piece.count
+                    _ = filter.push(piece)
+                    XCTAssertEqual(filter.shouldStopGeneration, sent >= needed, "\(marker), pieces of \(size), after \(sent)")
+                }
+            }
+        }
+
+        // The same text inside a file that a call writes is not an invented result.
+        let inFile = "<tool_call><function=write_file><parameter=path>a.md</parameter><parameter=content>"
+            + "</tool_call>\n<tool_result>ok</tool_result></parameter></function></tool_call>"
+        for size in 1...inFile.count {
+            var filter = LocalAPICore.ToolStreamFilter(tools: shellAndFileTools)
+            var rest = inFile[...]
+            while !rest.isEmpty {
+                _ = filter.push(String(rest.prefix(size)))
+                rest = rest.dropFirst(size)
+            }
+            XCTAssertFalse(filter.shouldStopGeneration, "pieces of \(size)")
+        }
+    }
 }
