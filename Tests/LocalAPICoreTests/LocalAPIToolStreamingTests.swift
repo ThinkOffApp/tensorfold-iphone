@@ -781,4 +781,49 @@ final class LocalAPIToolStreamingTests: XCTestCase {
             XCTAssertEqual(decoded.content, pieces.joined(), mark)
         }
     }
+
+    private var shellAndFileTools: [LocalAPICore.ToolDefinition] {
+        [
+            LocalAPICore.ToolDefinition(name: "bash", parameters: [
+                "type": .string("object"),
+                "properties": .object(["command": .object(["type": .string("string")])]),
+            ]),
+            LocalAPICore.ToolDefinition(name: "write_file", parameters: [
+                "type": .string("object"),
+                "properties": .object([
+                    "path": .object(["type": .string("string")]),
+                    "content": .object(["type": .string("string")]),
+                ]),
+            ]),
+        ]
+    }
+
+    /// While a call is held back there is nothing to show the caller, so the server sends `keepAlive` for each piece:
+    /// only a send that fails tells it that the caller has left. It has to be an SSE comment, which clients skip.
+    func testKeepAliveIsACommentThatClientsSkip() throws {
+        let call = "<tool_call><function=write_file><parameter=path>a.txt</parameter><parameter=content>"
+            + String(repeating: "line\n", count: 50) + "</parameter></function></tool_call>"
+        var filter = LocalAPICore.ToolStreamFilter(tools: shellAndFileTools)
+        var wire = LocalAPICore.event(LocalAPICore.roleChunk(id: "k1", created: 1))
+        var held = 0
+        for ch in call {
+            let events = filter.push(String(ch))
+            if events.isEmpty { held += 1 }
+            wire += events.isEmpty ? LocalAPICore.keepAlive : LocalAPICore.sseData(for: events, id: "k1", created: 1)
+        }
+        XCTAssertEqual(held, call.count)
+        wire += LocalAPICore.sseData(for: filter.finish(defaultFinish: "stop", idGenerator: fixedIDs()), id: "k1", created: 1)
+        wire += LocalAPICore.doneEvent
+
+        let text = try XCTUnwrap(String(data: LocalAPICore.keepAlive, encoding: .utf8))
+        XCTAssertTrue(text.hasPrefix(":"))
+        XCTAssertTrue(text.hasSuffix("\n\n"))
+        XCTAssertFalse(text.contains("data:"))
+        // What a client does with the stream: lines that start with a colon are dropped.
+        let kept = String(decoding: wire, as: UTF8.self).components(separatedBy: "\n\n")
+            .filter { !$0.isEmpty && !$0.hasPrefix(":") }.map { $0 + "\n\n" }.joined()
+        let decoded = try decodeSSE(Data(kept.utf8))
+        XCTAssertEqual(decoded.toolCalls.map(\.name), ["write_file"])
+        XCTAssertEqual(decoded.finishReason, "tool_calls")
+    }
 }

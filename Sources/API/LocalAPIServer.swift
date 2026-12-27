@@ -392,7 +392,9 @@ final class LocalAPIServer: ObservableObject {
                 text.add(piece)
                 if stream || trackTools {
                     let events = streamFilter.push(piece)
-                    if stream && !events.isEmpty {
+                    if stream && events.isEmpty {
+                        streamSender.send(LocalAPICore.keepAlive)   // a failed send is how a caller who left is noticed
+                    } else if stream {
                         var payload = Data()
                         if !roleSent.isSet {
                             roleSent.set()

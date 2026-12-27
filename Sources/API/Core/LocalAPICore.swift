@@ -76,6 +76,10 @@ public enum LocalAPICore {
 
     public static let doneEvent = Data("data: [DONE]\n\n".utf8)
 
+    /// An SSE comment, which clients skip. Sent while a reply has nothing to show yet (a tool call being held back), so
+    /// that a caller who has left is noticed and the model stops writing for nobody.
+    public static let keepAlive = Data(": keep-alive\n\n".utf8)
+
     static func reason(_ status: Int) -> String {
         switch status {
         case 200: return "OK"
