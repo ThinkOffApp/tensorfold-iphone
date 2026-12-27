@@ -112,6 +112,7 @@ extension LocalAPICore {
                 toolChoice: toolChoice,
                 allowRepair: allowRepair,
                 allowWholeReplyFallback: !emittedAnyText,
+                precedingCharacter: prevChar,
                 idGenerator: idGenerator
             )
             var events: [StreamEvent] = []

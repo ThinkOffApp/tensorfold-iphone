@@ -859,4 +859,31 @@ final class LocalAPIToolStreamingTests: XCTestCase {
             XCTAssertFalse(filter.shouldStopGeneration, "pieces of \(size)")
         }
     }
+
+    func testStrayBackticksInsideALineKeepTheStreamedCall() throws {
+        let call = "<function=bash><parameter=command>ls</parameter></function>"
+        for lead in ["42 ```", "Done.</tool>```", "Run it: ``` ", "First line\nthen ````"] {
+            let reply = lead + call
+            let whole = LocalAPICore.parseToolCalls(from: reply, tools: shellAndFileTools, idGenerator: fixedIDs())
+            XCTAssertEqual(whole.toolCalls.map(\.arguments), [#"{"command":"ls"}"#], lead)
+            var filter = LocalAPICore.ToolStreamFilter(tools: shellAndFileTools)
+            var events: [LocalAPICore.ToolStreamFilter.StreamEvent] = []
+            for ch in reply { events += filter.push(String(ch)) }
+            events += filter.finish(defaultFinish: "stop", idGenerator: fixedIDs())
+            let decoded = try decodeSSE(LocalAPICore.sseData(for: events, id: "b1", created: 1) + LocalAPICore.doneEvent)
+            XCTAssertEqual(decoded.toolCalls.map(\.arguments), [#"{"command":"ls"}"#], lead)
+            XCTAssertEqual(decoded.finishReason, "tool_calls", lead)
+        }
+
+        // At the start of a line the same backticks open a fence, and an example inside a fence stays text.
+        let fenced = "Example:\n```\n" + call
+        XCTAssertEqual(LocalAPICore.parseToolCalls(from: fenced, tools: shellAndFileTools).toolCalls, [])
+        var filter = LocalAPICore.ToolStreamFilter(tools: shellAndFileTools)
+        var events: [LocalAPICore.ToolStreamFilter.StreamEvent] = []
+        for ch in fenced { events += filter.push(String(ch)) }
+        events += filter.finish(defaultFinish: "stop", idGenerator: fixedIDs())
+        let decoded = try decodeSSE(LocalAPICore.sseData(for: events, id: "b2", created: 1) + LocalAPICore.doneEvent)
+        XCTAssertEqual(decoded.toolCalls, [])
+        XCTAssertEqual(decoded.content, fenced)
+    }
 }

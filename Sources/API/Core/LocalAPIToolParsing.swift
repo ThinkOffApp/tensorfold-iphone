@@ -18,12 +18,16 @@ extension LocalAPICore {
     ///
     /// Never references phone-local tool lists: only caller-supplied `tools` (further narrowed by
     /// `toolChoice == .function(name)`) are accepted.
+    ///
+    /// `precedingCharacter` is the character before `reply` when `reply` is the rest of a longer text (nil at its start):
+    /// backticks open a fence only at the start of a line.
     public static func parseToolCalls(
         from reply: String,
         tools: [ToolDefinition],
         toolChoice: ToolChoice = .auto,
         allowRepair: Bool = true,
         allowWholeReplyFallback: Bool = true,
+        precedingCharacter: Character? = nil,
         idGenerator: () -> String = LocalAPICore.newToolCallID
     ) -> ParsedReply {
         guard !tools.isEmpty, toolChoice != .none else {
@@ -50,7 +54,7 @@ extension LocalAPICore {
         var calls: [ToolCall] = []
         var justClosedToolCall = false
         var index = reply.startIndex
-        var prevChar: Character?
+        var prevChar = precedingCharacter
 
         while index < reply.endIndex {
             let slice = reply[index...]
