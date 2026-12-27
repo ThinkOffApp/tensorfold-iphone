@@ -212,8 +212,14 @@ public enum LocalAPICore {
 
     public static let modelID = "qwen4-35b-a3b"
 
-    public static func models(created: Int) -> [String: Any] {
-        ["object": "list", "data": [["id": modelID, "object": "model", "created": created, "owned_by": "localfrontier"]]]
+    public static func models(created: Int, contextWindow: Int? = nil) -> [String: Any] {
+        var entry: [String: Any] = ["id": modelID, "object": "model", "created": created, "owned_by": "localfrontier"]
+        if let contextWindow {
+            entry["context_length"] = contextWindow
+            entry["max_model_len"] = contextWindow
+            entry["capabilities"] = ["limits": ["context_window": contextWindow]]
+        }
+        return ["object": "list", "data": [entry]]
     }
 
     public static func completion(id: String, created: Int, text: String, finish: String,
