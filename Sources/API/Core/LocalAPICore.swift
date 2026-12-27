@@ -156,6 +156,7 @@ public enum LocalAPICore {
 
     public enum JSONValue: Equatable, Sendable {
         case null, bool(Bool), int(Int), double(Double), string(String)
+        case uint(UInt64)   // only whole numbers above Int.max (64-bit IDs and hashes)
         case array([JSONValue]), object([String: JSONValue])
 
         public init?(any: Any) {
@@ -167,7 +168,8 @@ public enum LocalAPICore {
                 else if CFNumberIsFloatType(n) {
                     guard n.doubleValue.isFinite else { return nil }
                     self = .double(n.doubleValue)
-                } else { self = .int(n.intValue) }
+                } else if NSNumber(value: n.intValue).compare(n) == .orderedSame { self = .int(n.intValue) }
+                else { self = .uint(n.uint64Value) }
             } else if let s = any as? String {
                 self = .string(s)
             } else if let a = any as? [Any] {
@@ -194,6 +196,7 @@ public enum LocalAPICore {
             case .null: return NSNull()
             case .bool(let b): return NSNumber(value: b)
             case .int(let i): return NSNumber(value: i)
+            case .uint(let u): return NSNumber(value: u)
             case .double(let d): return NSNumber(value: d)
             case .string(let s): return s
             case .array(let a): return a.map { $0.toFoundation() }
@@ -206,6 +209,7 @@ public enum LocalAPICore {
             case .null: return "null"
             case .bool(let b): return b ? "true" : "false"
             case .int(let i): return String(i)
+            case .uint(let u): return String(u)
             case .double(let d): return d.isFinite ? Self.encodeFragment([d]) ?? "null" : "null"
             case .string(let s): return Self.encodeFragment([s]) ?? "\"\""
             case .array(let a): return "[" + a.map { $0.jsonString() }.joined(separator: ",") + "]"

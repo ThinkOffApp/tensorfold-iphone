@@ -159,6 +159,7 @@ extension LocalAPICore {
 
     private static func parseNumber(_ text: String, integerOnly: Bool) -> JSONValue? {
         if let i = Int(text) { return .int(i) }
+        if let u = UInt64(text) { return .uint(u) }
         guard let d = Double(text), d.isFinite else { return nil }
         if let i = decimalInteger(text) { return .int(i) }
         return integerOnly ? nil : .double(d)

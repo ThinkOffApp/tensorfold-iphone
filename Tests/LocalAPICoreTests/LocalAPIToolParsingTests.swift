@@ -1556,4 +1556,29 @@ final class LocalAPIToolParsingTests: XCTestCase {
         XCTAssertTrue(paired[0].arguments.contains(#"celsius\n</parameter>\n\nThat is all."#), paired[0].arguments)
         XCTAssertFalse(paired[0].arguments.contains(#""unit":"#))
     }
+
+    func testWholeNumbersAboveInt64KeepTheirDigits() throws {
+        let get = LocalAPICore.ToolDefinition(name: "get", parameters: [
+            "type": .string("object"),
+            "properties": .object(["n": .object(["type": .string("integer")])]),
+        ])
+        for digits in ["18446744073709551615", "9223372036854775808", "9223372036854775807", "-9223372036854775808"] {
+            for reply in [
+                #"<tool_call>{"name":"get","arguments":{"n":\#(digits)}}</tool_call>"#,
+                #"<tool_call>{"name":"get","arguments":{"n":"\#(digits)"}}</tool_call>"#,
+                "<tool_call><function=get><parameter=n>\(digits)</parameter></function></tool_call>",
+            ] {
+                let calls = LocalAPICore.parseToolCalls(from: reply, tools: [get], idGenerator: fixedIDs()).toolCalls
+                XCTAssertEqual(calls.map(\.arguments), [#"{"n":\#(digits)}"#], reply)
+            }
+
+            // An earlier call that the client sends back with its arguments as an object.
+            let body = #"{"messages":[{"role":"user","content":"hi"},{"role":"assistant","content":null,"tool_calls":[{"id":"c1","type":"function","function":{"name":"get","arguments":{"n":\#(digits)}}}]},{"role":"tool","tool_call_id":"c1","content":"ok"}]}"#
+            let request = try LocalAPICore.chatRequest(Data(body.utf8)).get()
+            XCTAssertEqual(request.messages[1].toolCalls.map(\.arguments), [#"{"n":\#(digits)}"#])
+
+            let value = try XCTUnwrap(LocalAPICore.JSONValue(any: JSONSerialization.jsonObject(with: Data("[\(digits)]".utf8))))
+            XCTAssertEqual(LocalAPICore.JSONValue(any: value.toFoundation()), value)
+        }
+    }
 }
