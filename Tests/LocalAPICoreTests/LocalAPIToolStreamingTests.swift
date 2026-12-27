@@ -768,5 +768,17 @@ final class LocalAPIToolStreamingTests: XCTestCase {
         e12 += f12.finish(defaultFinish: "stop", allowRepair: true, idGenerator: fixedIDs())
         let d12 = try decodeSSE(LocalAPICore.sseData(for: e12, id: "s12", created: 12) + LocalAPICore.doneEvent)
         XCTAssertEqual(d12.toolCalls, [.init(index: 0, id: "call_stream_1", name: "bash", arguments: #"{"command":"pwd"}"#)])
+
+        // Round-5: a list mark that arrives before its space and fence.
+        for mark in ["-", "*", "+", "1."] {
+            let pieces = ["Steps:\n", mark, " ", "~~~", "\n", "  <tool_call><function=bash><parameter=command>echo nope</parameter></function></tool_call>", "\n", "  ~~~", "\n"]
+            var filter = LocalAPICore.ToolStreamFilter(tools: tools)
+            var events: [LocalAPICore.ToolStreamFilter.StreamEvent] = []
+            for piece in pieces { events += filter.push(piece) }
+            events += filter.finish(defaultFinish: "stop", allowRepair: true, idGenerator: fixedIDs())
+            let decoded = try decodeSSE(LocalAPICore.sseData(for: events, id: "s13", created: 13) + LocalAPICore.doneEvent)
+            XCTAssertEqual(decoded.toolCalls, [], mark)
+            XCTAssertEqual(decoded.content, pieces.joined(), mark)
+        }
     }
 }

@@ -1517,5 +1517,43 @@ final class LocalAPIToolParsingTests: XCTestCase {
         XCTAssertEqual(pOwnLines.toolCalls[0].name, "write_file")
         XCTAssertTrue(pOwnLines.toolCalls[0].arguments.contains("Done."))
         XCTAssertFalse(pOwnLines.toolCalls[0].arguments.contains("\"NAME\""))
+
+        // Round-5: a value that only mentions <parameter=NAME> keeps its text, and the next call stays a call.
+        let mentions = """
+        <tool_call>
+        <function=bash>
+        <parameter=command>
+        sed -i 's#<parameter=old>#<parameter=new>#' notes.md
+        </parameter>
+        </function>
+        </tool_call>
+        <tool_call>
+        <function=bash>
+        <parameter=command>
+        git diff
+        </parameter>
+        </function>
+        </tool_call>
+        """
+        XCTAssertEqual(LocalAPICore.parseToolCalls(from: mentions, tools: tools, idGenerator: fixedIDs()).toolCalls.map(\.arguments),
+                       [#"{"command":"sed -i 's#<parameter=old>#<parameter=new>#' notes.md"}"#, #"{"command":"git diff"}"#])
+
+        // Two paired examples on their own lines stay whole.
+        let twoPaired = """
+        <tool_call><function=write_file><parameter=path>doc.md</parameter><parameter=content>
+        <parameter=city>
+        Paris
+        </parameter>
+        <parameter=unit>
+        celsius
+        </parameter>
+
+        That is all.
+        </parameter></function></tool_call>
+        """
+        let paired = LocalAPICore.parseToolCalls(from: twoPaired, tools: tools, idGenerator: fixedIDs()).toolCalls
+        XCTAssertEqual(paired.count, 1)
+        XCTAssertTrue(paired[0].arguments.contains(#"celsius\n</parameter>\n\nThat is all."#), paired[0].arguments)
+        XCTAssertFalse(paired[0].arguments.contains(#""unit":"#))
     }
 }

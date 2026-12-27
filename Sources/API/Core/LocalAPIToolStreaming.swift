@@ -157,7 +157,7 @@ extension LocalAPICore {
                     }
                     // No newline yet: flush safe partial line only if it cannot become a closing fence.
                     let afterPrefix = LocalAPICore.skipFencePrefix(in: buffer, from: buffer.startIndex)
-                    if !lineStart || (afterPrefix < buffer.endIndex && !buffer[afterPrefix...].hasPrefix(String(char))) {
+                    if !lineStart || (afterPrefix < buffer.endIndex && !buffer[afterPrefix...].hasPrefix(String(char)) && !["-", "*", "+"].contains(String(buffer[afterPrefix...])) && !buffer[afterPrefix...].allSatisfy({ $0.isNumber || $0 == "." })) {
                         emitContent(buffer, into: &events)
                         buffer.removeAll(keepingCapacity: true)
                         lineStart = false
@@ -398,7 +398,8 @@ extension LocalAPICore {
             if atLineStart {
                 let afterPrefix = LocalAPICore.skipFencePrefix(in: text, from: lineStartIdx)
                 let lineTail = text[afterPrefix...]
-                if lineTail.isEmpty {
+                let digits = lineTail.drop(while: \.isNumber)
+                if lineTail.isEmpty || ["-", "*", "+"].contains(String(lineTail)) || digits.isEmpty || digits == "." {
                     // Hold back a line containing only indentation or list/quote markers so a following fence stays line-aligned.
                     hold = max(hold, text.distance(from: lineStartIdx, to: text.endIndex))
                 } else if lineTail.allSatisfy({ $0 == "`" || $0 == "~" }), lineTail.count < 3 {

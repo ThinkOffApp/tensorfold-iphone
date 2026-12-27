@@ -208,7 +208,7 @@ extension LocalAPICore {
                     }
                     let nameEnd = rem.firstIndex(where: { !$0.isLetter && !$0.isNumber && $0 != "_" && $0 != "-" && $0 != "." }) ?? reply.endIndex
                     let candidateName = String(reply[afterOpen..<nameEnd])
-                    if !candidateName.isEmpty, allowed[candidateName] != nil {
+                    if !candidateName.isEmpty, tools.contains(where: { $0.name == candidateName }) {
                         let afterName = skipWhitespace(in: reply, from: nameEnd)
                         if afterName < reply.endIndex && (reply[afterName] == "(" || reply[afterName] == "{") {
                             return true
@@ -366,7 +366,7 @@ extension LocalAPICore {
         let funcName = rawName
         let allowedParamNames: Set<String>? = {
             guard let props = allowed[funcName]?.parameters?["properties"],
-                  case .object(let map) = props else { return nil }
+                  case .object(let map) = props, !map.isEmpty else { return nil }
             return Set(map.keys.map { $0.lowercased() })
         }()
         let selfCloseTag = "</\(funcName)>"
@@ -470,6 +470,7 @@ extension LocalAPICore {
             var toolDepth = 0
             var closedParam = false
             var skippedUnpairedParamClose = false
+            var inlineOpens = 0
             while cur < text.endIndex {
                 let rem = text[cur...]
                 if rem.hasPrefix("<tool_calls>") || rem.hasPrefix("<tool_call>") {
@@ -522,7 +523,18 @@ extension LocalAPICore {
                         closedParam = true
                         break
                     }
-                    if isRealTag && (funcDepth > 0 || toolDepth > 0 || !matchesSchema) { paramDepth += 1 }
+                    if isRealTag {
+                        let tagEnd = text[afterPOpen...].firstIndex(of: ">")!
+                        let next = text.index(after: tagEnd)
+                        let ownLine = precededByNewline && next < text.endIndex && text[next] == "\n"
+                        // Paired only if, after the first close ahead, this value still has its own close.
+                        let paired = ownLine && !matchesSchema && text.range(of: parameterClose, range: next..<text.endIndex).map { close in
+                            firstTagDistance(in: text, from: close.upperBound, target: parameterClose,
+                                             stops: [functionOpen, "<tool_call>", "<tool_calls>"]
+                                                + (allowedParamNames ?? []).map { "\(parameterOpen)\($0)>" }) != nil
+                        } ?? false
+                        if funcDepth > 0 || toolDepth > 0 || paired { paramDepth += 1 } else { inlineOpens += 1 }
+                    }
                     cur = afterPOpen
                 } else if rem.hasPrefix(parameterClose) {
                     let closeEnd = text.index(cur, offsetBy: parameterClose.count)
@@ -531,13 +543,14 @@ extension LocalAPICore {
                         cur = closeEnd
                     } else {
                         let afterClose = skipWhitespace(in: text, from: closeEnd)
+                        if inlineOpens > 0, text[afterClose...].hasPrefix(parameterClose) { inlineOpens -= 1; cur = closeEnd; continue }
                         if afterClose == text.endIndex || text[afterClose] == "<" {
                             parameters.append((name: paramName, value: text[valueStart..<cur]))
                             index = closeEnd
                             closedParam = true
                             break
                         }
-                        skippedUnpairedParamClose = true
+                        if inlineOpens > 0 { inlineOpens -= 1 } else { skippedUnpairedParamClose = true }
                         cur = closeEnd
                     }
                 } else if rem.hasPrefix("</tool_calls>") || rem.hasPrefix("</tool_call>") || rem.hasPrefix("</tool>") {
@@ -610,11 +623,6 @@ extension LocalAPICore {
             } else if rem.hasPrefix("</tool_call>") {
                 depth -= 1
                 let end = text.index(cur, offsetBy: 12)
-                if depth == 0 { return end }
-                cur = end
-            } else if rem.hasPrefix("</tool>") {
-                depth -= 1
-                let end = text.index(cur, offsetBy: 7)
                 if depth == 0 { return end }
                 cur = end
             } else {
