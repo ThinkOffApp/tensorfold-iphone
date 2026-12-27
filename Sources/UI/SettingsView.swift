@@ -101,6 +101,30 @@ struct SettingsView: View {
                                 )
                                 .disabled(busy)
                                 .opacity(busy ? 0.5 : 1)
+
+                                if ExtendedContext.supportedOnThisDevice {
+                                    rowDivider
+                                    toggleRow(
+                                        icon: "text.alignleft",
+                                        title: "Extended context (16K)",
+                                        subtitle: "Longer chats and documents · ~330 MB more RAM · much faster in Fast mode",
+                                        isOn: Binding(
+                                            get: { chat.extendedContext },
+                                            set: { chat.setExtendedContext($0) }
+                                        )
+                                    )
+                                    .disabled(busy)
+                                    .opacity(busy ? 0.5 : 1)
+
+                                    if chat.extendedContext && chat.activeContextTokens < 16_384 && chat.phase == .ready {
+                                        Text("Using 4K right now (free memory below 5.6 GB).")
+                                            .font(.caption)
+                                            .foregroundStyle(.white.opacity(0.55))
+                                            .padding(.leading, 56)
+                                            .padding(.trailing, 16)
+                                            .padding(.bottom, 10)
+                                    }
+                                }
                             }
 
                             if !chat.selectedModel.isSmall {

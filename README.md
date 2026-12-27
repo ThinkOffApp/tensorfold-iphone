@@ -148,7 +148,7 @@ Measured on an **iPhone 16 Pro Max** on **8 and 9 Dec 2026** (see [docs/ios-phon
 > [!IMPORTANT]
 > - The app needs Apple's `com.apple.developer.kernel.increased-memory-limit` entitlement for Qwen4's full speed (paid Apple Developer account). With less memory it picks a smaller expert cache by itself and is slower.
 > - On its first load Qwen4 writes helper files beside the model, so that later loads take seconds. In Fast mode they take about 9 GB of extra storage.
-> - A question and its answer share 4,096 tokens.
+> - A question and its answer share 4,096 tokens by default (10+ GiB devices have an opt-in 16K setting in Settings).
 
 ---
 
