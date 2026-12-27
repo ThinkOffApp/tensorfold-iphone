@@ -316,12 +316,12 @@ final class LocalAPIToolStreamingTests: XCTestCase {
     func testUnknownToolAndLeadingJSONFallback() throws {
         let tools = [LocalAPICore.ToolDefinition(name: "ping")]
 
-        // Unknown tool flushes safely as content with finish_reason "stop".
+        // Unknown tool is suppressed from streamed content with finish_reason "stop".
         let unknown = "<tool_call><function=delete_all></function></tool_call>"
         var f1 = LocalAPICore.ToolStreamFilter(tools: tools)
         let e1 = f1.push(unknown) + f1.finish(defaultFinish: "stop", idGenerator: fixedIDs())
         let d1 = try decodeSSE(LocalAPICore.sseData(for: e1, id: "c8", created: 8) + LocalAPICore.doneEvent)
-        XCTAssertEqual(d1.content, unknown)
+        XCTAssertEqual(d1.content, "")
         XCTAssertEqual(d1.finishReason, "stop")
         XCTAssertTrue(d1.toolCalls.isEmpty)
 
@@ -386,7 +386,7 @@ final class LocalAPIToolStreamingTests: XCTestCase {
         let d1 = try decodeSSE(LocalAPICore.sseData(for: e1, id: "c13", created: 13) + LocalAPICore.doneEvent)
         XCTAssertTrue(d1.toolCalls.isEmpty)
         XCTAssertEqual(d1.finishReason, "length")
-        XCTAssertEqual(d1.content, cutOff)
+        XCTAssertEqual(d1.content, "")
 
         // Bare "tool_call>" (missing leading "<") does not leak into streamed content.
         let bare = "Working.\ntool_call>\n<function=run_shell>\n<parameter=command>ls</parameter>\n</function>\n</tool_call>"
@@ -1043,6 +1043,153 @@ final class LocalAPIToolStreamingTests: XCTestCase {
                     "cut prefix emitted bash on \(label) at len \(prefix.count): \(prefix)"
                 )
             }
+        }
+    }
+
+    func testWallbotLeakedToolCallAndInvokeSuppression() throws {
+        let gather = LocalAPICore.ToolDefinition(
+            name: "gather",
+            parameters: [
+                "type": .string("object"),
+                "properties": .object(["count": .object(["type": .string("integer")])]),
+            ]
+        )
+        let place = LocalAPICore.ToolDefinition(
+            name: "place",
+            parameters: [
+                "type": .string("object"),
+                "properties": .object([
+                    "block": .object(["type": .string("string")]),
+                    "x": .object(["type": .string("integer")]),
+                ]),
+            ]
+        )
+        let tools = [gather, place]
+
+        func assertAllChunkSizes(_ raw: String, finish: String, allowRepair: Bool, check: (DecodedStream, Int) -> Void) throws {
+            for chunkSize in [1, 2, 3, 5, 7, max(1, raw.count)] {
+                var filter = LocalAPICore.ToolStreamFilter(tools: tools)
+                var events: [LocalAPICore.ToolStreamFilter.StreamEvent] = []
+                var cur = raw.startIndex
+                while cur < raw.endIndex {
+                    let end = raw.index(cur, offsetBy: chunkSize, limitedBy: raw.endIndex) ?? raw.endIndex
+                    events += filter.push(String(raw[cur..<end]))
+                    cur = end
+                }
+                events += filter.finish(defaultFinish: finish, allowRepair: allowRepair, idGenerator: fixedIDs())
+                let decoded = try decodeSSE(LocalAPICore.sseData(for: events, id: "wb", created: 1) + LocalAPICore.doneEvent)
+                check(decoded, chunkSize)
+            }
+        }
+
+        // 1. Prose + truncated <tool_call>\n<function=gather>... at finish="length" keeps prose, drops <tool_call>.
+        let proseCut = "Gathering now.\n<tool_call>\n<function=gather>\n<parameter=count>10</parameter>"
+        try assertAllChunkSizes(proseCut, finish: "length", allowRepair: false) { d, sz in
+            XCTAssertTrue(d.toolCalls.isEmpty, "chunk \(sz)")
+            XCTAssertEqual(d.finishReason, "length", "chunk \(sz)")
+            XCTAssertEqual(d.content, "Gathering now.\n", "chunk \(sz)")
+            XCTAssertFalse(d.content.contains("<tool_call"), "chunk \(sz)")
+            XCTAssertFalse(d.content.contains("<function="), "chunk \(sz)")
+        }
+
+        // 2. Single-line <tool_call> <function=place> <parameter=block> torch: stop parses, length suppresses.
+        let placeSingle = "<tool_call> <function=place> <parameter=block> torch"
+        try assertAllChunkSizes(placeSingle, finish: "stop", allowRepair: true) { d, sz in
+            XCTAssertEqual(d.content, "", "chunk \(sz)")
+            XCTAssertEqual(d.finishReason, "tool_calls", "chunk \(sz)")
+            XCTAssertEqual(d.toolCalls, [.init(index: 0, id: "call_stream_1", name: "place", arguments: #"{"block":"torch"}"#)], "chunk \(sz)")
+        }
+        try assertAllChunkSizes(placeSingle, finish: "length", allowRepair: false) { d, sz in
+            XCTAssertTrue(d.toolCalls.isEmpty, "chunk \(sz)")
+            XCTAssertEqual(d.finishReason, "length", "chunk \(sz)")
+            XCTAssertEqual(d.content, "", "chunk \(sz)")
+        }
+
+        // 3. Space-separated sibling <parameter=NAME> parses cleanly.
+        let placeTwo = "<tool_call> <function=place> <parameter=block> torch <parameter=x> 10"
+        try assertAllChunkSizes(placeTwo, finish: "stop", allowRepair: true) { d, sz in
+            XCTAssertEqual(d.content, "", "chunk \(sz)")
+            XCTAssertEqual(d.finishReason, "tool_calls", "chunk \(sz)")
+            XCTAssertEqual(d.toolCalls.count, 1, "chunk \(sz)")
+            XCTAssertEqual(d.toolCalls.first?.name, "place", "chunk \(sz)")
+            XCTAssertEqual(d.toolCalls.first?.arguments, #"{"block":"torch","x":10}"#, "chunk \(sz)")
+        }
+
+        // 4. Nameless JSON inside <tool_call> is suppressed.
+        let nameless = #"<tool_call>{"ring":"outer","height":2}</tool_call>"#
+        try assertAllChunkSizes(nameless, finish: "stop", allowRepair: true) { d, sz in
+            XCTAssertTrue(d.toolCalls.isEmpty, "chunk \(sz)")
+            XCTAssertEqual(d.finishReason, "stop", "chunk \(sz)")
+            XCTAssertEqual(d.content, "", "chunk \(sz)")
+        }
+
+        // 5. Malformed hybrid <tool_call>\n{return_to_surface>\n</tool_call>\n<invoke>return_home</invoke> is suppressed.
+        let hybrid = "<tool_call>\n{return_to_surface>\n</tool_call>\n<invoke>return_home</invoke>"
+        try assertAllChunkSizes(hybrid, finish: "stop", allowRepair: true) { d, sz in
+            XCTAssertTrue(d.toolCalls.isEmpty, "chunk \(sz)")
+            XCTAssertEqual(d.finishReason, "stop", "chunk \(sz)")
+            XCTAssertEqual(d.content, "", "chunk \(sz)")
+        }
+
+        // 6. Standalone <invoke> and prose + <invoke> suppress <invoke> while preserving prose.
+        try assertAllChunkSizes("<invoke>return_home</invoke>", finish: "stop", allowRepair: true) { d, sz in
+            XCTAssertTrue(d.toolCalls.isEmpty, "chunk \(sz)")
+            XCTAssertEqual(d.content, "", "chunk \(sz)")
+        }
+        try assertAllChunkSizes("Heading back.\n<invoke>return_home</invoke>", finish: "stop", allowRepair: true) { d, sz in
+            XCTAssertTrue(d.toolCalls.isEmpty, "chunk \(sz)")
+            XCTAssertEqual(d.content, "Heading back.\n", "chunk \(sz)")
+            XCTAssertFalse(d.content.contains("<invoke>"), "chunk \(sz)")
+        }
+
+        // 7. Plain prose mention and fenced XML example are preserved verbatim.
+        let mention = "Use <tool_call> to invoke tools."
+        try assertAllChunkSizes(mention, finish: "stop", allowRepair: true) { d, sz in
+            XCTAssertTrue(d.toolCalls.isEmpty, "chunk \(sz)")
+            XCTAssertEqual(d.content, mention, "chunk \(sz)")
+        }
+        let fenced = "Example:\n```xml\n<tool_call><function=place><parameter=block>torch</parameter></function></tool_call>\n```"
+        try assertAllChunkSizes(fenced, finish: "stop", allowRepair: true) { d, sz in
+            XCTAssertTrue(d.toolCalls.isEmpty, "chunk \(sz)")
+            XCTAssertEqual(d.content, fenced, "chunk \(sz)")
+        }
+        // 8. Mentioning another schema parameter tag inside a closed value must NOT split the parameter.
+        let writeFile = LocalAPICore.ToolDefinition(
+            name: "write_file",
+            parameters: [
+                "type": .string("object"),
+                "properties": .object([
+                    "path": .object(["type": .string("string")]),
+                    "content": .object(["type": .string("string")]),
+                ]),
+            ]
+        )
+        let crossParam = "<tool_call><function=write_file><parameter=path>a.md</parameter><parameter=content>Use the <parameter=path> tag</parameter></function></tool_call>"
+        for sz in [1, 2, 3, 5, 7, crossParam.count] {
+            var filter = LocalAPICore.ToolStreamFilter(tools: [writeFile])
+            var events: [LocalAPICore.ToolStreamFilter.StreamEvent] = []
+            var rest = crossParam[...]
+            while !rest.isEmpty {
+                events += filter.push(String(rest.prefix(sz)))
+                rest = rest.dropFirst(sz)
+            }
+            events += filter.finish(defaultFinish: "stop", allowRepair: true, idGenerator: fixedIDs())
+            let d = try decodeSSE(LocalAPICore.sseData(for: events, id: "cp", created: 1) + LocalAPICore.doneEvent)
+            XCTAssertEqual(d.toolCalls.count, 1, "chunk \(sz)")
+            XCTAssertEqual(d.toolCalls.first?.name, "write_file", "chunk \(sz)")
+            XCTAssertEqual(d.toolCalls.first?.arguments, #"{"content":"Use the <parameter=path> tag","path":"a.md"}"#, "chunk \(sz)")
+        }
+
+        // 9. Plain prose mentioning <invoke> or <function= stays intact across chunk sizes.
+        let invokeProse = "In XML, <invoke> opens a call. Then you add parameters."
+        try assertAllChunkSizes(invokeProse, finish: "stop", allowRepair: true) { d, sz in
+            XCTAssertTrue(d.toolCalls.isEmpty, "chunk \(sz)")
+            XCTAssertEqual(d.content, invokeProse, "chunk \(sz)")
+        }
+        let funcProse = "In XML, <function= opens a tag. Then you add parameters."
+        try assertAllChunkSizes(funcProse, finish: "stop", allowRepair: true) { d, sz in
+            XCTAssertTrue(d.toolCalls.isEmpty, "chunk \(sz)")
+            XCTAssertEqual(d.content, funcProse, "chunk \(sz)")
         }
     }
 }

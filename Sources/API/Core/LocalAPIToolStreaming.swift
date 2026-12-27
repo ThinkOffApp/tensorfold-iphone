@@ -22,8 +22,8 @@ extension LocalAPICore {
             case bufferingLeadingJSON
         }
 
-        private static let openingMarkers = ["<thinking>", "<think>", "<tool_calls>", "tool_calls>", "<tool_call>", "tool_call>", "<function="]
-        private static let toolMarkers = ["<tool_calls>", "tool_calls>", "<tool_call>", "tool_call>", "<function="]
+        private static let openingMarkers = ["<thinking>", "<think>", "<tool_calls>", "tool_calls>", "<tool_call>", "tool_call>", "<function=", "<invoke>"]
+        private static let toolMarkers = ["<tool_calls>", "tool_calls>", "<tool_call>", "tool_call>", "<function=", "<invoke>"]
 
         private let tools: [ToolDefinition]
         private let toolChoice: ToolChoice
@@ -125,8 +125,9 @@ extension LocalAPICore {
                 }
                 events.append(.finish(defaultFinish == "length" ? "length" : "tool_calls"))
             } else {
-                if !candidate.isEmpty {
-                    events.append(.content(candidate))
+                let safe = LocalAPICore.stripLeakedToolMarkup(candidate)
+                if !safe.isEmpty {
+                    events.append(.content(safe))
                 }
                 events.append(.finish(defaultFinish))
             }

@@ -377,6 +377,7 @@ extension LocalAPICore {
         if selfClosing { return XMLPayload(name: funcName, parameters: [], end: index) }
 
         var parameters: [(name: String, value: Substring)] = []
+        var sawInlineSpaceParam = false
 
         while true {
             index = skipWhitespace(in: text, from: index)
@@ -517,12 +518,25 @@ extension LocalAPICore {
                     }
                     let isRealTag = nextName.map { !$0.isEmpty && !$0.contains(where: \.isWhitespace) } ?? false
                     let precededByNewline = cur > valueStart && text[text.index(before: cur)] == "\n"
+                    let precededByWhitespace = cur > valueStart && text[text.index(before: cur)].isWhitespace
                     let matchesSchema = isRealTag && (nextName.map { name in
                         allowedParamNames == nil || allowedParamNames!.contains(name.lowercased())
                     } ?? false)
-                    if funcDepth == 0 && toolDepth == 0 && paramDepth == 1 && precededByNewline && matchesSchema {
+                    let isSpaceSeparatedSibling: Bool = {
+                        guard !precededByNewline, precededByWhitespace, allowedParamNames != nil,
+                              funcDepth == 0, toolDepth == 0, paramDepth == 1, matchesSchema else { return false }
+                        let stops = [parameterOpen, functionClose, funcCloseAlt, "</tool_calls>", "</tool_call>", "</tool>"]
+                        return firstTagDistance(in: text, from: afterPOpen, target: parameterClose, stops: stops) == nil
+                    }()
+                    if funcDepth == 0 && toolDepth == 0 && paramDepth == 1 && matchesSchema && (precededByNewline || isSpaceSeparatedSibling) {
                         if skippedUnpairedParamClose { return nil }
-                        parameters.append((name: paramName, value: text[valueStart..<cur]))
+                        var val = text[valueStart..<cur]
+                        if isSpaceSeparatedSibling {
+                            sawInlineSpaceParam = true
+                            while let first = val.first, first == " " || first == "\t" { val = val.dropFirst() }
+                            while let last = val.last, last == " " || last == "\t" { val = val.dropLast() }
+                        }
+                        parameters.append((name: paramName, value: val))
                         index = cur
                         closedParam = true
                         break
@@ -589,7 +603,14 @@ extension LocalAPICore {
             }
             if !closedParam {
                 guard allowMissingFunctionClose && !skippedUnpairedParamClose else { return nil }
-                parameters.append((name: paramName, value: text[valueStart..<text.endIndex]))
+                var val = text[valueStart..<text.endIndex]
+                let isInlineSpaced = sawInlineSpaceParam
+                    || (!val.contains("\n") && (val.first == " " || val.first == "\t"))
+                if isInlineSpaced {
+                    while let first = val.first, first == " " || first == "\t" { val = val.dropFirst() }
+                    while let last = val.last, last == " " || last == "\t" { val = val.dropLast() }
+                }
+                parameters.append((name: paramName, value: val))
                 index = text.endIndex
             }
         }
@@ -658,6 +679,160 @@ extension LocalAPICore {
             } else { break }
         }
         return cur
+    }
+
+    /// Strips leaked raw `<tool_call>` / `<tool_calls>` / `<function=` / `<invoke>` blocks outside
+    /// reasoning tags, fenced code blocks, and inline code spans. Preserves plain prose mentions
+    /// of `<tool_call>` when there is no closing tag or call-like body.
+    public static func stripLeakedToolMarkup(_ text: String) -> String {
+        guard text.contains("<tool_call") || text.contains("tool_call>")
+                || text.contains("tool_calls>") || text.contains("<function=")
+                || text.contains("<invoke>") else {
+            return text
+        }
+        var out = ""
+        var stripped = false
+        var index = text.startIndex
+        var prevChar: Character?
+
+        while index < text.endIndex {
+            let slice = text[index...]
+
+            if let (openTag, closeTag) = reasoningTags.first(where: { slice.hasPrefix($0.0) }) {
+                let afterOpen = text.index(index, offsetBy: openTag.count)
+                if let closeRange = text.range(of: closeTag, range: afterOpen..<text.endIndex) {
+                    out.append(contentsOf: text[index..<closeRange.upperBound])
+                    prevChar = text[text.index(before: closeRange.upperBound)]
+                    index = closeRange.upperBound
+                    continue
+                }
+                out.append(contentsOf: slice)
+                break
+            }
+
+            let atLineStart = (prevChar == nil || prevChar == "\n")
+            if atLineStart, let open = fenceOpen(in: text, from: index) {
+                let end = closingFenceEnd(in: text, from: open.afterFence, char: open.char, minCount: open.count) ?? text.endIndex
+                out.append(contentsOf: text[index..<end])
+                prevChar = end > index ? text[text.index(before: end)] : prevChar
+                index = end
+                continue
+            }
+
+            if slice.first == "`" {
+                let count = runLength(in: text, from: index, matching: "`")
+                let afterOpen = text.index(index, offsetBy: count)
+                if let closeEnd = closingCodeSpanEnd(in: text, from: afterOpen, count: count) {
+                    out.append(contentsOf: text[index..<closeEnd])
+                    prevChar = text[text.index(before: closeEnd)]
+                    index = closeEnd
+                    continue
+                }
+            }
+
+            if let openLen = toolCallOpenLength(in: slice, prevChar: prevChar) {
+                let openEnd = text.index(index, offsetBy: openLen)
+                let afterOpen = skipWhitespace(in: text, from: openEnd)
+                if let closeEnd = matchingToolCallCloseEnd(in: text, from: afterOpen) {
+                    stripped = true
+                    prevChar = text[text.index(before: closeEnd)]
+                    index = closeEnd
+                    continue
+                }
+                let looksLikeCallBody: Bool = {
+                    guard afterOpen < text.endIndex else { return true }
+                    let ch = text[afterOpen]
+                    if ch == "{" || ch == "[" || ch == "*" || ch == "_" || ch == "/" || ch == "<" { return true }
+                    let rem = text[afterOpen...]
+                    if rem.hasPrefix("<tool ") || rem.hasPrefix("<function=")
+                        || rem.hasPrefix("function=") || rem.hasPrefix("functions.") {
+                        return true
+                    }
+                    let nameEnd = rem.firstIndex(where: { !$0.isLetter && !$0.isNumber && $0 != "_" && $0 != "-" && $0 != "." }) ?? text.endIndex
+                    if nameEnd > afterOpen {
+                        let afterName = skipWhitespace(in: text, from: nameEnd)
+                        if afterName < text.endIndex && (text[afterName] == "(" || text[afterName] == "{") {
+                            return true
+                        }
+                    }
+                    return false
+                }()
+                if looksLikeCallBody {
+                    stripped = true
+                    break
+                }
+                out.append(contentsOf: text[index..<openEnd])
+                prevChar = text[text.index(before: openEnd)]
+                index = openEnd
+                continue
+            }
+
+            if slice.hasPrefix("<invoke>") {
+                let afterOpen = text.index(index, offsetBy: 8)
+                if let closeRange = text.range(of: "</invoke>", range: afterOpen..<text.endIndex) {
+                    stripped = true
+                    prevChar = text[text.index(before: closeRange.upperBound)]
+                    index = closeRange.upperBound
+                    continue
+                }
+                let bodyStart = skipWhitespace(in: text, from: afterOpen)
+                let looksLikeCall: Bool = {
+                    guard bodyStart < text.endIndex else { return true }
+                    let ch = text[bodyStart]
+                    if ch == "<" || ch == "{" || ch == "[" { return true }
+                    let rem = text[bodyStart...]
+                    let nameEnd = rem.firstIndex(where: { !$0.isLetter && !$0.isNumber && $0 != "_" && $0 != "-" && $0 != "." }) ?? text.endIndex
+                    if nameEnd > bodyStart {
+                        let afterName = skipWhitespace(in: text, from: nameEnd)
+                        if afterName == text.endIndex || text[afterName] == "(" || text[afterName] == "{" || text[afterName] == "<" {
+                            return true
+                        }
+                    }
+                    return false
+                }()
+                if looksLikeCall {
+                    stripped = true
+                    break
+                }
+                out.append(contentsOf: text[index..<afterOpen])
+                prevChar = text[text.index(before: afterOpen)]
+                index = afterOpen
+                continue
+            }
+
+            if slice.hasPrefix("<function=") {
+                let afterOpen = text.index(index, offsetBy: 10)
+                let rem = text[afterOpen...]
+                let nameEnd = rem.firstIndex(where: { !$0.isLetter && !$0.isNumber && $0 != "_" && $0 != "-" && $0 != "." }) ?? text.endIndex
+                let hasName = nameEnd > afterOpen
+                let afterName = hasName ? skipWhitespace(in: text, from: nameEnd) : afterOpen
+                let looksLikeCall = hasName && afterName < text.endIndex
+                    && (text[afterName] == ">" || text[afterName] == "(" || text[afterName] == "{")
+                let closeEnd = ["</function>", "</func>"]
+                    .compactMap { text.range(of: $0, range: afterOpen..<text.endIndex)?.upperBound }
+                    .min()
+                if let closeEnd, looksLikeCall {
+                    stripped = true
+                    prevChar = text[text.index(before: closeEnd)]
+                    index = closeEnd
+                    continue
+                }
+                if looksLikeCall {
+                    stripped = true
+                    break
+                }
+                out.append(contentsOf: text[index..<afterOpen])
+                prevChar = text[text.index(before: afterOpen)]
+                index = afterOpen
+                continue
+            }
+
+            let ch = text[index]
+            out.append(ch)
+            prevChar = ch
+            index = text.index(after: index)
+        }
+        return stripped ? out.trimmingCharacters(in: .whitespacesAndNewlines) : text
     }
     private static func runLength(in text: String, from start: String.Index, matching ch: Character) -> Int {
         var count = 0, i = start
