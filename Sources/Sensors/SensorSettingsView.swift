@@ -38,6 +38,7 @@ struct PlaceMemoryView: View {
     @State private var longitude = ""
     @State private var photo: PhotosPickerItem?
     @State private var photoData: Data?
+    @State private var photoLoading = false
     @State private var confirmErase = false
 
     var body: some View {
@@ -45,9 +46,9 @@ struct PlaceMemoryView: View {
             Form {
                 Section("Place memory") {
                     TextField("Note, for example where you parked", text: $note)
-                    PhotosPicker(selection: $photo, matching: .images) { Label(photoData == nil ? "Attach optional photo" : "Photo attached", systemImage: "photo") }
-                    if photoData != nil { Button("Remove photo") { photo = nil; photoData = nil } }
-                    Button("Save note here") { sensors.saveHere(note, photo: photoData) }
+                    PhotosPicker(selection: $photo, matching: .images) { Label(photoLoading ? "Loading photo…" : photoData == nil ? "Attach optional photo" : "Photo attached", systemImage: "photo") }
+                    if photoData != nil || photoLoading { Button("Remove photo") { photo = nil; photoData = nil } }
+                    Button("Save note here") { sensors.saveHere(note, photo: photoData) }.disabled(photoLoading)
                     Button("What did I note here? (within 300 m)") { sensors.findHere() }
                     Text("Location is requested only when you tap. Notes and optional photos stay in this app. \(sensors.notes.count) saved notes.").font(.caption)
                     ForEach(sensors.notes.reversed()) { place in
@@ -88,8 +89,13 @@ struct PlaceMemoryView: View {
                 latitude = String(value.coordinate.latitude); longitude = String(value.coordinate.longitude)
             }
             .onChange(of: photo) { _, selection in
+                photoLoading = selection != nil
                 Task {
-                    guard let data = try? await selection?.loadTransferable(type: Data.self), let image = UIImage(data: data) else { photoData = nil; return }
+                    let loaded = try? await selection?.loadTransferable(type: Data.self)
+                    // Another photo was picked, or this one was removed, while it loaded.
+                    guard photo == selection else { return }
+                    photoLoading = false
+                    guard let data = loaded, let image = UIImage(data: data) else { photoData = nil; return }
                     // Strip metadata and bound local storage; never retain the original photo asset.
                     let scale = min(1, 1280 / max(image.size.width, image.size.height))
                     let size = CGSize(width: image.size.width * scale, height: image.size.height * scale)

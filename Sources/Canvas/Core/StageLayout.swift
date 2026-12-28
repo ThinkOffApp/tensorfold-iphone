@@ -11,7 +11,8 @@ enum StageLayout: String {
 }
 
 /// The person's own split between the face and the chat; nil follows the fold. Each one must change what is on the
-/// screen (23 Dec 2026: the choices used to be 46 and 50 percent, or a code window that was empty).
+/// screen (23 Dec 2026: "the auto / face only / half fold / open selector does not work": the choices were
+/// 46 and 50 percent, or a code window that was empty).
 enum StagePick: String, CaseIterable {
     case big, half, small
 

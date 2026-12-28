@@ -21,7 +21,7 @@ public enum CanvasCore {
         + "play or use, like a page, game, animation or chart, write one short sentence saying what you make, then one "
         + "self-contained HTML page in a single ```html code block, using HTML5 canvas and vanilla JavaScript with no external "
         + "libraries or network requests, sized to window.innerWidth x window.innerHeight, working with touch, at most 100 lines, "
-        + "no comments, nothing after the code block. " + HologramCore.rule
+        + "no comments, nothing after the code block." + (HologramCore.offered ? " " + HologramCore.rule : "")
         + " Everything else you answer briefly in plain words, without HTML or code."
     /// The same with one question, when Canvas was switched on after the system message was read.
     public static let choiceSuffix = "\n\n(" + standingRule + ")"
@@ -29,12 +29,21 @@ public enum CanvasCore {
     /// The model has been given the standing rule in this chat.
     nonisolated(unsafe) public static var ruleGiven = false
 
-    /// The code of a reply that is still being written or done: what is inside its last code block, else nothing.
-    public static func codeShown(_ reply: String) -> String {
-        guard let open = reply.range(of: "```") else { return "" }
-        let rest = reply[open.upperBound...]
-        let body = rest.firstIndex(of: "\n").map { rest[rest.index(after: $0)...] } ?? ""
-        return String(body.range(of: "```").map { body[..<$0.lowerBound] } ?? body)
+    /// The code of a reply that is still being written or done: the page that opens when it is done, else what is inside
+    /// its last code block, else nothing.
+    public static func codeShown(_ reply: String, writing: Bool = false) -> String {
+        if !writing {
+            let found = findPages(in: reply, writing: false)
+            if let page = found.all.last?.body ?? found.snippet { return String(reply[page]) }
+        }
+        var code: Substring = "", rest = reply[...]
+        while let open = rest.range(of: "```"), let line = rest[open.upperBound...].firstIndex(where: \.isNewline) {
+            let body = rest[rest.index(after: line)...]
+            let close = body.range(of: "```")
+            code = close.map { body[..<$0.lowerBound] } ?? body
+            rest = close.map { body[$0.upperBound...] } ?? ""
+        }
+        return String(code)
     }
 
     /// The part of a reply to a Canvas question that is said aloud: the words before its code.
@@ -71,6 +80,50 @@ public enum CanvasCore {
     public static func isFollowUp(_ prompt: String) -> Bool {
         remixes.contains { $0.label == prompt } || prompt.hasPrefix("The page does not run.")
             || prompt.hasPrefix("The page runs without a script error")
+    }
+
+    /// The message for a change to a page when the model starts without the chat: the whole page, the question it was
+    /// made for and the change. Given back as chat text, a long page lost its beginning and the model wrote another one.
+    public static func changePrompt(page: String, asked: String, change: String) -> String {
+        "This is the page you made" + (asked.isEmpty ? "" : " for \"\(asked.prefix(300))\"") + ":\n```html\n" + page
+            + "\n```\n\n" + change + "\nKeep the rest of the page as it is and answer with the whole page." + turnSuffix
+    }
+
+    /// The message for a typed request about the open page when the model no longer has that page: the page, then the
+    /// request as it was typed. It may also ask for another page or for no page, so the rule for all of them goes along.
+    /// "make it bigger" in a full chat was given a page without its beginning (glm's review, 25 Dec 2026; as on Android).
+    public static func typedPrompt(page: String, request: String) -> String {
+        "This is the page on the Canvas now:\n```html\n" + page + "\n```\n\n" + request
+            + "\n\n(If this asks for a change, keep the rest of the page as it is and answer with the whole page.)" + choiceSuffix
+    }
+
+    /// The page a remix or Fix it changes: the open one, else the newest in the chat. One that was cut off (stopped, or at
+    /// the reply limit) gives way to the whole page it was to change, when the chat has it. Fix it is about the open page
+    /// whatever it is: the error is from there. `chat`: the messages of both sides, oldest first.
+    public static func pageToChange(open: String?, chat: [(user: Bool, text: String)], change: String) -> String? {
+        let open = open.flatMap { $0.isEmpty ? nil : $0 }
+        if let open, isFollowUp(change), !remixes.contains(where: { $0.label == change }) { return open }
+        var half = open, found = open == nil
+        for m in chat.reversed() {
+            if m.user {
+                // The page before a new question was another one.
+                if found, half != nil, !isFollowUp(m.text) { break }
+                continue
+            }
+            guard let page = html(in: m.text), found || page == open else { continue }
+            found = true
+            if !isCutOff(m.text) { return page }
+            half = half ?? page
+        }
+        return half
+    }
+
+    /// The end of a reply being written is inside a page or a 3D scene.
+    public static func isOpen(_ reply: String) -> Bool {
+        if let page = findPages(in: reply, writing: true).all.last {
+            return !page.closed && reply[page.body].range(of: "</html>", options: .caseInsensitive) == nil
+        }
+        return reply.range(of: "{\"").map { HologramCore.balancedEnd(reply, from: $0.lowerBound) == nil } ?? false
     }
 
     /// The shared file's name: the first words of the question ("Make fireworks I can launch.html"), letters, digits
@@ -116,8 +169,16 @@ public enum CanvasCore {
         return code.isEmpty ? nil : code
     }
 
+    /// With Canvas on, the model sometimes puts a plain answer in an html block ("html / Oslo"): shown as words. As on Android.
+    public static func unfenced(_ reply: String) -> String {
+        guard reply.range(of: "```htm", options: .caseInsensitive) != nil else { return reply }
+        return reply.replacingOccurrences(of: "(?i)```html?[ \\t]*\\r?\\n([^<]*?)\\s*(?:```|\\z)", with: "$1", options: .regularExpression)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
     /// The reply as shown in the chat: the page's code becomes a line or two that say how far it is, the words around it
-    /// stay (23 Dec 2026: a page being written looked like a chat full of code). The same words as Android's CanvasCore.pageShown.
+    /// stay (23 Dec 2026: "Nothing works. Coding just prints html", and five minutes later "Ok it did work just
+    /// took some time"). The same words as Android's CanvasCore.pageShown.
     public static func shownText(_ reply: String, writing: Bool = false) -> String {
         let found = findPages(in: reply, writing: writing)
         if found.all.isEmpty {
@@ -264,16 +325,18 @@ public enum CanvasCore {
     public static let policy = "default-src 'none'; script-src 'unsafe-inline' 'unsafe-eval'; style-src 'unsafe-inline'; "
         + "img-src data: blob:; media-src data: blob:; font-src data:; connect-src 'none'; form-action 'none'"
 
-    /// The page with the policy and a phone viewport in its head, so it cannot load anything from the network.
+    /// The page with the policy and a phone viewport first in it, so it cannot load anything from the network. Before
+    /// every tag of the page: a policy counts only in the head, and looking for the page's own head found "<header>"
+    /// in the body, or a "<head>" in a comment (0.8 review, 27 Dec 2026). WebKit opens the head for it and takes over
+    /// what the page's own html and head tags say.
     public static func lockedDown(_ html: String) -> String {
         let meta = "<meta http-equiv=\"Content-Security-Policy\" content=\"\(policy)\">"
             + "<meta name=\"viewport\" content=\"width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no\">"
-        if let head = html.range(of: "<head[^>]*>", options: [.regularExpression, .caseInsensitive]) {
-            return html.replacingCharacters(in: head, with: html[head] + meta)
+        // The doctype stays in front, or the page is laid out by the rules of old browsers.
+        if let type = html.range(of: "^\\s*(?:<!--[\\s\\S]*?-->\\s*)*<!doctype[^>]*>", options: [.regularExpression, .caseInsensitive]) {
+            return html[type] + meta + html[type.upperBound...]
         }
-        if let tag = html.range(of: "<html[^>]*>", options: [.regularExpression, .caseInsensitive]) {
-            return html.replacingCharacters(in: tag, with: html[tag] + "<head>" + meta + "</head>")
-        }
-        return "<!DOCTYPE html><html><head>" + meta + "</head><body>" + html + "</body></html>"
+        // A whole page without one is laid out as its writer left it; only a bare piece gets the modern rules.
+        return (html.range(of: "<html", options: .caseInsensitive) == nil ? "<!DOCTYPE html>" : "") + meta + html
     }
 }

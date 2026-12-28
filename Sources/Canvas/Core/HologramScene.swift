@@ -17,7 +17,7 @@ public struct HologramScene: Equatable, Sendable {
 }
 
 public struct HologramObject: Equatable, Sendable {
-    public enum Kind: String, CaseIterable, Sendable { case box, sphere, cylinder, cone, torus, pyramid, text }
+    public enum Kind: String, CaseIterable, Sendable { case box, sphere, cylinder, cone, torus, pyramid, text, tree }
 
     public var kind: Kind
     public var position: SIMD3<Float>
@@ -54,6 +54,10 @@ public enum HologramCore {
         + "{\"kind\":\"sphere\",\"pos\":[0,0.2,0],\"size\":0.4,\"color\":\"white\"},"
         + "{\"kind\":\"sphere\",\"pos\":[0,0.5,0],\"size\":0.28,\"color\":\"white\"},"
         + "{\"kind\":\"cone\",\"pos\":[0,0.5,0.16],\"size\":[0.06,0.14,0.06],\"rot\":[90,0,0],\"color\":\"orange\"}]}"
+
+    /// The 3D view is left out of 0.8 and comes in 0.9, once it is really good (27 Dec 2026). False hides its buttons and
+    /// keeps its rule from the model; the code and its tests stay.
+    public static let offered = false
 
     /// Part of Canvas's standing rule (CanvasCore.standingRule): when 3D content is asked for, a scene instead of a page.
     public static let rule = "For a 3D object, animal, figure or scene, write instead one short sentence, then one ```json "
@@ -210,6 +214,7 @@ public enum HologramCore {
         "disk": .cylinder, "capsule": .cylinder, "line": .cylinder,
         "cone": .cone, "torus": .torus, "ring": .torus, "donut": .torus, "doughnut": .torus, "arc": .torus,
         "pyramid": .pyramid, "tetrahedron": .pyramid, "text": .text, "label": .text,
+        "tree": .tree, "christmastree": .tree, "christmas tree": .tree, "fir": .tree, "spruce": .tree, "pine": .tree,
     ]
 
     static func object(from d: [String: Any], index: Int) -> HologramObject? {

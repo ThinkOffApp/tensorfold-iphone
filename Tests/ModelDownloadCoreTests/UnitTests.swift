@@ -403,13 +403,14 @@ final class UnitTests: XCTestCase {
         try old.write(to: store.finalDir.appendingPathComponent("shard"))
         // Every size matches, but nothing vouches for the sourced file's contents: not installed.
         XCTAssertFalse(store.finalComplete)
-        try store.reopenIncompleteFinal()
-        XCTAssertTrue(store.isVerified(0))
-        XCTAssertFalse(store.isVerified(1))
+        try store.vouchForGoodFiles()
+        XCTAssertEqual(store.filesHere(), [0])
+        XCTAssertFalse(store.finalComplete)
+        XCTAssertEqual(try Data(contentsOf: store.finalDir.appendingPathComponent("shard")), old, "it stays until the new one is checked")
     }
 
     /// The same folder with the new contents: Download hashes the sourced file once, keeps it, and the receipt
-    /// written on promote then vouches for it.
+    /// then vouches for it.
     func testACheckedSourcedFileIsKeptAndVouchedFor() throws {
         let dir = try scratch()
         let new = Data("new-head".utf8), plain = Data("cfg".utf8)
@@ -423,15 +424,13 @@ final class UnitTests: XCTestCase {
         try plain.write(to: store.finalDir.appendingPathComponent("config.json"))
         try new.write(to: store.finalDir.appendingPathComponent("shard"))
         XCTAssertFalse(store.finalComplete)
-        try store.reopenIncompleteFinal()
-        XCTAssertTrue(store.isVerified(0))
-        XCTAssertTrue(store.isVerified(1))
-        try store.promote()
+        try store.vouchForGoodFiles()
+        XCTAssertEqual(store.filesHere(), [0, 1])
         XCTAssertTrue(store.finalComplete)
         XCTAssertTrue(ModelStore.sourcedFilesConfirmed(dir: store.finalDir, manifest: m))
     }
 
-    /// codexmb, 15 Dec 2026: an old manifest kept from the list (or still listed) matches an old folder by size and
+    /// a reviewer, 15 Dec 2026: an old manifest kept from the list (or still listed) matches an old folder by size and
     /// would win over the bundled one that updates the draft-head shards, so the update would never be offered.
     func testAManifestThatUpdatesSourcedFilesWinsOverTheOldOne() throws {
         let rev2 = String(repeating: "2", count: 40), hexB = String(repeating: "b", count: 64)

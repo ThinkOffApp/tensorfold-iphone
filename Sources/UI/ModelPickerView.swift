@@ -7,6 +7,9 @@ struct ModelPickerView: View {
     @ObservedObject var downloads: ModelDownloadCenter
     /// Called after the sheet's choice: the model is selected, or opens its download page when it is not here yet.
     let choose: (ModelFamily) -> Void
+    /// Opens the page where models can be deleted.
+    let manage: () -> Void
+    @State private var storage = ""
     @Environment(\.dismiss) private var dismiss
 
     private var busy: Bool { chat.phase == .loading || chat.phase == .generating }
@@ -27,11 +30,22 @@ struct ModelPickerView: View {
                                 .font(.footnote.weight(.semibold))
                                 .foregroundStyle(TFTheme.hotpink)
                         }
+                        Text(storage)
+                            .font(.footnote.weight(.semibold))
+                            .foregroundStyle(TFTheme.lavender)
                         ForEach(ModelFamily.offered) { card($0) }
+                        if !chat.availableModels.isEmpty {
+                            Button("Delete a model") { dismiss(); manage() }
+                                .font(.subheadline.weight(.semibold))
+                                .foregroundStyle(TFTheme.lavender)
+                                .frame(maxWidth: .infinity, minHeight: 44)
+                                .disabled(busy)
+                        }
                     }
                     .padding(16)
                 }
             }
+            .onAppear { storage = downloads.storageSummary() }
             .navigationTitle("Choose a model")
             .navigationBarTitleDisplayMode(.inline)
             .toolbarColorScheme(.dark, for: .navigationBar)

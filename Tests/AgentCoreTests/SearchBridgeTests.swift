@@ -18,6 +18,13 @@ final class SearchBridgeTests: XCTestCase {
             XCTAssertEqual(AgentToolsCore.visible(sample), sample)
         }
         XCTAssertEqual(AgentToolsCore.visible("Checking 🔎 <slack_sear"), "Checking 🔎")
+        // A finished reply keeps its last word, also one that begins like a mark.
+        for whole in ["Have fun", "Turn it off", "It is a function", "Beef", "The tool", "i <s"] {
+            XCTAssertEqual(AgentToolsCore.visible(whole, finished: true), whole)
+        }
+        XCTAssertEqual(AgentToolsCore.visible("Have fun"), "Have")   // held back while it is written
+        XCTAssertEqual(AgentToolsCore.visible("Sure. <func", finished: true), "Sure.")
+        XCTAssertEqual(AgentToolsCore.visible("Sure.\nfunction=set_ti", finished: true), "Sure.")
     }
 
     func testSlackQueryThroughParserToRequestAndResponse() throws {

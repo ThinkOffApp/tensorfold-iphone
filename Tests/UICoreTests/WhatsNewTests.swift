@@ -42,6 +42,12 @@ final class WhatsNewTests: XCTestCase {
         let notes = try XCTUnwrap(WhatsNewNotes.decode(Data(contentsOf: url)))
         XCTAssertFalse(notes.title.isEmpty)
         XCTAssertTrue(notes.items.allSatisfy { !$0.title.isEmpty && !$0.text.isEmpty })
+        // The store build has neither Remote nor Rooms, and the 3D view that follows the eyes waits for 0.9 (HologramCore.offered).
+        let store = notes.items.map { $0.title + $0.text }.joined().lowercased()
+        for word in ["remote", "rooms", "3d", "eye"] { XCTAssertFalse(store.contains(word), word) }
+        let test = try XCTUnwrap(WhatsNewNotes.decode(Data(contentsOf: url), has: ["remote", "rooms"]))
+        XCTAssertEqual(test.items.count, notes.items.count + 2)
+        XCTAssertTrue(test.items[0].title.hasPrefix("Remote"))
     }
 
     func testEmptyOrBrokenNotesAreIgnored() {

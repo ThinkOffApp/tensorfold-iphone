@@ -20,6 +20,13 @@ final class SimulatorStandInEngine: TensorFoldEngine, @unchecked Sendable {
         return TurnStats(rc: 0)
     }
 
+    /// TF_SIM_PROMPTS=<file>: writes down what the model is given, to check what a room's answer can see.
+    private func note(_ text: String) {
+        guard let path = ProcessInfo.processInfo.environment["TF_SIM_PROMPTS"] else { return }
+        let old = (try? String(contentsOfFile: path, encoding: .utf8)) ?? ""
+        try? (old + "\n=== " + text).write(toFile: path, atomically: true, encoding: .utf8)
+    }
+
     func prime() -> TurnStats {
         guard used == 0 else { return TurnStats(rc: 0, contextTokens: used) }
         used = 40
@@ -27,12 +34,14 @@ final class SimulatorStandInEngine: TensorFoldEngine, @unchecked Sendable {
     }
 
     func generate(prompt: String, maxTokens: Int, temperature: Float, onToken: @escaping (String) -> Bool) -> TurnStats {
+        note("TURN with \(used) tokens in memory\n\(prompt)")
         let promptTokens = max(1, prompt.count / 4)
         guard used + promptTokens + maxTokens + 1 <= contextLimit else {
             return TurnStats(rc: -1, errorName: "ContextFull")
         }
+        let asksPage = prompt.contains("(Canvas is on:") || prompt.contains("page")
         var reply = "Simulator stand-in: the model does not run in the Simulator. On an iPhone the answer appears here."
-        if prompt.contains("(Canvas is on:") {
+        if asksPage {
             // A fixed page that also tries the network, so the Canvas lock-down can be seen working in the Simulator.
             reply = "Simulator stand-in page:\n```html\n<!DOCTYPE html><html><head><title>t</title></head><body style=\"margin:0;background:#111\">"
                 + "<canvas id=c></canvas><script>const c=document.getElementById('c');c.width=innerWidth;c.height=innerHeight;"
@@ -43,13 +52,13 @@ final class SimulatorStandInEngine: TensorFoldEngine, @unchecked Sendable {
                 + "g.fillStyle='#fff';g.font='20px sans-serif';g.fillText('Canvas stand-in: '+net,20,120);requestAnimationFrame(f)})();"
                 + "</script></body></html>\n```"
         }
-        if prompt.contains("(Canvas is on:") && prompt.contains("silent page") && !prompt.contains("A check of the page found") {
+        if asksPage && prompt.contains("silent page") && !prompt.contains("A check of the page found") {
             // A page with no script error that draws nothing (a wrong name gives NaN), and no canvas size.
             reply = "Simulator stand-in silent page:\n```html\n<!DOCTYPE html><html><head><title>t</title></head><body style=\"margin:0;background:#111\">\n"
                 + "<canvas id=c></canvas><script>\nvar g=c.getContext('2d'),d=6.28,dot={u:3};\nfunction draw(){g.fillStyle='#e040a0';\n"
                 + "g.beginPath();g.arc(100,50+d.u*20,30,0,d);g.fill();g.fillText(c.width+'x'+c.height,20,20);}\ndraw();\n</script></body></html>\n```"
         }
-        if prompt.contains("(Canvas is on:") && prompt.contains("broken page") && !prompt.contains("The page does not run") {
+        if asksPage && prompt.contains("broken page") && !prompt.contains("The page does not run") {
             // A page with a syntax slip (the one the S26 wrote on 13 Dec 2026), so Canvas's error bar and Fix it can
             // be tried in the Simulator; the Fix it message then gets the working page above.
             reply = "Simulator stand-in broken page:\n```html\n<!DOCTYPE html><html><head><title>t</title></head><body style=\"margin:0;background:#111\">\n"
@@ -58,7 +67,7 @@ final class SimulatorStandInEngine: TensorFoldEngine, @unchecked Sendable {
         // TF_SIM_REPLAY=<file>: a Canvas turn answers with that file's text, a few characters at a time, so a reply a
         // real phone wrote can be watched arriving in the chat screen. TF_SIM_REPLAY_CPS sets characters per second.
         // TF_SIM_REPLAY_CHAT=1: every turn does. A replay is not a measurement of anything.
-        if prompt.contains("(Canvas is on:") || ProcessInfo.processInfo.environment["TF_SIM_REPLAY_CHAT"] == "1", let path = ProcessInfo.processInfo.environment["TF_SIM_REPLAY"],
+        if asksPage || ProcessInfo.processInfo.environment["TF_SIM_REPLAY_CHAT"] == "1", let path = ProcessInfo.processInfo.environment["TF_SIM_REPLAY"],
            let text = try? String(contentsOfFile: path, encoding: .utf8) {
             let cps = Double(ProcessInfo.processInfo.environment["TF_SIM_REPLAY_CPS"] ?? "") ?? 200
             var rest = Substring(text)
@@ -73,7 +82,7 @@ final class SimulatorStandInEngine: TensorFoldEngine, @unchecked Sendable {
             return TurnStats(rc: 0, promptTokens: promptTokens, generatedTokens: generated, contextTokens: used)
         }
         // TF_SIM_BURSTS=1: a long answer, three pieces at once every 0.1 s, the way the engine's drafting brings them.
-        if ProcessInfo.processInfo.environment["TF_SIM_BURSTS"] == "1", !prompt.contains("(Canvas is on:") {
+        if ProcessInfo.processInfo.environment["TF_SIM_BURSTS"] == "1", !asksPage {
             reply = (1...8).map { "Part \($0). A refrigerator moves heat from the inside to the outside. A liquid boils in the cold "
                 + "pipes and takes the heat with it, and a compressor pushes the gas to the warm side, where it lets the heat go." }
                 .joined(separator: "\n\n")

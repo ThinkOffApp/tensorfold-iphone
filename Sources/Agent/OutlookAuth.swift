@@ -178,10 +178,10 @@ final class OutlookAuthSession: NSObject, ASWebAuthenticationPresentationContext
             codeVerifier: verifier
         )
         let email = (try? await OutlookCore.fetchUserEmail(accessToken: tokens.accessToken)) ?? "Microsoft account"
-        if !OutlookKeychain.builtInClientId { OutlookKeychain.saveClientId(trimmed) }
         guard OutlookKeychain.saveTokens(tokens, email: email, ifEpoch: startEpoch) else {
             throw OutlookCore.Failure.unauthorized
         }
+        if !OutlookKeychain.builtInClientId { OutlookKeychain.saveClientId(trimmed) }
         return email
     }
 

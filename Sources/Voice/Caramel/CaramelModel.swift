@@ -180,7 +180,7 @@ final class CaramelVocoder {
         state[key] = y[0..., (y.dim(1) - pad)...]
         return conv1d(y, w, dilation: dil, groups: groups) + b
     }
-    func decode(_ latents: MLXArray) -> [Float] {
+    func decode(_ latents: MLXArray) -> MLXArray {
         var x = causal("in", latents.asType(type), in0w, in0b, pad: 6, groups: in0w.dim(0))
         x = conv1d(x, in1w) + in1b
         for (i, u) in ups.enumerated() {
@@ -199,7 +199,7 @@ final class CaramelVocoder {
         }
         x = tanh(causal("out", snake(x, outA), outW, outB, pad: 6)).asType(.float32).reshaped([-1])
         eval([x] + Array(state.values))
-        return x.asArray(Float.self)
+        return x
     }
 }
 #endif

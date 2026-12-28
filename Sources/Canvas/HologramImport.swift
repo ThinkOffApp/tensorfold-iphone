@@ -12,31 +12,46 @@ struct HologramModel: Sendable {
     let mesh: HologramMesh
     let parts: [Part]
 
-    static let maxTriangles = 600_000
+    static let maxTriangles = HologramMesh.maxTriangles
     static let types: [UTType] = [UTType.usdz, UTType(filenameExtension: "usd"), UTType(filenameExtension: "obj"),
                                   UTType(filenameExtension: "stl"), UTType.threeDContent].compactMap { $0 }
 
     enum LoadError: LocalizedError {
-        case unreadable, empty
+        case unreadable, empty, tooDetailed
         var errorDescription: String? {
-            self == .empty ? "The file has no shapes that can be shown." : "The file could not be read as a 3D model."
+            switch self {
+            case .empty: return "The file has no shapes that can be shown."
+            case .tooDetailed: return "This 3D model is too detailed to open here."
+            case .unreadable: return "The file could not be read as a 3D model."
+            }
         }
     }
 
     static func load(_ url: URL) throws -> HologramModel {
         guard MDLAsset.canImportFileExtension(url.pathExtension.lowercased()) else { throw LoadError.unreadable }
+        if url.pathExtension.lowercased() == "stl", let file = try? FileHandle(forReadingFrom: url) {
+            // Refused before Model I/O reads it: that alone takes hundreds of MB for a large scan.
+            defer { try? file.close() }
+            let head = (try? file.read(upToCount: 84)) ?? Data()
+            let size = Int((try? file.seekToEnd()) ?? 0)
+            if let count = HologramMesh.stlTriangles(head: head, size: size), count > maxTriangles { throw LoadError.tooDetailed }
+        }
         let asset = MDLAsset(url: url)
         // STL files are mostly made with z up; the stage has y up.
         let zUp = url.pathExtension.lowercased() == "stl"
         var positions: [SIMD3<Float>] = [], normals: [SIMD3<Float>] = [], indices: [UInt32] = []
         var parts: [Part] = []
 
-        func visit(_ object: MDLObject) {
-            if let mesh = object as? MDLMesh { add(mesh, transform: MDLTransform.globalTransform(with: object, atTime: 0)) }
-            for child in object.children.objects { visit(child) }
+        func visit(_ object: MDLObject) throws {
+            if let mesh = object as? MDLMesh { try add(mesh, transform: MDLTransform.globalTransform(with: object, atTime: 0)) }
+            for child in object.children.objects { try visit(child) }
         }
-        func add(_ mesh: MDLMesh, transform: simd_float4x4) {
+        func add(_ mesh: MDLMesh, transform: simd_float4x4) throws {
             guard indices.count / 3 < maxTriangles else { return }
+            var count = 0
+            for case let sub as MDLSubmesh in mesh.submeshes ?? [] where sub.geometryType == .triangles { count += sub.indexCount / 3 }
+            // One mesh past the limit is refused before its points are copied.
+            guard count <= maxTriangles, mesh.vertexCount <= maxTriangles * 3 else { throw LoadError.tooDetailed }
             if mesh.vertexAttributeData(forAttributeNamed: MDLVertexAttributeNormal, as: .float3) == nil {
                 mesh.addNormals(withAttributeNamed: MDLVertexAttributeNormal, creaseThreshold: 0.5)
             }
@@ -76,7 +91,7 @@ struct HologramModel: Sendable {
                 if indices.count / 3 >= maxTriangles { break }
             }
         }
-        for i in 0..<asset.count { visit(asset.object(at: i)) }
+        for i in 0..<asset.count { try visit(asset.object(at: i)) }
         guard !indices.isEmpty, !positions.isEmpty else { throw LoadError.empty }
 
         // Fit the stage: centred, on the floor.
@@ -116,6 +131,8 @@ struct HologramModel: Sendable {
 /// The 3D menu beside Canvas's buttons: the built-in samples, and opening a 3D file from Files.
 struct Hologram3DMenu: View {
     let onOpen: (CanvasPage) -> Void
+    /// On the face: in a dark circle that takes the tap as a whole, like the layout button beside it.
+    var onFace = false
     @State private var importing = false
     @State private var loading = false
     @State private var failure: String?
@@ -136,6 +153,10 @@ struct Hologram3DMenu: View {
             Image(systemName: loading ? "hourglass" : "cube")
                 .font(.system(size: 15, weight: .medium))
                 .foregroundStyle(TFTheme.lavender)
+                .padding(onFace ? 9 : 0)
+                .background(onFace ? Color.black.opacity(0.65) : .clear, in: Circle())
+                .frame(width: onFace ? 44 : nil, height: onFace ? 44 : nil)
+                .contentShape(Rectangle())
         }
         .accessibilityLabel("3D")
         .fileImporter(isPresented: $importing, allowedContentTypes: HologramModel.types) { result in

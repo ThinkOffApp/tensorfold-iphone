@@ -16,6 +16,8 @@ enum SlackVault {
         guard SecItemCopyMatching(q as CFDictionary,&item) == errSecSuccess, let d = item as? Data else { return nil }
         return try? JSONDecoder().decode(SlackCore.Session.self, from:d)
     }
+    /// There is no session at all. `read` also returns nil while the phone is locked.
+    static var isMissing: Bool { SecItemCopyMatching(key as CFDictionary, nil) == errSecItemNotFound }
     static func store(_ session: SlackCore.Session) throws {
         let changes: [String:Any] = [kSecValueData as String:try JSONEncoder().encode(session),
             kSecAttrAccessible as String:kSecAttrAccessibleWhenUnlockedThisDeviceOnly]
@@ -81,6 +83,8 @@ final class SlackConnection: NSObject, ASWebAuthenticationPresentationContextPro
             switch obj["error"] as? String {
             case "invalid_auth","token_expired","token_revoked","invalid_refresh_token","invalid_grant": throw SlackCore.Failure.auth
             case "ratelimited": throw SlackCore.Failure.limited
+            // Only for the sign-in: after a post, the message may have arrived although Slack says this.
+            case let reason? where method == "oauth.v2.access" && SlackCore.isSlackTrouble(reason): throw SlackCore.Failure.offline
             case "missing_scope","not_allowed_token_type": throw SlackCore.Failure.scope
             case "channel_not_found","not_in_channel","is_archived","restricted_action": throw SlackCore.Failure.channel
             default: throw SlackCore.Failure.denied
@@ -145,10 +149,18 @@ final class SlackConnection: NSObject, ASWebAuthenticationPresentationContextPro
         await Premium.shared.bridgeConnected()
     }
 
+    /// One refresh at a time: Slack takes each refresh token once, and Disconnect must not be overtaken by one
+    /// that still runs (it would store the connection again).
+    private var refreshing: Task<SlackCore.Session, Error>?
+
     private func current() async throws -> SlackCore.Session {
+        if let refreshing { return try await refreshing.value }
         guard let s = SlackVault.read() else { throw SlackCore.Failure.auth }
         if s.expires.timeIntervalSinceNow > 90 { return s }
-        return try await exchange(["grant_type":"refresh_token","refresh_token":s.refresh],client:s.client)
+        let task = Task { try await exchange(["grant_type":"refresh_token","refresh_token":s.refresh],client:s.client) }
+        refreshing = task
+        defer { refreshing = nil }
+        return try await task.value
     }
 
     func disconnect() async throws -> Bool {
@@ -165,10 +177,17 @@ final class SlackConnection: NSObject, ASWebAuthenticationPresentationContextPro
 
     func clearSearch() { hits = nil }
 
-    /// Sends one message as the user. Only called from the confirm card's Send button, never by the model directly.
-    func send(channel: String, text: String) async throws {
-        guard AgentToolsCore.isEnabled, SlackVault.read() != nil, Premium.openOrAsk() else { throw SlackCore.Failure.disabled }
-        let s = try await current()
+    /// The sign-in for `send`, renewed when it has run out. Nothing is posted here: when it fails, the message never left
+    /// the phone.
+    func readyToSend() async throws -> SlackCore.Session {
+        guard AgentToolsCore.isEnabled, SlackVault.read() != nil else { throw SlackCore.Failure.disabled }
+        return try await current()
+    }
+
+    /// Sends one message as the user. Only called for a message confirmed on the card, never by the model directly.
+    func send(channel: String, text: String, as s: SlackCore.Session) async throws {
+        // Slack may have been disconnected while the sign-in was renewed.
+        guard AgentToolsCore.isEnabled, SlackVault.read() != nil, Premium.bridgesOpen else { throw SlackCore.Failure.disabled }
         _ = try await post("chat.postMessage",token:s.access,json:try SlackCore.sendBody(channel:channel,text:text))
         EventLog.add("Slack send: sent")
     }

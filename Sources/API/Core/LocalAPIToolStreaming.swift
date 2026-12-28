@@ -512,19 +512,19 @@ extension LocalAPICore {
 
     /// Encodes a batch of `ToolStreamFilter` events as OpenAI-compatible SSE `data: {...}\n\n` frames.
     /// Does not append `doneEvent`; the caller appends `LocalAPICore.doneEvent` once after `finish(...)`.
-    public static func sseData(for events: [ToolStreamFilter.StreamEvent], id: String, created: Int) -> Data {
+    public static func sseData(for events: [ToolStreamFilter.StreamEvent], id: String, created: Int, model: String = modelID) -> Data {
         var out = Data()
         for ev in events {
             switch ev {
             case .content(let text):
-                out.append(event(chunk(id: id, created: created, delta: text, finish: nil)))
+                out.append(event(chunk(id: id, created: created, model: model, delta: text, finish: nil)))
             case .toolCall(let index, let call):
                 out.append(event(toolCallChunk(
-                    id: id, created: created, index: index,
+                    id: id, created: created, model: model, index: index,
                     callID: call.id, name: call.name, arguments: call.arguments
                 )))
             case .finish(let reason):
-                out.append(event(chunk(id: id, created: created, delta: nil, finish: reason)))
+                out.append(event(chunk(id: id, created: created, model: model, delta: nil, finish: reason)))
             }
         }
         return out

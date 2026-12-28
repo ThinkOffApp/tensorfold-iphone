@@ -1,5 +1,6 @@
 import AVFoundation
 import QuartzCore
+import UIKit
 #if canImport(MLX)
 import MLX
 #endif
@@ -38,6 +39,10 @@ import MLX
     private(set) var ready = false
     private(set) var loading = false
     private var failed = false
+    /// Whether it still has to load, and when it may (the app was behind another one).
+    private(set) var turn = ModelRest.VoiceLoad()
+    /// A load was stopped because the app was left.
+    var onStopped: (() -> Void)?
     /// The voice is heard (id of the sentence), and its last sound has been played.
     var onStart: ((Int) -> Void)?
     var onEnd: ((Int) -> Void)?
@@ -52,6 +57,25 @@ import MLX
     }
     private nonisolated static let supply = Supply()
     nonisolated static var runningShort: Bool { supply.short }
+
+    /// Whether the app is behind another one, for the load, which runs on its own thread. The voice remote keeps the app
+    /// running there; builds without it never count as behind.
+    final class Front: @unchecked Sendable {
+        private let lock = NSLock()
+        private var away = false, count = 0
+        var behind: Bool { lock.lock(); defer { lock.unlock() }; return away }
+        /// How often the app was left.
+        var leaves: Int { lock.lock(); defer { lock.unlock() }; return count }
+        #if VOICE_REMOTE
+        private func set(_ on: Bool) { lock.lock(); away = on; if on { count += 1 }; lock.unlock() }
+        init() {
+            let center = NotificationCenter.default
+            center.addObserver(forName: UIApplication.didEnterBackgroundNotification, object: nil, queue: nil) { [weak self] _ in self?.set(true) }
+            center.addObserver(forName: UIApplication.didBecomeActiveNotification, object: nil, queue: nil) { [weak self] _ in self?.set(false) }
+        }
+        #endif
+    }
+    let front = Front()
 
     #if canImport(MLX)
     /// The engine is only touched on `queue`; `epoch` tells a running sentence that it was stopped.
@@ -99,9 +123,12 @@ import MLX
         if Self.muted { output.mainMixerNode.outputVolume = 0 }
     }
 
-    /// Loads the model once, after the chat model, when there is room for both.
+    /// Loads the model once, after the chat model, when there is room for both. Never behind another app: see
+    /// ModelRest.VoiceLoad.
     func load() {
         guard !ready, !loading, !failed, Self.installed else { return }
+        let again = turn.stopped
+        guard turn.mayStart(inFront: !front.behind) else { return }
         let free = Int(EngineMemory.availableBytes() >> 20)
         guard EngineMemory.voiceFits() else {
             EventLog.add("caramel: not loaded, \(free) MB free")
@@ -110,15 +137,22 @@ import MLX
         }
         loading = true
         EngineMemory.voiceLoading = true
-        let shared = shared
+        let shared = shared, front = front, leaves = front.leaves
         shared.queue.async {
             let t = CACurrentMediaTime()
             var made: CaramelEngine?, problem = ""
+            // An error a stopped load left behind would be reported to this one.
+            if again { withErrorHandler({ _ in }) { Stream.gpu.synchronize() } }
             do {
-                let e = try CaramelEngine(Self.folder, vocoderType: .float16)
-                e.speak("Hi there, nice to meet you.", tone: "happy") { _ in true }      // builds the shaders, unheard
-                made = e
+                // The chip refused in the middle is an error here; without withError it ends the app.
+                made = try withError { error in
+                    let e = try CaramelEngine(Self.folder, vocoderType: .float16) { front.behind || error.firstError != nil }
+                    e.speak("Hi there, nice to meet you.", tone: "happy") { _ in true }      // builds the shaders, unheard
+                    if front.behind { throw CaramelHalted() }
+                    return e
+                }
             } catch { problem = error.localizedDescription }
+            if made == nil { Memory.clearCache() }
             shared.engine = made
             let seconds = CACurrentMediaTime() - t, ok = made != nil
             DispatchQueue.main.async {
@@ -126,12 +160,14 @@ import MLX
                 self.ready = ok
                 EngineMemory.voiceLoaded = ok
                 EngineMemory.voiceLoading = false
-                self.failed = !ok
+                let left = front.leaves != leaves
+                self.failed = self.turn.ended(ok: ok, appWasLeft: left)
                 let line = ok ? String(format: "caramel: ready in %.1f s, %d MB free before, %d after", seconds, free,
-                                       Int(EngineMemory.availableBytes() >> 20)) : "caramel: did not load: \(problem)"
+                                       Int(EngineMemory.availableBytes() >> 20))
+                    : left ? "caramel: load stopped, the app was left" : "caramel: did not load: \(problem)"
                 EventLog.add(line)
                 if ChatSession.voiceTest { print("TF " + line) }
-                if ok { self.onReady?() }
+                if ok { self.onReady?() } else if left { self.onStopped?() }
             }
         }
     }
@@ -166,7 +202,7 @@ import MLX
     /// `levels`: the face's mouth follows this voice's loudness (off when the microphone already measures it).
     func say(_ id: Int, _ text: String, male: Bool, tone: String, levels: Bool) {
         let shared = shared, epoch = shared.epoch, asked = CACurrentMediaTime()
-        let words = SpokenNumbers.words(text)
+        let words = SpokenBrackets.words(SpokenNumbers.words(text))
         if tooHotForBest, ProcessInfo.processInfo.thermalState.rawValue < ProcessInfo.ThermalState.serious.rawValue { tooHotForBest = false }
         let quality = Quality.saved == .best && tooHotForBest ? .better : Quality.saved
         Self.supply.change { n, _ in n += 1 }
@@ -188,7 +224,7 @@ import MLX
                 }
                 return epoch == shared.epoch
             }
-            let note = String(format: "caramel: %@ \(quality.title), %.1f s of speech in %.2f s (%.1fx), first sound %.2f s, waited %.2f s",
+            let note = String(format: "caramel: %@ \(quality.title)\(s.finished ? "" : ", did not end by itself"), %.1f s of speech for \(text.split(separator: " ").count) words in %.2f s (%.1fx), first sound %.2f s, waited %.2f s",
                               ids.map(String.init).joined(separator: "+"), s.audio, s.total, s.speed, s.firstSound,
                               max(0, CACurrentMediaTime() - asked - s.total))
             DispatchQueue.main.async {

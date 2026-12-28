@@ -96,6 +96,19 @@ enum GmailKeychain {
         if let email, !email.isEmpty { write(email, account: emailKey) }
     }
 
+    /// Bumped on every disconnect. A refresh or sign-in that started before a disconnect must not save its tokens
+    /// afterwards, or Google would quietly connect again. Read and save under the same lock.
+    private static let connectionEpoch = ConnectionEpoch()
+    static var currentEpoch: Int { connectionEpoch.current }
+
+    static func saveTokens(_ response: GmailCore.TokenResponse, email: String?, scopes: Set<String>? = nil, ifEpoch startEpoch: Int) -> Bool {
+        connectionEpoch.save(ifCurrent: startEpoch) { saveTokens(response, email: email, scopes: scopes) }
+    }
+
+    static func clearTokensEndingEpoch() {
+        connectionEpoch.end { clearTokens() }
+    }
+
     static func clearTokens() {
         delete(accessKey)
         delete(refreshKey)
@@ -127,6 +140,8 @@ final class GmailAuthSession: NSObject, ASWebAuthenticationPresentationContextPr
     /// login_hint), and stores the token and the granted scopes in the Keychain. Google's page lets the user untick
     /// any of them: the ones left ticked connect, and it fails only when none of the asked ones was granted.
     func connect(clientId: String, services: [GoogleService] = [.gmail]) async throws -> String {
+        // Noted before the browser opens, so a Disconnect while signing in also wins.
+        let startEpoch = GmailKeychain.currentEpoch
         let asked = GoogleService.allCases.filter(services.contains)
         guard !asked.isEmpty else { throw GmailCore.Failure.invalidClientId }
         let trimmed = clientId.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -183,14 +198,24 @@ final class GmailAuthSession: NSObject, ASWebAuthenticationPresentationContextPr
         }
         let fetched = try? await Self.accountEmail(service, accessToken: tokens.accessToken)
         let before = GmailKeychain.email, oldRefresh = GmailKeychain.refreshToken
+        // Disconnected, and perhaps connected again, while this sign-in ran: it is out of date, so it changes nothing.
+        // Its own grant goes, unless the connection there now may be the same account: Google would end that one too.
+        guard GmailKeychain.currentEpoch == startEpoch else {
+            var other = false
+            if let fetched, let before, before.contains("@") { other = fetched.caseInsensitiveCompare(before) != .orderedSame }
+            if oldRefresh == nil || other { await GmailCore.revokeToken(tokens.refreshToken ?? tokens.accessToken) }
+            throw GmailCore.Failure.authCancelled
+        }
+        let email = fetched ?? before ?? "Google account"
+        guard GmailKeychain.saveTokens(tokens, email: email, scopes: scopes, ifEpoch: startEpoch) else {
+            throw GmailCore.Failure.authCancelled
+        }
+        GmailKeychain.saveClientId(trimmed)
         // Another account than the one connected before: its token would stay valid at Google, unused, so it goes.
         if let fetched, let before, before.contains("@"), fetched.caseInsensitiveCompare(before) != .orderedSame,
            let oldRefresh, oldRefresh != tokens.refreshToken {
             await GmailCore.revokeToken(oldRefresh)
         }
-        let email = fetched ?? before ?? "Google account"
-        GmailKeychain.saveClientId(trimmed)
-        GmailKeychain.saveTokens(tokens, email: email, scopes: scopes)
         return email
     }
 
@@ -221,7 +246,7 @@ final class GmailAuthSession: NSObject, ASWebAuthenticationPresentationContextPr
     /// Gmail, Calendar and Drive together (the sheet says so before).
     func disconnect() async {
         let tokenToRevoke = GmailKeychain.refreshToken ?? GmailKeychain.accessToken
-        GmailKeychain.clearTokens()
+        GmailKeychain.clearTokensEndingEpoch()
         if let t = tokenToRevoke {
             await GmailCore.revokeToken(t)
         }
@@ -235,8 +260,12 @@ final class GmailAuthSession: NSObject, ASWebAuthenticationPresentationContextPr
         guard let rt = GmailKeychain.refreshToken, !GmailKeychain.clientId.isEmpty else {
             throw GmailCore.Failure.notConnected
         }
+        let startEpoch = GmailKeychain.currentEpoch
         let refreshed = try await GmailCore.refreshAccessToken(clientId: GmailKeychain.clientId, refreshToken: rt)
-        GmailKeychain.saveTokens(refreshed, email: GmailKeychain.email)
+        // Disconnected or another account connected while the refresh ran: its token is not for this connection.
+        guard GmailKeychain.refreshToken == rt, GmailKeychain.saveTokens(refreshed, email: nil, ifEpoch: startEpoch) else {
+            throw GmailCore.Failure.notConnected
+        }
         return refreshed.accessToken
     }
 }

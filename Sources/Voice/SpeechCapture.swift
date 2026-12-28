@@ -12,9 +12,11 @@ final class SpeechCapture {
     private var request: SFSpeechAudioBufferRecognitionRequest?
     private var task: SFSpeechRecognitionTask?
 
-    /// First recognizer, in the user's language order, that can run fully on device.
-    static func onDeviceRecognizer() -> SFSpeechRecognizer? {
-        var identifiers = [Locale.current.identifier]
+    /// First recognizer that can run fully on device: the language chosen in Settings, then the user's language order.
+    /// `chosen: false` leaves the choice out (Voice Remote: its commands are English).
+    static func onDeviceRecognizer(chosen: Bool = true) -> SFSpeechRecognizer? {
+        var identifiers = [chosen ? UserDefaults.standard.string(forKey: ListeningLanguage.key) : nil].compactMap { $0 }
+        identifiers.append(Locale.current.identifier)
         identifiers += Locale.preferredLanguages
         var seen = Set<String>()
         for id in identifiers where seen.insert(id).inserted {

@@ -22,15 +22,15 @@
 
 <p align="center">
   <strong>Two licences:</strong> the app in this repository (UI, voice, model download) is <a href="LICENSE">AGPL-3.0</a>.<br>
-  The <a href="https://github.com/ThinkOffApp/TensorFold/tree/phone-0.6">TensorFold engine</a> that runs the model is <a href="https://github.com/ThinkOffApp/TensorFold/blob/phone-0.6/LICENSE">Apache 2.0</a> and lives in its own repository. <a href="#licences">Details</a>
+  The <a href="https://github.com/ThinkOffApp/TensorFold/tree/phone-0.8">TensorFold engine</a> that runs the model is <a href="https://github.com/ThinkOffApp/TensorFold/blob/phone-0.8/LICENSE">Apache 2.0</a> and lives in its own repository. <a href="#licences">Details</a>
 </p>
 
 ---
 
 > [!NOTE]
-> **Version 0.7.2, Christmas (preview).** Tested on an **iPhone Duo** and, for Qwen4, also on an **iPhone 16 Pro Max** and an **iPhone 18 Pro**. Other iPhones will differ. The engine commits this version is built with are pinned in [`ENGINE_PINS.json`](ENGINE_PINS.json).
+> **Version 0.8, Remote (free testing version).** Tested on an **iPhone Duo** and, for Qwen4, also on an **iPhone 16 Pro Max** and an **iPhone 18 Pro**. Other iPhones will differ. The engine commits this version is built with are pinned in [`ENGINE_PINS.json`](ENGINE_PINS.json).
 
-**Get it:** [join the TestFlight beta](https://localfrontier.app), or [build it yourself](#build-from-source). Version 0.7.2 reaches the public TestFlight group when Apple has reviewed it; until then the beta has 0.7.1.
+**Get it:** [join the TestFlight beta](https://localfrontier.app), or [build it yourself](#build-from-source). Version 0.8 reaches the public TestFlight group when Apple has reviewed it; until then the beta has an earlier version.
 
 ## Models
 
@@ -45,6 +45,17 @@ Tap the model's name at the top of the chat to choose. Each card shows the size,
 | **Qwen4-35B-A3B** | about 47 GB | The hardest questions, code, Canvas, photos and tools |
 
 The small models are quick, but they get more facts wrong than Qwen4. Photos, Canvas and tools work with Qwen4 only.
+
+## New in 0.8
+
+- **Remote: use your iPhone by voice, in any app.** Say "open Chrome", "scroll down", "go home", "search for pizza" or "type hello". It also says the time, the date and the battery level. Remote needs the LocalFrontier pendant, a small Bluetooth board. Set it up in Settings, Hardware, Remote.
+- **Try-out: flashlight, Wi-Fi and brightness by voice**, through one Apple shortcut that you add once in Settings, Hardware. It has not run on a real iPhone yet, so please tell us if it does not work. The shortcut files are made for our own bundle ids; for your own build, make one with `Tools/remote-shortcut/make.py`.
+- **Longer chats:** on an iPhone with 12 GB of memory, Qwen4 can remember about four times more of a chat. Turn on Extended context in Settings.
+- **Connect:** apps can let the model use their own functions (with Phone tools off), and up to 8 requests wait in line. Your own chat goes first.
+- **Easier to read:** headings, points and bold words look right, and Settings are in short pages.
+- **Speed:** the new engine was 4 to 12% faster on a Mac, with the same answers. It is not measured on an iPhone yet.
+
+Thanks to **Vernon Stinebaker** (functions for connected apps, longer chats, the waiting line) and **Joey Rodriguez** (safer model loading, limits for big attachments).
 
 ## New in 0.7.2
 
@@ -129,7 +140,7 @@ Fast mode is the default. It keeps the always-loaded weights in 4 bits instead o
 <details>
 <summary>Older measurements: Qwen4 in exact mode on the iPhone 16 Pro Max, 8 and 9 Dec 2026</summary>
 
-Measured on an **iPhone 16 Pro Max** on **8 and 9 Dec 2026** (see [docs/ios-phone.md](https://github.com/ThinkOffApp/TensorFold/blob/phone-0.6/docs/ios-phone.md) for the full switch list):
+Measured on an **iPhone 16 Pro Max** on **8 and 9 Dec 2026** (see [docs/ios-phone.md](https://github.com/ThinkOffApp/TensorFold/blob/phone-0.8/docs/ios-phone.md) for the full switch list):
 
 | Metric | Measured Result | Notes |
 | --- | --- | --- |
@@ -177,10 +188,10 @@ Measured on an **iPhone 16 Pro Max** on **8 and 9 Dec 2026** (see [docs/ios-phon
 
 ### Step 1: Build the iOS Engine Libraries
 
-Clone [ThinkOffApp/TensorFold](https://github.com/ThinkOffApp/TensorFold/tree/phone-0.6), check out the commit that [`ENGINE_PINS.json`](ENGINE_PINS.json) names (on the `phone-0.6` branch), and run the two build steps from its [`docs/ios-phone.md`](https://github.com/ThinkOffApp/TensorFold/blob/phone-0.6/docs/ios-phone.md):
+Clone [ThinkOffApp/TensorFold](https://github.com/ThinkOffApp/TensorFold/tree/phone-0.8), check out the commit that [`ENGINE_PINS.json`](ENGINE_PINS.json) names (on the `phone-0.8` branch), and run the two build steps from its [`docs/ios-phone.md`](https://github.com/ThinkOffApp/TensorFold/blob/phone-0.8/docs/ios-phone.md):
 
 ```sh
-git checkout 015447abb6b42da6673aaf75f6d85aed617039b6
+git checkout 5babf0f20b8ced5f4dad3f8ada8db8e624788ee4
 ZIG=/path/to/zig-0.17.0/zig
 LIB=$("$ZIG" env | sed -n 's/.*\.lib_dir = "\(.*\)".*/\1/p')
 tools/ios/zig_lib_ios.sh "$LIB" /tmp/zig-lib-ios
@@ -245,7 +256,7 @@ Two different licences apply to what ends up on the phone. GitHub's sidebar only
 | Part | Licence | Where it lives |
 | --- | --- | --- |
 | **The app** (UI, voice, model download, build scripts) | **AGPL-3.0-only** | This repository, [`LICENSE`](LICENSE) |
-| **The TensorFold engine** (runs the model) | **Apache License 2.0** | [ThinkOffApp/TensorFold, `phone-0.6` branch](https://github.com/ThinkOffApp/TensorFold/tree/phone-0.6), a fork of [ashhart/TensorFold](https://github.com/ashhart/TensorFold). Its licence and notices are copied in [`Resources/Acknowledgements/`](Resources/Acknowledgements) and shown in the app |
+| **The TensorFold engine** (runs the model) | **Apache License 2.0** | [ThinkOffApp/TensorFold, `phone-0.8` branch](https://github.com/ThinkOffApp/TensorFold/tree/phone-0.8), a fork of [ashhart/TensorFold](https://github.com/ashhart/TensorFold). Its licence and notices are copied in [`Resources/Acknowledgements/`](Resources/Acknowledgements) and shown in the app |
 | **The model** (`Qwen4-35B-A3B-NVFP4`) | Apache License 2.0, by its authors | [Hugging Face](https://huggingface.co/RadixArk/Qwen4-35B-A3B-NVFP4), downloaded separately, never stored here |
 | **Inkling 2 Mini** (EXL3) | Apache License 2.0, by its authors | [Hugging Face](https://huggingface.co/turboderp/Inkling-2-Mini-exl3), downloaded separately, never stored here |
 | **LFM3-1.7B, MiniCPM5-2B, MiniCPM5-15B, Caramel 2** | Their authors' licences, shown in the app before the download | Hugging Face, downloaded separately, never stored here |

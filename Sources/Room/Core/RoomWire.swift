@@ -19,8 +19,12 @@ import Foundation
 //   201 {"id", "from": handle, "to": null, "room": {"id", "slug", "name"}, "body", "audio_url", "image_url",
 //        "file_url", "file_name", "file_size", "created_at", "type": "room"}
 //   200 {"filtered": true, "code": "error_spam" | "secret_leak", "reason"}   (not stored)
-//   200 {"id", "duplicate": true, ...}   (only with client_message_id, which this app does not send)
+//   With "reply_to": {"id", "from", "body"} it answers another message.
+//   200 {"id", "duplicate": true, ...}   (only with client_message_id: the Rooms screen sends one, the model's replies do not)
 //   400/401/403/404 {"error": text}
+//
+// POST {base}/api/v1/rooms/{room}/messages/{id}/react   body {"emoji": "👍", "as_owner": true}, "remove": true takes it back
+//   200 {"reactions": {emoji: [handle, ...]}, "from": handle}   (an older server ignores as_owner and gives no "from")
 //
 // GET {base}/api/v1/agents/me   header X-API-Key
 //   200 {"id", "handle", "name", "status", "credibility", "metadata", "created_at"}
@@ -38,6 +42,17 @@ struct RoomMessage: Equatable, Identifiable {
     let createdAt: String
     /// "isHuman": typed by a signed-in person in the web app.
     let isHuman: Bool
+    /// What came with it, for the Rooms screen ("image_url", "audio_url", "file_url", "file_name").
+    var imageURL: String?
+    var audioURL: String?
+    var fileURL: String?
+    var fileName: String?
+    /// "client_message_id": the number the sender gave it, so the Rooms screen knows its own again.
+    var clientID: String?
+    /// Who reacted with what: emoji to handles ("reactions").
+    var reactions: [String: [String]] = [:]
+    /// The message this one answers ("reply_to").
+    var replyTo: RoomReply?
 
     enum Kind: Equatable { case human, phone }
 
@@ -98,6 +113,8 @@ struct PersonLine: Equatable {
 /// URLs, request bodies and response parsing for the three calls Room talk makes.
 enum RoomAPI {
     static let messagesLimit = 30
+    /// The most the server gives at once.
+    static let mostMessages = 100
 
     /// Shown when the server address is not on the user's own network.
     static let notLocalProblem = "LocalFrontier Rooms run on your own computer, not in the cloud. Use its home network or Tailscale address, for example http://192.168.1.20:3005 or http://my-pc.local:3005."
@@ -166,10 +183,10 @@ enum RoomAPI {
         return url
     }
 
-    /// A room slug: letters, digits, "-", "_" and ".", 1 to 64 characters.
+    /// A room slug: letters, digits, "-", "_" and ".", 1 to 100 characters (as in the phone code, RoomPhoneLink).
     static func isValidSlug(_ slug: String) -> Bool {
         let s = slug.trimmingCharacters(in: .whitespaces)
-        guard (1...64).contains(s.count) else { return false }
+        guard (1...100).contains(s.count) else { return false }
         return s.unicodeScalars.allSatisfy { ($0.isASCII && CharacterSet.alphanumerics.contains($0)) || "-_.".unicodeScalars.contains($0) }
     }
 
@@ -180,13 +197,51 @@ enum RoomAPI {
         return s.addingPercentEncoding(withAllowedCharacters: allowed) ?? s
     }
 
-    static func messagesURL(base: URL, room: String, limit: Int = messagesLimit, since: String? = nil) -> URL? {
+    static func roomsURL(base: URL) -> URL? { URL(string: base.absoluteString + "/api/v1/rooms") }
+
+    /// A room of GET /api/v1/rooms: the rooms this phone and its owner are in.
+    struct Listed: Equatable, Identifiable, Hashable {
+        let slug: String
+        let name: String
+        var id: String { slug }
+    }
+
+    static func rooms(from data: Data) throws -> [Listed] {
+        guard let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { throw ParseError.notJSON }
+        guard let list = root["rooms"] as? [Any] else { throw ParseError.missing("rooms") }
+        return list.compactMap { item in
+            guard let r = item as? [String: Any], let slug = r["slug"] as? String, isValidSlug(slug) else { return nil }
+            let name = (r["name"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            return Listed(slug: slug, name: name.isEmpty ? slug : name)
+        }
+    }
+
+    static func messagesURL(base: URL, room: String, limit: Int = messagesLimit, since: String? = nil, before: String? = nil) -> URL? {
         var s = base.absoluteString + "/api/v1/rooms/" + encode(room) + "/messages?limit=\(limit)"
         if let since, !since.isEmpty { s += "&since=" + encode(since) }
+        if let before, !before.isEmpty { s += "&before=" + encode(before) }
         return URL(string: s)
     }
 
     static func postURL(base: URL) -> URL? { URL(string: base.absoluteString + "/api/v1/messages") }
+
+    static func reactURL(base: URL, room: String, message: String) -> URL? {
+        URL(string: base.absoluteString + "/api/v1/rooms/" + encode(room) + "/messages/" + encode(message) + "/react")
+    }
+
+    /// The person's own reaction, added or taken back.
+    static func reactBody(emoji: String, on: Bool) -> Data {
+        var object: [String: Any] = ["emoji": emoji, "as_owner": true]
+        if !on { object["remove"] = true }
+        return (try? JSONSerialization.data(withJSONObject: object, options: [.sortedKeys])) ?? Data()
+    }
+
+    /// The reactions of the message after a tap. The handle it went under is `sender(from:)`.
+    static func reacted(from data: Data) throws -> [String: [String]] {
+        guard let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { throw ParseError.notJSON }
+        guard root["reactions"] is [String: Any] else { throw ParseError.missing("reactions") }
+        return reactions(root["reactions"])
+    }
 
     static func uploadURL(base: URL) -> URL? { URL(string: base.absoluteString + "/api/v1/upload") }
 
@@ -228,8 +283,15 @@ enum RoomAPI {
         postBody(room: room, body: body, attachment: nil)
     }
 
-    static func postBody(room: String, body: String, attachment: Uploaded?) -> Data {
+    /// `asOwner`: the words of the person who holds the phone, so the server stores them as that person's
+    /// (as_owner, the server's lib/owner-phone.ts). The model's own replies never have it.
+    static func postBody(room: String, body: String, attachment: Uploaded?, asOwner: Bool = false, once: String? = nil,
+                         replyTo: RoomReply? = nil) -> Data {
         var object: [String: Any] = ["room": room, "body": body]
+        if asOwner { object["as_owner"] = true }
+        // The same words sent again after a lost answer: the server gives back the first message and stores no second.
+        if let once { object["client_message_id"] = once }
+        if let r = replyTo { object["reply_to"] = ["id": r.id, "from": r.from, "body": r.body] }
         if let att = attachment {
             if att.type == "image" {
                 object["image_url"] = att.url
@@ -257,9 +319,22 @@ enum RoomAPI {
                                fromName: m["from_name"] as? String ?? "",
                                body: m["body"] as? String ?? "",
                                createdAt: m["created_at"] as? String ?? "",
-                               isHuman: m["isHuman"] as? Bool ?? false)
+                               isHuman: m["isHuman"] as? Bool ?? false,
+                               imageURL: text(m["image_url"]), audioURL: text(m["audio_url"]),
+                               fileURL: text(m["file_url"]), fileName: text(m["file_name"]),
+                               clientID: text(m["client_message_id"]),
+                               reactions: reactions(m["reactions"]), replyTo: reply(m["reply_to"]))
         }
         return parsed.reversed()
+    }
+
+    private static func reactions(_ value: Any?) -> [String: [String]] {
+        (value as? [String: Any] ?? [:]).compactMapValues { ($0 as? [Any])?.compactMap { $0 as? String } }.filter { !$0.value.isEmpty }
+    }
+
+    private static func reply(_ value: Any?) -> RoomReply? {
+        guard let r = value as? [String: Any], let id = idString(r["id"]) else { return nil }
+        return RoomReply(id: id, from: r["from"] as? String ?? "", body: r["body"] as? String ?? "")
     }
 
     enum Posted: Equatable {
@@ -277,12 +352,34 @@ enum RoomAPI {
         return .sent(id: id, createdAt: root["created_at"] as? String ?? "")
     }
 
+    /// "from" of a POST's answer: with as_owner, the handle of the phone's owner.
+    static func sender(from data: Data) -> String? {
+        guard let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let from = text(root["from"]), from != "unknown" else { return nil }
+        return from
+    }
+
+    private static func text(_ value: Any?) -> String? {
+        guard let s = value as? String, !s.isEmpty else { return nil }
+        return s
+    }
+
     struct Me: Equatable { let handle: String; let name: String }
 
     static func me(from data: Data) throws -> Me {
         guard let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { throw ParseError.notJSON }
         guard let handle = root["handle"] as? String, !handle.isEmpty else { throw ParseError.missing("handle") }
         return Me(handle: handle, name: root["name"] as? String ?? "")
+    }
+
+    /// An error as the Rooms screen says it: what is wrong and what helps, instead of a status number.
+    static func plain(_ error: String) -> String {
+        if error.hasPrefix("HTTP 401") { return "This phone's key no longer works here. On your computer, open Add a phone, press Show a new code and scan it." }
+        if error.hasPrefix("HTTP 403"), error.contains("as its owner") { return "This phone was not added by its owner. On your computer, open Add a phone and scan a new code." }
+        if error.hasPrefix("HTTP 403") { return "This phone may not open this room." }
+        if error.hasPrefix("HTTP 404") { return "This room is not there any more." }
+        if error.hasPrefix("HTTP 5") { return "The rooms server on your computer has a problem right now." }
+        return error
     }
 
     /// "HTTP 401: Invalid API key" from an error response; the server's `error` text never holds the key.
@@ -298,5 +395,34 @@ enum RoomAPI {
         if let s = value as? String, !s.isEmpty { return s }
         if let n = value as? NSNumber { return n.stringValue }
         return nil
+    }
+}
+
+/// The messages the Rooms screen shows: what is there plus what a request brought, oldest first, each once.
+enum RoomLog {
+    static func merge(_ shown: [RoomMessage], newest: [RoomMessage]) -> [RoomMessage] {
+        let known = Set(shown.map(\.id))
+        // After a long time away the newest ones may not reach back to what is shown: start from them, not with a hole.
+        if !shown.isEmpty, newest.count >= RoomAPI.messagesLimit, !newest.contains(where: { known.contains($0.id) }) { return newest }
+        let fresh = Set(newest.map(\.id))
+        return sorted(shown.filter { !fresh.contains($0.id) } + newest)
+    }
+
+    static func merge(_ shown: [RoomMessage], earlier: [RoomMessage]) -> [RoomMessage] {
+        let known = Set(shown.map(\.id))
+        return sorted(earlier.filter { !known.contains($0.id) } + shown)
+    }
+
+    private static func sorted(_ list: [RoomMessage]) -> [RoomMessage] {
+        list.enumerated().sorted { ($0.element.createdAt, $0.offset) < ($1.element.createdAt, $1.offset) }.map(\.element)
+    }
+}
+
+enum RoomTime {
+    /// "2026-12-23T21:34:12.234052+00:00": the fraction has 0 to 6 digits, which ISO8601DateFormatter does not all take.
+    static func date(_ iso: String) -> Date? {
+        guard let zone = iso.lastIndex(where: { $0 == "+" || $0 == "Z" || $0 == "-" }) else { return nil }
+        let whole = iso[..<zone].split(separator: ".", omittingEmptySubsequences: false).first.map(String.init) ?? ""
+        return ISO8601DateFormatter().date(from: whole + iso[zone...])
     }
 }

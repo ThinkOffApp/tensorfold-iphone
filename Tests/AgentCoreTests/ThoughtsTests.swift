@@ -38,4 +38,19 @@ final class ThoughtsTests: XCTestCase {
             XCTAssertTrue(Thoughts.flow(full, finished: true).hasPrefix(said))
         }
     }
+
+    /// A Local API caller gets the answer without the thinking, piece by piece and whole at the end.
+    func testGrowth() {
+        func sent(_ full: String, by step: Int) -> String {
+            var g = Thoughts.Growth(), out = "", rest = Substring(full)
+            while !rest.isEmpty { out += g.add(String(rest.prefix(step))); rest = rest.dropFirst(step) }
+            return out + g.end()
+        }
+        for step in [1, 3, 7, 500] {
+            XCTAssertEqual(sent("<think>Let me see. 2 < 3.</think>\n\nHelsinki is it.", by: step), "Helsinki is it.")
+            XCTAssertEqual(sent(sky + "\n</think>\n\n" + sky, by: step), sky)
+            XCTAssertEqual(sent("Moi 👨‍👩‍👧 ä < b.\n\nNew line.", by: step), "Moi 👨‍👩‍👧 ä < b.\n\nNew line.")
+        }
+        XCTAssertEqual(sent("Tallinn? No.</think>Helsinki", by: 1), "Tallinn? No.\nHelsinki")
+    }
 }

@@ -76,17 +76,60 @@ final class LocalAPICoreTests: XCTestCase {
 
     func testResponsesAreValidJSONAndSSE() throws {
         let data = LocalAPICore.response(status: 200, json: LocalAPICore.completion(
-            id: "c1", created: 1, text: "Helsinki.", finish: "stop", promptTokens: 10, completionTokens: 3))
+            id: "c1", created: 1, model: "lfm3-1.7b", text: "Helsinki.", finish: "stop", promptTokens: 10, completionTokens: 3))
         let text = String(data: data, encoding: .utf8)!
         XCTAssertTrue(text.hasPrefix("HTTP/1.1 200 OK\r\n"))
         let json = try JSONSerialization.jsonObject(with: Data(text.components(separatedBy: "\r\n\r\n")[1].utf8)) as! [String: Any]
         let choice = (json["choices"] as! [[String: Any]])[0]
         XCTAssertEqual((choice["message"] as! [String: Any])["content"] as? String, "Helsinki.")
+        XCTAssertEqual(json["model"] as? String, "lfm3-1.7b")
         XCTAssertEqual((json["usage"] as! [String: Any])["total_tokens"] as? Int, 13)
-        let ev = String(data: LocalAPICore.event(LocalAPICore.chunk(id: "c1", created: 1, delta: "Hel", finish: nil)), encoding: .utf8)!
+        let ev = String(data: LocalAPICore.event(LocalAPICore.chunk(id: "c1", created: 1, model: "lfm3-1.7b", delta: "Hel", finish: nil)), encoding: .utf8)!
         XCTAssertTrue(ev.hasPrefix("data: {") && ev.hasSuffix("}\n\n"))
         XCTAssertTrue(ev.contains(#""finish_reason":null"#))
+        XCTAssertTrue(ev.contains(#""model":"lfm3-1.7b""#))
+        let list = LocalAPICore.models(created: 1, model: "minicpm5-2b")["data"] as! [[String: Any]]
+        XCTAssertEqual(list.map { $0["id"] as? String }, ["minicpm5-2b"])
         XCTAssertTrue(String(data: LocalAPICore.error(status: 401, "no"), encoding: .utf8)!.hasPrefix("HTTP/1.1 401 Unauthorized"))
+    }
+
+    /// "Allow Tailscale" off also stops a Tailscale IPv6 address, which looks like one of a home network.
+    func testTailscaleCallersNeedTheSwitch() {
+        for host in ["100.101.1.2", "fd7a:115c:a1e0::1234", "FD7A:115C:A1E0:ab12::42%utun4"] {
+            XCTAssertFalse(LocalAPICore.mayCall(host, tailnet: false), host)
+            XCTAssertTrue(LocalAPICore.mayCall(host, tailnet: true), host)
+        }
+        for on in [false, true] {
+            for host in ["192.168.1.20", "fd12:3456::1", "fe80::1%en0"] { XCTAssertTrue(LocalAPICore.mayCall(host, tailnet: on), host) }
+            XCTAssertFalse(LocalAPICore.mayCall("8.8.8.8", tailnet: on))
+        }
+    }
+
+    func testHalfAnAnswerIsNotFinished() {
+        let ending = { LocalAPICore.ending(rc: $0, stopped: $1, tokens: $2, maxTokens: 100) }
+        XCTAssertEqual(ending(0, false, 40), .finished("stop"))
+        XCTAssertEqual(ending(0, false, 100), .finished("length"))
+        XCTAssertEqual(ending(0, true, 40), .cut)
+        XCTAssertEqual(ending(0, true, 0), .cut)
+        XCTAssertEqual(ending(0, true, 100), .finished("length"))   // Stop came when all of it was there
+        XCTAssertEqual(ending(-1, false, 40), .failed)
+        XCTAssertEqual(ending(-1, true, 40), .failed)
+        XCTAssertEqual(LocalAPICore.ending(rc: 0, stopped: false, tokens: 40, maxTokens: 100, contextTokens: 4096, contextWindow: 4096), .finished("length"))
+    }
+
+    /// While the model still sees the phone's tools, a request with tools gets an error, and /v1/models says so.
+    func testCallerToolsAreRefusedWhilePhoneToolsAreSeen() throws {
+        func parse(_ body: String) throws -> LocalAPICore.ChatRequest { try LocalAPICore.chatRequest(Data(body.utf8)).get() }
+        let tools = #""tools":[{"type":"function","function":{"name":"get_weather","description":"Weather"}}]"#
+        let plain = try parse(#"{"messages":[{"role":"user","content":"Hi"}]}"#)
+        let offered = try parse(#"{"messages":[{"role":"user","content":"Hi"}],"# + tools + "}")
+        let off = try parse(#"{"messages":[{"role":"user","content":"Hi"}],"tool_choice":"none","# + tools + "}")
+        let used = try parse(#"{"messages":[{"role":"user","content":"Hi"},{"role":"assistant","content":null,"tool_calls":[{"id":"c1","type":"function","function":{"name":"get_weather","arguments":"{}"}}]},{"role":"tool","tool_call_id":"c1","content":"Sunny"}]}"#)
+        for r in [plain, offered, off, used] { XCTAssertNil(LocalAPICore.toolsProblem(r, blocked: false)) }
+        for r in [plain, off] { XCTAssertNil(LocalAPICore.toolsProblem(r, blocked: true)) }
+        for r in [offered, used] { XCTAssertTrue(try XCTUnwrap(LocalAPICore.toolsProblem(r, blocked: true)).contains("Phone tools")) }
+        let entry = (LocalAPICore.models(created: 1, tools: false)["data"] as! [[String: Any]])[0]
+        XCTAssertEqual(((entry["capabilities"] as! [String: Any])["limits"] as! [String: Any])["tools"] as? Bool, false)
     }
 
     func testModelsAdvertisesContextWindowWhenProvided() throws {

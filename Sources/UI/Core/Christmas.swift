@@ -1,6 +1,6 @@
 import Foundation
 
-/// The Christmas edition (23 Dec 2026: the lobster wears an elf hat): on by this phone's date, gone by itself.
+/// The Christmas edition (23 Dec 2026: "Lobster with an elf hat"): on by this phone's date, gone by itself.
 /// Resources/stage.html has the same dates for the lobster's face.
 public enum Christmas {
     public static let key = "tf.christmas"

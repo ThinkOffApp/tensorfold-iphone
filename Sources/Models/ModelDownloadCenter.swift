@@ -12,6 +12,8 @@ final class ModelDownloadCenter: ObservableObject {
     @Published private(set) var snapshots: [ModelFamily: ModelDownloader.Snapshot] = [:]
     /// Goes up whenever a model folder appeared or went away, so the chat can look again.
     @Published private(set) var changes = 0
+    /// A model whose download has just finished, until the "keep or delete the others" question has been answered.
+    @Published var justReady: ModelFamily?
 
     private var downloaders: [ModelFamily: ModelDownloader] = [:]
     private let documents = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
@@ -88,7 +90,8 @@ final class ModelDownloadCenter: ObservableObject {
         }
         downloaders[family] = downloader
         snapshots[family] = downloader.snapshot
-        downloader.restore()
+        // Files an older version left without a state are put back before the first load looks for the model.
+        if downloader.store.partialExists, downloader.store.readState() == nil { downloader.restoreAndWait() } else { downloader.restore() }
         downloader.setInBackground(UIApplication.shared.applicationState == .background)
     }
 
@@ -144,7 +147,7 @@ final class ModelDownloadCenter: ObservableObject {
         refreshListed()
     }
 
-    /// Bytes of this model that are already on the phone in another one.
+    /// Bytes of this model that are already on the phone: its own good files, and those of another model.
     func shared(_ family: ModelFamily) -> Int64 { downloaders[family]?.sharedBytes() ?? 0 }
 
     /// Going to the background hands the session more pieces, inside a short background task so they are with the
@@ -169,6 +172,8 @@ final class ModelDownloadCenter: ObservableObject {
         let was = snapshots[family]?.phase
         snapshots[family] = snapshot
         if (was == .installed) != (snapshot.phase == .installed) { changes += 1 }
+        // Only a finished download, not a model found at the start of the app.
+        if snapshot.phase == .installed, was == .downloading || was == .checking { justReady = family }
     }
 
     // MARK: For the screens
@@ -180,6 +185,19 @@ final class ModelDownloadCenter: ObservableObject {
     func snapshot(_ family: ModelFamily) -> ModelDownloader.Snapshot { snapshots[family] ?? ModelDownloader.Snapshot() }
 
     func space(_ family: ModelFamily) -> SpaceDecision? { downloaders[family]?.spaceDecision() }
+
+    /// The models on the phone and what their folders take. The two Qwen4 folders can share blocks on the phone's
+    /// file system, so deleting one of them may free less than its size.
+    func onPhone(except family: ModelFamily? = nil) -> [(family: ModelFamily, item: ModelStorage.Item)] {
+        ModelDiscovery.availableFamilies().filter { $0 != family }.compactMap { f in
+            guard let dir = ModelDiscovery.directory(for: f) else { return nil }
+            return (f, ModelStorage.Item(name: f.displayName, bytes: ModelStorage.folderBytes(dir)))
+        }
+    }
+
+    func storageSummary() -> String {
+        ModelStorage.summary(onPhone().map(\.item), free: ModelStore.freeBytes(at: documents))
+    }
 
     /// The words after the model's name in the model picker when it is not on the phone.
     func pickerNote(_ family: ModelFamily) -> String {
@@ -238,6 +256,20 @@ final class ModelDownloadCenter: ObservableObject {
         if family == .qwen4Listed { refreshListed() }
     }
 
+    /// Bytes in the model's own folder while it is no model yet: a copy that stopped, a cancelled download of what was
+    /// missing. No other screen counts them.
+    func leftoverBytes(_ family: ModelFamily) -> Int64 {
+        guard ModelDiscovery.directory(for: family) == nil, let store = downloaders[family]?.store, store.finalExists else { return 0 }
+        return ModelStorage.folderBytes(store.finalDir)
+    }
+
+    func deleteLeftovers(_ family: ModelFamily) async throws {
+        guard leftoverBytes(family) > 0, let downloader = downloaders[family] else { return }
+        try await Self.offMain { try downloader.deleteInstalled() }
+        changes += 1
+        if family == .qwen4Listed { refreshListed() }
+    }
+
     /// From the app delegate, when the system has finished transfers for one of our background sessions.
     func handleBackgroundEvents(identifier: String, completion: @escaping () -> Void) {
         guard let family = ModelFamily.allCases.first(where: { Self.sessionIdentifier($0) == identifier }),
@@ -263,10 +295,10 @@ private final class Handover {
 
 /// Receives the one callback SwiftUI's app life cycle has no hook for.
 final class TensorFoldAppDelegate: NSObject, UIApplicationDelegate {
-    /// As Info.plist allows, except portrait only while a 3D Canvas is open (HologramOrientation).
+    /// As Info.plist allows, except portrait only while a 3D Canvas (HologramOrientation) or Remote's guide is open.
     func application(_ application: UIApplication, supportedInterfaceOrientationsFor window: UIWindow?) -> UIInterfaceOrientationMask {
         if UIDevice.current.userInterfaceIdiom == .pad { return .all }
-        return HologramOrientation.held ? .portrait : .allButUpsideDown
+        return HologramOrientation.held || RemotePortrait.held ? .portrait : .allButUpsideDown
     }
 
     func application(_ application: UIApplication, handleEventsForBackgroundURLSession identifier: String,

@@ -150,6 +150,8 @@ struct RoomMe: Equatable {
     /// Other names this phone answers to: the name the user gave the assistant at first start ("Ada"), so "@Ada" in
     /// a room reaches it (20 Dec 2026: "does tagging @name in Rooms work? make it work").
     var aliases: [String] = []
+    /// What someone types in the room is answered only when it names this phone. Spoken lines keep the turns.
+    var typedOnlyWhenNamed = false
 
     func owns(_ handle: String) -> Bool { RoomText.handleKey(handle) == RoomText.handleKey(self.handle) }
 
@@ -174,7 +176,7 @@ struct RoomMe: Equatable {
     ///  - a person line from another phone: yes (another ear heard a person);
     ///  - typed by a person in the web app (isHuman): yes;
     ///  - from a phone in "Phones in this room": no;
-    ///  - any other agent (claudemb, ...): yes.
+    ///  - any other agent (a reviewer, ...): yes.
     func shouldSpeak(_ m: RoomMessage) -> Bool {
         if owns(m.from) { return false }
         if m.personLine != nil || m.isHuman { return true }
@@ -217,7 +219,7 @@ struct RoomTurns {
         case quiet(Quiet)
     }
     enum Reason: Equatable { case named, firstListener, myTurn }
-    enum Quiet: Equatable { case notMyTurn, namesOtherPhone, listenerAnswersFirst, phoneNotNamingMe, capReached }
+    enum Quiet: Equatable { case notMyTurn, namesOtherPhone, listenerAnswersFirst, phoneNotNamingMe, capReached, notNamed }
 
     /// Handle key of the phone that sent the last phone message; nil before any.
     private(set) var lastPhone: String?
@@ -225,10 +227,10 @@ struct RoomTurns {
     private(set) var phoneRun = 0
 
     mutating func receive(_ m: RoomMessage, me: RoomMe) -> Decision {
-        receive(kind: m.kind, from: m.from, text: m.text, me: me)
+        receive(kind: m.kind, from: m.from, text: m.text, typed: m.personLine == nil, me: me)
     }
 
-    mutating func receive(kind: RoomMessage.Kind, from: String, text: String, me: RoomMe) -> Decision {
+    mutating func receive(kind: RoomMessage.Kind, from: String, text: String, typed: Bool = false, me: RoomMe) -> Decision {
         switch kind {
         case .human:
             // A person line this phone posted itself is still a person speaking: it may be answered.
@@ -236,6 +238,7 @@ struct RoomTurns {
             phoneRun = 0
             if me.isNamed(in: text) { return .reply(.named) }
             if me.namesOtherPhone(in: text) { return .quiet(.namesOtherPhone) }
+            if typed && me.typedOnlyWhenNamed { return .quiet(.notNamed) }
             if phonesSinceLastHuman == 0 {
                 return me.listensForPeople ? .reply(.firstListener) : .quiet(.listenerAnswersFirst)
             }
@@ -322,15 +325,19 @@ enum RoomPrompt {
     /// Most room lines kept for the model between its turns (the newest).
     static let pendingCap = 12
 
-    static func instruction(name: String) -> String {
-        "[Room talk: you are \(name), a phone in a spoken group conversation with people and other phones. "
+    /// Told what the room is: without it the model called a live room "a local development session" (23 Dec 2026).
+    static func instruction(name: String, room: String? = nil) -> String {
+        "[LocalFrontier Rooms: you are \(name), a phone in the group chat"
+            + (room.map { " \"\($0)\"" } ?? "") + " with people, other phones and AI agents. "
+            + "Your answer is posted there and everyone in the room reads it. It is a live room. "
+            + "You cannot open pages or change settings there, and if you do not know how the app or the room works, say so. "
             + "Answer the last [Room] line in 1 to 3 short spoken sentences. No lists, no code, no markdown.]"
     }
 
     /// The prompt of a turn that answers a room line: the room lines the model has not seen yet, the line answered
     /// last, then the instruction.
-    static func turn(lines: [String], name: String) -> String {
-        (lines.suffix(pendingCap + 1) + [instruction(name: name)]).joined(separator: "\n")
+    static func turn(lines: [String], name: String, room: String? = nil) -> String {
+        (lines.suffix(pendingCap + 1) + [instruction(name: name, room: room)]).joined(separator: "\n")
     }
 
     /// Room lines given in front of a turn the user started.

@@ -46,7 +46,7 @@ final class GmailCoreTests: XCTestCase {
     }
 
     func testParseMessageSummaryAndMultipartBody() {
-        let plainB64 = GmailCore.base64URLEncode(Data("Hello Sam,\n\nFlight AY123 departs at 09:30.".utf8))
+        let plainB64 = GmailCore.base64URLEncode(Data("Hello Markus,\n\nFlight AY123 departs at 09:30.".utf8))
         let htmlB64 = GmailCore.base64URLEncode(Data("<style>p{color:red}</style><p>Hello <b>HTML</b>&nbsp;&amp; friends</p>".utf8))
 
         let multipartJSON = """
@@ -57,7 +57,7 @@ final class GmailCoreTests: XCTestCase {
             "mimeType": "multipart/alternative",
             "headers": [
               {"name": "From", "value": "Finnair <no-reply@finnair.com>"},
-              {"name": "To", "value": "sam@example.com"},
+              {"name": "To", "value": "markus@example.com"},
               {"name": "Subject", "value": "Flight Confirmation"},
               {"name": "Date", "value": "Sat, 19 Dec 2026 10:00:00 +0200"}
             ],
@@ -77,7 +77,7 @@ final class GmailCoreTests: XCTestCase {
 
         // Prefers text/plain over text/html
         let detail = GmailCore.parseMessageDetail(multipartJSON)
-        XCTAssertEqual(detail?.body, "Hello Sam,\n\nFlight AY123 departs at 09:30.")
+        XCTAssertEqual(detail?.body, "Hello Markus,\n\nFlight AY123 departs at 09:30.")
 
         // Falls back to stripped text/html when text/plain is absent
         let htmlOnlyJSON = """
@@ -124,5 +124,83 @@ final class GmailCoreTests: XCTestCase {
         XCTAssertTrue(GmailCore.looksLikeHTML("<!DOCTYPE html><html><body>x</body></html>"))
         XCTAssertTrue(GmailCore.looksLikeHTML("<p>a</p><p>b</p><p>c</p>"))
         XCTAssertFalse(GmailCore.looksLikeHTML("Price < 5 and a > b, see <https://x.y>"))
+    }
+
+    func testLetterNamesBecomeLetters() {
+        XCTAssertEqual(GmailCore.stripHTML("<p>G&uuml;ltig: 3. M&auml;rz 2027, &Ouml;sterreich, Stra&szlig;e, caf&eacute;</p>").trimmingCharacters(in: .whitespacesAndNewlines),
+                       "Gültig: 3. März 2027, Österreich, Straße, café")
+        XCTAssertEqual(GmailCore.unescapeHTML("kes&auml;kuuta &Auml;&auml; &AElig;&aelig;"), "kesäkuuta Ää Ææ")
+        XCTAssertEqual(OutlookCore.stripHTML("3. M&auml;rz&nbsp;2027 &amp; mehr"), "3. März 2027 & mehr")
+    }
+
+    /// An email that could not be read is tried again, then counted; it is never "nothing matched".
+    func testUnreadEmailsAreCounted() async throws {
+        func mail(_ id: String) -> GmailCore.MessageSummary { .init(id: id, from: "a", subject: "s", date: "d", snippet: "t") }
+        var asked: [String] = []
+        let some = try await GmailCore.readEach(["a", "b", "gone", "c"]) { id in
+            asked.append(id)
+            if id == "gone" { return nil }
+            if id == "b" || (id == "c" && asked.filter { $0 == "c" }.count == 1) { throw GmailCore.Failure.network("lost") }
+            return mail(id)
+        }
+        XCTAssertEqual(some.found.map(\.id), ["a", "c"])
+        XCTAssertEqual(some.missed, 1)
+        XCTAssertEqual(asked, ["a", "b", "b", "gone", "c", "c"])
+        let text = GmailCore.formatSearchForModel(query: "dentist", results: some.found, missed: some.missed)
+        XCTAssertTrue(text.contains("1 more email matched but could not be read"), text)
+        XCTAssertEqual(GmailCore.searchShown(query: "dentist", count: 2, missed: 1), "✉️ Gmail search \"dentist\" (2 emails, 1 could not be read)")
+        XCTAssertEqual(GmailCore.searchShown(query: "dentist", count: 1, missed: 0), "✉️ Gmail search \"dentist\" (1 email)")
+
+        for failure in [GmailCore.Failure.network("lost"), .badResponse] {
+            do {
+                _ = try await GmailCore.readEach(["a", "b"]) { _ in throw failure }
+                XCTFail("all failed")
+            } catch { XCTAssertEqual(error as? GmailCore.Failure, failure) }
+        }
+        var tries = 0
+        do {
+            _ = try await GmailCore.readEach(["a", "b"]) { _ in tries += 1; throw GmailCore.Failure.unauthorized }
+            XCTFail("the sign-in ended")
+        } catch { XCTAssertEqual(error as? GmailCore.Failure, .unauthorized) }
+        XCTAssertEqual(tries, 1)
+        let none = try await GmailCore.readEach([]) { mail($0) }
+        XCTAssertTrue(none.found.isEmpty && none.missed == 0)
+    }
+
+    /// A connection that hangs: two emails with two tries each, then the rest is counted without a try.
+    func testTwoEmailsWithoutAConnectionEndTheSearch() async throws {
+        func mail(_ id: String) -> GmailCore.MessageSummary { .init(id: id, from: "a", subject: "s", date: "d", snippet: "t") }
+        var asked: [String] = []
+        let some = try await GmailCore.readEach(["a", "b", "c", "d", "e"]) { id in
+            asked.append(id)
+            if id == "a" { return mail(id) }
+            throw GmailCore.Failure.network("timed out")
+        }
+        XCTAssertEqual(asked, ["a", "b", "b", "c", "c"])
+        XCTAssertEqual(some.found.map(\.id), ["a"])
+        XCTAssertEqual(some.missed, 4)
+        asked = []
+        do {
+            _ = try await GmailCore.readEach(["a", "b", "c", "d", "e"]) { id in asked.append(id); throw GmailCore.Failure.network("timed out") }
+            XCTFail("no connection")
+        } catch { XCTAssertEqual(error as? GmailCore.Failure, .network("timed out")) }
+        XCTAssertEqual(asked, ["a", "a", "b", "b"])
+        // Not in a row, or Gmail answered: the others are still read.
+        asked = []
+        let mixed = try await GmailCore.readEach(["a", "b", "c", "d", "e"]) { id in
+            asked.append(id)
+            if id == "a" || id == "c" { throw GmailCore.Failure.network("lost") }
+            if id == "d" { throw GmailCore.Failure.badResponse }
+            return mail(id)
+        }
+        XCTAssertEqual(mixed.found.map(\.id), ["b", "e"])
+        XCTAssertEqual(mixed.missed, 3)
+        XCTAssertEqual(asked, ["a", "a", "b", "c", "c", "d", "d", "e"])
+    }
+
+    func testAPlusInAnAddressReachesGoogle() {
+        let url = GmailCore.searchURL("from:anna+shop@example.com my order", limit: 5)?.absoluteString ?? ""
+        XCTAssertTrue(url.contains("anna%2Bshop@example.com%20my"), url)
+        XCTAssertFalse(url.contains("+"), url)
     }
 }

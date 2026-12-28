@@ -148,6 +148,8 @@ struct TipJarView: View {
                                     .overlay(RoundedRectangle(cornerRadius: 14, style: .continuous).stroke(TFTheme.border, lineWidth: 1))
                                 }
                                 .buttonStyle(.plain)
+                                // "Buy" keeps Voice Remote from pressing it for its first word; not every price has a sign.
+                                .accessibilityInputLabels(["Buy \(product.displayName)", "\(product.displayName), \(product.displayPrice)"])
                                 .disabled(tipJar.purchasing != nil)
                             }
                         }

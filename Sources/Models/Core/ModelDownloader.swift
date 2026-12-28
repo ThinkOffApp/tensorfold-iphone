@@ -161,8 +161,11 @@ public final class ModelDownloader: NSObject, URLSessionDownloadDelegate, @unche
                                     margin: options.marginBytes, free: options.freeBytes(store.documents))
     }
 
-    /// Bytes a start would take from another model on the phone instead of downloading them.
-    public func sharedBytes() -> Int64 { sharedBytes(store.bytesPresent().perFile) }
+    /// Bytes a start would not download: what is here already, and files another model on the phone has.
+    public func sharedBytes() -> Int64 {
+        let present = store.bytesPresent()
+        return present.total + sharedBytes(present.perFile)
+    }
 
     private func sharedBytes(_ present: [Int64]) -> Int64 {
         store.shared(with: options.donors()).keys.reduce(0) { $0 + manifest.files[$1].size - present[$1] }
@@ -194,9 +197,15 @@ public final class ModelDownloader: NSObject, URLSessionDownloadDelegate, @unche
             if mode == .active { return .alreadyRunning }
             guard manifest.isPinned else { return .notPinned }
             if store.finalExists {
-                // An empty or cut-short model folder: keep its good files and download the rest.
-                do { try store.reopenIncompleteFinal() } catch {
+                // An older or cut-short model folder: it stays as it is, and only what it lacks is downloaded.
+                do { try store.vouchForGoodFiles() } catch {
                     return .failed("Could not reuse the incomplete model folder: \(error.localizedDescription)")
+                }
+                if store.finalComplete {
+                    store.deletePartial()
+                    mode = .installed
+                    publish(force: true)
+                    return .alreadyInstalled
                 }
             }
             self.allowCellular = allowCellular
@@ -244,11 +253,18 @@ public final class ModelDownloader: NSObject, URLSessionDownloadDelegate, @unche
         }
     }
 
-    /// Deletes the finished model folder.
+    /// Deletes the finished model folder, and an update of it that has not ended.
     public func deleteInstalled() throws {
         try work.sync {
+            if mode != .installed {
+                bumpGeneration()
+                mode = .idle
+                cancelTasks()
+                verifying.removeAll()
+            }
+            store.deletePartial()
             try store.deleteFinal()
-            if mode == .installed { mode = .idle }
+            mode = .idle
             settled = (0, [])
             verifiedCount = 0
             publish(force: true)
@@ -315,6 +331,8 @@ public final class ModelDownloader: NSObject, URLSessionDownloadDelegate, @unche
         guard !dead else { return }
         defer { publish(force: true) }
         if store.finalComplete {
+            // Closed between the end of an update and its clean-up.
+            store.deletePartial()
             mode = .installed
             return
         }
@@ -322,10 +340,18 @@ public final class ModelDownloader: NSObject, URLSessionDownloadDelegate, @unche
             mode = .idle
             return
         }
-        guard let state = store.readState(), state.revision == manifest.revision else {
-            // Left by another version of the manifest, or cut off before the first request: start clean.
-            store.deletePartial()
+        let state = store.readState()
+        guard let state, state.revision == manifest.revision else {
             mode = .idle
+            // Left by another version of the manifest, or cut off before the first request: start clean. Without a
+            // state it can hold the installed model's files, which are never deleted; one that cannot be read (the
+            // phone is locked since it was switched on) says nothing, and Download goes on with what is there.
+            if state == nil {
+                if store.stateExists { return }
+                do { try store.putBackFiles() } catch { return }
+                if store.finalComplete { mode = .installed }
+            }
+            store.deletePartial()
             return
         }
         allowCellular = state.allowCellular
@@ -504,13 +530,13 @@ public final class ModelDownloader: NSObject, URLSessionDownloadDelegate, @unche
     private func pump() {
         guard mode == .active, sessionReady, !dead, let session else { return }
         do {
-            let loose = store.segmentsOnDisk()
+            let loose = store.segmentsOnDisk(), here = store.filesHere()
             var again = false
             var allVerified = true
             let window = inBackground ? (options.backgroundTasksInFlight ?? options.tasksInFlight) : options.tasksInFlight
             var room = window - flights.count
             for index in manifest.files.indices {
-                if store.isVerified(index) { continue }
+                if here.contains(index) { continue }
                 allVerified = false
                 if verifying.contains(index) { continue }
                 let file = manifest.files[index]
@@ -543,7 +569,7 @@ public final class ModelDownloader: NSObject, URLSessionDownloadDelegate, @unche
                 }
             }
             if allVerified {
-                try store.promote()
+                if store.finalExists { try store.merge() } else { try store.promote() }
                 mode = .installed
                 cancelTasks()
             } else if again {
@@ -729,7 +755,7 @@ public final class ModelDownloader: NSObject, URLSessionDownloadDelegate, @unche
             return
         }
         settled = store.bytesPresent()
-        verifiedCount = manifest.files.indices.filter { store.isVerified($0) }.count
+        verifiedCount = store.filesHere().count
     }
 
     private func publish(force: Bool = false) {

@@ -176,6 +176,8 @@ struct PersonalStartSheet: View {
             }
         }
         .preferredColorScheme(.dark)
+        // Swiped down: what was typed so far is kept, as with Skip.
+        .onDisappear(perform: save)
     }
 
     private var nextLabel: String {
@@ -369,13 +371,20 @@ struct PersonalStartSheet: View {
         focused = step == 1 ? .name : step == 2 ? .work : nil
     }
 
-    /// Keeps what was answered (a cleared field clears it) and closes.
+    /// Keeps what was answered and closes.
     private func finish() {
-        PersonalStore.answers = PersonalStart(name: name, work: work, help: Array(help), style: style, language: language,
-                                              agent: agent)
-        if selfieChanged { PersonalStore.saveAvatar(selfie) }
+        save()
         UserDefaults.standard.set(true, forKey: PersonalStore.shownKey)
-        NotificationCenter.default.post(name: PersonalStore.changed, object: nil)
         onDone()
+    }
+
+    /// Keeps what was answered (a cleared field clears it), when something changed.
+    private func save() {
+        let now = PersonalStart(name: name, work: work, help: Array(help), style: style, language: language, agent: agent).cleaned
+        guard now != PersonalStore.answers || selfieChanged else { return }
+        PersonalStore.answers = now
+        if selfieChanged { PersonalStore.saveAvatar(selfie) }
+        selfieChanged = false
+        NotificationCenter.default.post(name: PersonalStore.changed, object: nil)
     }
 }

@@ -65,6 +65,7 @@ final class VoiceChat: NSObject, ObservableObject {
     private var answerMoodSet = false
     private var caramelMoods: [Int: VoiceMood] = [:]
     private var phaseWatch: AnyCancellable?
+    private var languageWatch: AnyCancellable?
     private final class CaramelToken {}
 
     private var caramelChosen: Bool { caramel.ready && !systemVoicePicked }
@@ -182,6 +183,7 @@ final class VoiceChat: NSObject, ObservableObject {
 
     private weak var chat: ChatSession?
     private let capture = SpeechCapture()
+    private let dictation = DictationCapture()    // the languages only Apple's dictation can do here (Finnish)
     private let synthesizer = AVSpeechSynthesizer()
     #if SENSORS_ENABLED
     private let spokenLevels = SpokenLevels()
@@ -191,6 +193,7 @@ final class VoiceChat: NSObject, ObservableObject {
     private let spokenLanguage = SpokenLanguage()
 
     private var starting = false
+    private var opening = false                   // dictation is opening the microphone; a stop meanwhile counts
     private var listenID = 0                      // invalidates callbacks of earlier listens
     private var notedFallback: String?            // recognizer language already reported as a fallback
     private var notedSpeakFailure = false         // audio output failure already reported
@@ -208,8 +211,13 @@ final class VoiceChat: NSObject, ObservableObject {
     private var pending = Set<ObjectIdentifier>() // utterances queued or being spoken
     private var sentByVoice = false               // the prompt being sent right now was spoken
     private var handsFree = false                 // listen again when the current answer has been read out
-    /// True throughout a spoken turn, including the brief gap before listening resumes.
-    var inConversation: Bool { mode != .idle || handsFree }
+    /// True throughout a spoken turn, including the brief gap before listening resumes. Room listening goes on for hours and
+    /// is not a talk with this phone: requests to Connect are answered meanwhile.
+    var inConversation: Bool { (mode != .idle && !listeningForRoom) || handsFree }
+    /// The microphone was tapped while another device is answered: it opens when that answer is done.
+    @Published private(set) var listensNext = false
+    /// The user asked to talk and the microphone is not open yet: no other device goes first.
+    var aboutToListen: Bool { listensNext || starting && !roomListen }
     private var cardWaits = 0                     // silent listens in a row while a card waits for a yes or no
     private var asideMuted = false                // a card dropped for a new request: its "Cancelled." is not said
     private var resumeScheduled = false           // a listen-again check is already waiting
@@ -293,19 +301,57 @@ final class VoiceChat: NSObject, ObservableObject {
         for name in [AVAudioSession.interruptionNotification, UIApplication.willResignActiveNotification] {
             center.addObserver(self, selector: #selector(interrupted), name: name, object: nil)
         }
+        #if VOICE_REMOTE
+        center.addObserver(self, selector: #selector(loadWaitingCaramel), name: UIApplication.didBecomeActiveNotification, object: nil)
+        caramel.onStopped = { [weak self] in self?.loadWaitingCaramel() }
+        #endif
     }
 
     /// Connects to the chat session's streaming hooks. Call once (e.g. in `onAppear`).
     func attach(_ chat: ChatSession) {
         self.chat = chat
         chat.onAssistantPiece = { [weak self] piece in self?.answerPiece(piece) }
+        chat.onAssistantTakenBack = { [weak self] count in
+            guard let self, self.voiceTurn else { return }
+            self.chunker.drop(count)
+        }
         chat.onAssistantDone = { [weak self] in self?.answerFinished() }
-        chat.onTurnCancelled = { [weak self] in self?.turnCancelled() }
         chat.onTurnStart = { [weak self] in self?.turnStarted() }
         // The calendar editor, Messages or a Send card was up when the answer ended: listening waited for it to close.
         chat.agentRunner.onAllClosed = { [weak self] in self?.listenAgainIfHandsFree() }
         // All talk: a card's question and what came of it are said aloud, and "send" or "store the event" answers it.
+        // The call needs the microphone, and the sound must go back to other apps.
+        chat.agentRunner.onCallStart = { [weak self] in
+            guard let self else { return }
+            self.handsFree = false
+            self.finishListening(send: false, why: "a phone call")
+            if self.mode == .speaking || self.synthesizer.isSpeaking { self.stopSpeaking() }
+            self.bargedIn = true   // the rest of an answer still being written stays silent
+            self.deactivateSessionIfIdle()
+        }
+        chat.onQuietTurn = { [weak self] in
+            guard let self else { return }
+            self.handsFree = false
+            self.finishListening(send: false, why: "words for a phone call")
+            self.bargedIn = true
+        }
+        chat.agentRunner.onSystemQuestion = { [weak self] on in self?.systemQuestion = on }
         chat.agentRunner.onAsk = { [weak self] question in self?.sayAside(question) }
+        #if VOICE_REMOTE
+        VoiceRemote.shared.onChatCommand = { [weak chat] text in _ = chat?.send(text, byUser: true) }
+        VoiceRemote.shared.onTalk = { [weak self, weak chat] text in
+            guard let self, let chat, chat.phase == .ready || chat.phase == .idle || chat.phase == .loading else { return }
+            VoiceRemote.shared.stop("a question for the chat")
+            guard chat.phase == .ready else {
+                // The model was let go behind another app and loads again: the question stands in the message box and
+                // is sent when the model is there.
+                self.askWhenReady = text
+                self.transcript = text
+                return
+            }
+            self.askSpoken(text)
+        }
+        #endif
         chat.onToolNote = { [weak self] note in self?.sayAside(note) }
         chat.onVoiceSetting = { [weak self] name, value in
             self?.applySetting(name, value) ?? .refused("voice is not ready")
@@ -319,18 +365,54 @@ final class VoiceChat: NSObject, ObservableObject {
             return self.caramel.loading || !self.answerDone || !self.pending.isEmpty || self.synthesizer.isSpeaking
         }
         // After the chat model, which fits its own cache to the memory that is free when it loads.
+        // Room listening stopped while a language was downloading: it goes on when the language is there.
+        languageWatch = ListeningLanguage.shared.$state.removeDuplicates().dropFirst().sink { [weak self] state in
+            if state == .ready { self?.roomListenStopped = false }
+        }
         phaseWatch = chat.$phase.sink { [weak self] phase in
             if phase == .ready {
-                DispatchQueue.main.async { self?.caramel.load() }
+                DispatchQueue.main.async {
+                    self?.caramel.load()
+                    #if VOICE_REMOTE
+                    if let self, self.chat?.phase == .ready, let text = self.askWhenReady {
+                        self.askWhenReady = nil
+                        self.transcript = ""
+                        self.askSpoken(text)
+                    }
+                    #endif
+                    self?.listenNow()
+                }
             } else if phase != .generating {
                 DispatchQueue.main.async {
                     guard let self else { return }
                     self.handsFree = false
-                    if self.mode == .speaking { self.stopSpeaking() }
+                    self.listensNext = false
+                    // An answer that will not be finished. A finished one, a room's message or Group mode is said to its end.
+                    if self.mode == .speaking, !self.answerDone { self.stopSpeaking() }
                 }
             }
         }
     }
+
+    #if VOICE_REMOTE
+    /// A Caramel load that was wanted or stopped behind another app. When the chat model loads first, its .ready brings
+    /// the voice.
+    @objc private func loadWaitingCaramel() {
+        DispatchQueue.main.async {   // after everyone has heard that the app is in front
+            guard self.caramel.turn.mayStartAgain(inFront: !self.caramel.front.behind, modelReady: self.chat?.phase == .ready) else { return }
+            self.caramel.load()
+        }
+    }
+
+    /// A question heard by the voice remote while the model was loading again.
+    private var askWhenReady: String?
+
+    private func askSpoken(_ text: String) {
+        sentByVoice = true
+        _ = chat?.send(text, byUser: true)
+        sentByVoice = false
+    }
+    #endif
 
     /// A new answer is about to stream: drop what is left of the previous one and start clean.
     private func turnStarted() {
@@ -338,7 +420,7 @@ final class VoiceChat: NSObject, ObservableObject {
         if synthesizer.isSpeaking || !pending.isEmpty { stopSpeaking() }
         turnID += 1
         chunker.reset()
-        bargedIn = false
+        bargedIn = CallTalk.shared.onCall   // on the phone: an answer waits in the call bar instead
         answerDone = false
         queuedCount = 0
         startedCount = 0
@@ -365,13 +447,29 @@ final class VoiceChat: NSObject, ObservableObject {
             return
         }
         #endif
+        #if VOICE_REMOTE
+        if mode == .idle, VoiceRemote.shared.on { VoiceRemote.shared.stop("the microphone button"); return }
+        #endif
         switch mode {
         case .speaking: EventLog.add("voice: speech stopped by tap"); stopSpeaking(); listenAgainIfHandsFree()
         case .listening: finishListening(send: true, why: "tap")
         case .idle:
+            if chat?.phase == .generating, chat?.servingLocalAPI == true { listensNext.toggle(); return }
             Task { await startListening() }
         }
     }
+
+    /// The other device has its answer: the microphone opens, if it was tapped meanwhile.
+    private func listenNow() {
+        guard listensNext else { return }
+        Task {
+            listensNext = false   // here: `starting` follows at once, so no waiting request comes in between
+            await startListening()
+        }
+    }
+
+    /// The user types instead.
+    func dropListensNext() { listensNext = false }
 
     // MARK: Listening
 
@@ -380,14 +478,35 @@ final class VoiceChat: NSObject, ObservableObject {
         starting = true
         defer {
             starting = false
-            if mode != .listening { handsFree = false }
+            // Not while an answer is still to come or a card's question is said: listening follows those.
+            if mode == .idle, answerDone { handsFree = false }
         }
         guard !faceToFaceHolds, mode == .idle, chat?.phase == .ready else { return }
+        #if VOICE_REMOTE
+        VoiceRemote.shared.stop("the chat listens")   // one microphone user at a time
+        #endif
 
-        guard let recognizer = SpeechCapture.onDeviceRecognizer() else {
+        let dictated = ListeningLanguage.shared.dictation
+        if let dictated, !(await ListeningLanguage.shared.installed(dictated)) {
+            let name = ListeningLanguage.shared.name
+            if case .downloading(let done) = ListeningLanguage.shared.state {
+                listenFailed("\(name) is still being downloaded from Apple (\(Int(done * 100)) %). Tap the microphone again in a moment.")
+            } else if case .failed = ListeningLanguage.shared.state {
+                ListeningLanguage.shared.fetch()
+                listenFailed("The download of \(name) did not finish. Check the internet connection. The app is trying again; tap the microphone in a moment.")
+            } else {
+                ListeningLanguage.shared.fetch()
+                listenFailed("\(name) has to be downloaded from Apple once. It has started; tap the microphone again in a moment.")
+            }
+            return
+        }
+        let recognizer = dictated == nil ? SpeechCapture.onDeviceRecognizer() : nil
+        guard let locale = dictated ?? recognizer?.locale else {
+            await ListeningLanguage.shared.load()
             let language = Locale.current.localizedString(forIdentifier: Locale.current.identifier) ?? Locale.current.identifier
             listenFailed("Voice input is unavailable: on-device speech recognition is not installed for \(language). "
-                 + "TensorFold never sends audio to a server. Add the language under Settings > General > Keyboard > Dictation.")
+                 + "TensorFold never sends audio to a server. Add the language under Settings > General > Keyboard > Dictation"
+                 + (ListeningLanguage.shared.choices.isEmpty ? "." : ", or choose the language you speak in this app's Settings, Voice, I speak."))
             return
         }
         if let problem = await SpeechCapture.requestPermissions() {
@@ -395,7 +514,7 @@ final class VoiceChat: NSObject, ObservableObject {
             return
         }
         guard mode == .idle, chat?.phase == .ready else { return }
-        guard recognizer.isAvailable else {
+        if let recognizer, !recognizer.isAvailable {
             listenFailed("Voice input is unavailable right now: the on-device speech recognizer is busy or disabled.")
             return
         }
@@ -404,26 +523,45 @@ final class VoiceChat: NSObject, ObservableObject {
         let id = listenID
         do {
             try activateSession()
-            try capture.start(
-                recognizer: recognizer,
-                onUpdate: { [weak self] text, isFinal in
-                    Task { @MainActor in self?.heard(text, isFinal: isFinal, id: id) }
-                },
-                onEnd: { [weak self] error in
-                    Task { @MainActor in self?.recognitionEnded(error, id: id) }
+            let onUpdate: @Sendable (String, Bool) -> Void = { [weak self] text, isFinal in
+                Task { @MainActor in self?.heard(text, isFinal: isFinal, id: id) }
+            }
+            let onEnd: @Sendable (Error?) -> Void = { [weak self] error in
+                Task { @MainActor in self?.recognitionEnded(error, id: id) }
+            }
+            if let recognizer {
+                try capture.start(recognizer: recognizer, onUpdate: onUpdate, onEnd: onEnd)
+            } else {
+                // Opening it takes a moment. A stop, a phone call, a typed question or a changed room switch meanwhile
+                // must not be followed by an open microphone.
+                let forRoom = roomListen
+                opening = true
+                defer { opening = false }
+                try await dictation.start(locale: locale, onUpdate: onUpdate, onEnd: onEnd)
+                var wanted = id == listenID && mode == .idle && chat?.phase == .ready && !faceToFaceHolds
+                    && roomListen == forRoom && !(forRoom && Date() < micMutedUntil)
+                #if VOICE_REMOTE
+                if VoiceRemote.shared.on { wanted = false }
+                #endif
+                guard wanted else {
+                    dictation.stop()
+                    deactivateSessionIfIdle()
+                    return
                 }
-            )
+            }
         } catch {
             capture.stop()
+            dictation.stop()
             deactivateSessionIfIdle()
+            guard id == listenID else { return }   // stopped while it was opening: no failure
             listenFailed("Voice input failed to start: \(error.localizedDescription)")
             EventLog.add("voice: listening failed to start: \(error.localizedDescription)")
             return
         }
         listeningForRoom = roomListen
-        EventLog.add("voice: listening\(auto ? " (auto)" : "")\(listeningForRoom ? " for the room" : ""), recognizer \(recognizer.locale.identifier)")
-        voice = SpokenLanguage.best(for: SpokenLanguage.base(recognizer.locale.identifier(.bcp47)))
-        noteFallback(recognizer.locale)
+        EventLog.add("voice: listening\(auto ? " (auto)" : "")\(listeningForRoom ? " for the room" : ""), \(recognizer == nil ? "dictation" : "recognizer") \(locale.identifier)")
+        voice = SpokenLanguage.best(for: SpokenLanguage.base(locale.identifier(.bcp47)))
+        if ListeningLanguage.shared.chosen == nil { noteFallback(locale) }
         transcript = ""
         roomHeardText = ""
         mode = .listening
@@ -474,12 +612,16 @@ final class VoiceChat: NSObject, ObservableObject {
 
     /// Releases the microphone and the audio session, then (optionally) sends the transcript.
     private func finishListening(send: Bool, why: String) {
-        guard mode == .listening else { return }
+        guard mode == .listening else {
+            if opening { listenID += 1 }
+            return
+        }
         EventLog.add("voice: listening ended (\(why)), send \(send), heard \(heardSoFar.count) chars, chat ready \(chat?.phase == .ready)")
         listenID += 1
         silenceTimer?.cancel()
         silenceTimer = nil
         capture.stop()
+        dictation.stop()
         mode = .idle
         // Kept when the answer is about to be spoken: closing and opening it again costs time.
         if !(send && caramelChosen && speakAnswers && !listeningForRoom && !heardSoFar.isEmpty) { deactivateSessionIfIdle() }
@@ -497,6 +639,20 @@ final class VoiceChat: NSObject, ObservableObject {
         if let chat, chat.agentRunner.pendingConfirm != nil, handsFree {
             if send, !prompt.isEmpty {
                 cardWaits = 0
+                let calls = chat.agentRunner.pendingConfirm?.callChoices ?? []
+                if !calls.isEmpty {
+                    // "Who should I call?": a name, "the second one", "mobile"; for one person a clear yes.
+                    let answer = VoiceConfirm.reading(prompt, button: "Call")
+                    if answer != .no, let e = CallCore.answered(calls, prompt, yes: answer == .yes) {
+                        EventLog.add("voice: call card answered by voice")
+                        chat.agentRunner.callCurrent(e)
+                        return
+                    }
+                    if answer == .yes || answer == .other && prompt.split(separator: " ").count <= 2 && CallCore.asked(prompt) == nil {
+                        sayAside(calls.count == 1 ? "Say yes, or cancel." : "Say the name, first or second, or cancel.")
+                        return
+                    }
+                }
                 switch VoiceConfirm.reading(prompt, button: chat.agentRunner.pendingConfirm?.confirmLabel) {
                 case .yes:
                     EventLog.add("voice: card confirmed by voice")
@@ -508,7 +664,7 @@ final class VoiceChat: NSObject, ObservableObject {
                     chat.agentRunner.cancelCurrent()
                     listenSoonUnlessSpeaking()
                     return
-                case .other where prompt.split(separator: " ").count <= 2:
+                case .other where prompt.split(separator: " ").count <= 2 && calls.isEmpty:
                     // One or two words the app does not know are not a new request: the card stays and asks again.
                     EventLog.add("voice: card kept, the answer was not understood (\(VoiceConfirm.shape(prompt)))")
                     sayAside("Say yes, or cancel.")
@@ -529,8 +685,19 @@ final class VoiceChat: NSObject, ObservableObject {
         }
         // Nothing sent (silence, an empty tap, an interruption): the hands-free conversation ends here.
         guard send, !prompt.isEmpty, let chat, chat.phase == .ready else { handsFree = false; return }
+        #if VOICE_REMOTE
+        // A command for the board or an app to open: Voice Remote takes the microphone over while this app is still in
+        // front, since iOS lets no app open it from the background.
+        if PendantHIDBridge.isAvailable, ChatScroll.command(prompt) == nil, let order = PendantHIDCore.remoteOrder(for: prompt)
+               ?? RemoteTapper.order(for: prompt, inFront: true, atChat: true), order != .stop,
+           !order.isForTheChat {
+            handsFree = false
+            Task { await VoiceRemote.shared.takeOver(order) }
+            return
+        }
+        #endif
         sentByVoice = true
-        let accepted = chat.send(prompt)   // turnStarted() runs inside when the turn really starts
+        let accepted = chat.send(prompt, byUser: true)   // turnStarted() runs inside when the turn really starts
         sentByVoice = false
         if !accepted { handsFree = false }
     }
@@ -547,7 +714,8 @@ final class VoiceChat: NSObject, ObservableObject {
     /// Said outside an answer in a hands-free conversation: a card's question, or what a tool did after a yes or no.
     /// The microphone is closed while it is said and opens again afterwards.
     private func sayAside(_ text: String) {
-        guard handsFree, speakAnswers, !asideMuted, !listeningForRoom else { return }
+        guard handsFree, !asideMuted, !listeningForRoom else { return }
+        guard speakAnswers else { listenAgainIfHandsFree(); return }   // nothing is said, but the answer is still heard
         let words = VoiceConfirm.spoken(text)
         guard !words.isEmpty else { return }
         if mode == .listening {
@@ -575,7 +743,8 @@ final class VoiceChat: NSObject, ObservableObject {
             try? await Task.sleep(for: .milliseconds(350))
             guard let self else { return }
             self.resumeScheduled = false
-            guard self.handsFree, turn == self.turnID, self.answerDone, self.pending.isEmpty, self.mode == .idle,
+            guard turn == self.turnID else { self.listenAgainIfHandsFree(); return }   // a newer turn is over already
+            guard self.handsFree, self.answerDone, self.pending.isEmpty, self.mode == .idle,
                   !self.synthesizer.isSpeaking, self.chat?.agentRunner.showingSheet != true else { return }
             await self.startListening(auto: true)
         }
@@ -608,13 +777,6 @@ final class VoiceChat: NSObject, ObservableObject {
         voiceTurn = false
         answerDone = true
         finishSpeakingIfDrained()
-    }
-
-    private func turnCancelled() {
-        handsFree = false
-        voiceTurn = false
-        answerDone = true
-        if mode == .speaking || !pending.isEmpty || synthesizer.isSpeaking { stopSpeaking() }
     }
 
     private func speak(_ sentence: String) {
@@ -927,8 +1089,14 @@ final class VoiceChat: NSObject, ObservableObject {
     private func deactivateSessionIfIdle() {
         guard !faceToFaceHolds, mode == .idle, pending.isEmpty, !synthesizer.isSpeaking else { return }
         caramel.rest()
+        #if VOICE_REMOTE
+        if VoiceRemote.shared.on { return }   // closing the session would end its microphone, also behind other apps
+        #endif
         try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
     }
+
+    /// iOS asks for the contacts on top of the app: that must not end a spoken conversation.
+    private var systemQuestion = false
 
     @objc private nonisolated func interrupted(_ notification: Notification) {
         if notification.name == AVAudioSession.interruptionNotification,
@@ -939,8 +1107,11 @@ final class VoiceChat: NSObject, ObservableObject {
         let name = notification.name.rawValue
         Task { @MainActor in
             if self.mode != .idle { EventLog.add("voice: interrupted (\(name)) while \(self.mode)") }
+            self.listensNext = false
+            let keep = self.systemQuestion && self.handsFree
             self.handsFree = false
             self.finishListening(send: false, why: "interrupted")
+            self.handsFree = keep
             if self.mode == .speaking { self.stopSpeaking() }
         }
     }
@@ -955,8 +1126,12 @@ final class VoiceChat: NSObject, ObservableObject {
         notedFallback = usedCode
         let usedName = own.localizedString(forLanguageCode: usedCode) ?? usedCode
         let ownName = own.localizedString(forLanguageCode: ownCode) ?? ownCode
-        note("Voice input is listening in \(usedName): on-device speech recognition is not installed for \(ownName). "
-             + "Add the language under Settings > General > Keyboard > Dictation.")
+        Task {
+            await ListeningLanguage.shared.load()
+            note("Voice input is listening in \(usedName): on-device speech recognition is not installed for \(ownName). "
+                 + (ListeningLanguage.shared.offers(ownCode) ? "To speak \(ownName), choose it in Settings, Voice, I speak."
+                    : "Add the language under Settings > General > Keyboard > Dictation."))
+        }
     }
 
     private func note(_ text: String) {
@@ -994,11 +1169,17 @@ extension VoiceChat: AVSpeechSynthesizerDelegate {
 /// Mic button sized and coloured to sit next to the send button in the composer bar.
 struct VoiceMicButton: View {
     @ObservedObject var voice: VoiceChat
+    #if VOICE_REMOTE
+    @ObservedObject private var remote = VoiceRemote.shared
+    private var remoteOn: Bool { remote.on }
+    #else
+    private let remoteOn = false
+    #endif
     /// Whether a new voice prompt can be started (the chat is ready for input).
     let canListen: Bool
 
     var body: some View {
-        let faceToFace = voice.mode == .idle && voice.faceToFaceListening
+        let faceToFace = voice.mode == .idle && (voice.faceToFaceListening || remoteOn)
         let active = voice.mode != .idle || faceToFace
         let muted = self.muted
         Button { voice.micTapped() } label: {
@@ -1031,7 +1212,7 @@ struct VoiceMicButton: View {
 
     private var icon: String {
         switch voice.mode {
-        case .idle: return voice.faceToFaceListening ? "waveform" : muted ? "mic.slash.fill" : "mic.fill"
+        case .idle: return voice.listensNext ? "hourglass" : voice.faceToFaceListening || remoteOn ? "waveform" : muted ? "mic.slash.fill" : "mic.fill"
         case .listening: return "waveform"
         case .speaking: return "speaker.slash.fill"
         }
@@ -1039,7 +1220,7 @@ struct VoiceMicButton: View {
 
     private var label: String {
         switch voice.mode {
-        case .idle: return voice.faceToFaceListening ? "Stop listening" : muted ? "Listen again" : "Talk"
+        case .idle: return voice.listensNext ? "Listens next, tap to cancel" : voice.faceToFaceListening || remoteOn ? "Stop listening" : muted ? "Listen again" : "Talk"
         case .listening: return "Stop listening and send"
         case .speaking: return "Stop speaking"
         }

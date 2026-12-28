@@ -6,15 +6,19 @@ public struct WhatsNewNotes: Decodable, Equatable, Sendable {
     public struct Item: Decodable, Equatable, Sendable {
         public let title: String
         public let text: String
+        /// Only some builds have it: "remote", "rooms". nil: every build.
+        public let needs: String?
     }
 
     public let version: String
     public let title: String
     public let items: [Item]
 
-    public static func decode(_ data: Data) -> WhatsNewNotes? {
-        guard let notes = try? JSONDecoder().decode(WhatsNewNotes.self, from: data), !notes.items.isEmpty else { return nil }
-        return notes
+    /// `has`: what this build has besides the parts every build has. A note about anything else is left out.
+    public static func decode(_ data: Data, has: Set<String> = []) -> WhatsNewNotes? {
+        guard let notes = try? JSONDecoder().decode(WhatsNewNotes.self, from: data) else { return nil }
+        let items = notes.items.filter { $0.needs.map(has.contains) ?? true }
+        return items.isEmpty ? nil : WhatsNewNotes(version: notes.version, title: notes.title, items: items)
     }
 }
 

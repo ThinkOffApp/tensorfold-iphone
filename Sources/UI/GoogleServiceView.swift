@@ -55,9 +55,9 @@ struct GoogleServiceView: View {
                     Text(intro)
                 }
 
-                if premium.bridgesOpen, let line = premium.bridgeLine { Section { Text(line) } }
+                if GmailKeychain.builtInClientId, premium.bridgesOpen, let line = premium.bridgeLine { Section { Text(line) } }
 
-                if !premium.bridgesOpen {
+                if !premium.open(builtIn: GmailKeychain.builtInClientId) {
                     Section {
                         Text(on ? "\(service.title) is part of Premium. It stays connected and works again once Premium is active."
                              : "\(service.title) is part of Premium.")
@@ -97,7 +97,7 @@ struct GoogleServiceView: View {
                                 .textInputAutocapitalization(.never)
                                 .autocorrectionDisabled()
                         }
-                        let blocked = working || !premium.bridgesOpen || clientId.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                        let blocked = working || !premium.open(builtIn: GmailKeychain.builtInClientId) || clientId.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
                         if missing.count > 1 {
                             Button {
                                 connect(missing)

@@ -1,4 +1,4 @@
-// Adapted from Ghostlight (MIT, Nyllon LLC): FoldedStageGeometry, PanelProjection, OneEuroFilter and the eye transforms of ARKitFaceEyeProvider. Licence: Resources/Acknowledgements/Ghostlight-LICENSE.txt.
+// Adapted from Ghostlight (MIT, Nyllon LLC): FoldedStageGeometry, PanelProjection and the eye transform of ARKitFaceEyeProvider. Licence: Resources/Acknowledgements/Ghostlight-LICENSE.txt.
 import Foundation
 import simd
 
@@ -32,24 +32,24 @@ public struct FoldStage: Equatable, Sendable {
     public static let totalHeightMeters: Float = 0.15772
     /// Where the eye is taken to be when the camera does not see it: about 45 cm in front, 23 cm up.
     public static let defaultEye = SIMD3<Float>(0, 0.23, 0.42)
-    /// The inner camera's pitch against the wall panel, Ghostlight's calibrated default.
-    public static let cameraPitchDegrees: Float = 22.9
+    /// Looking down at the fold from about a third of the way up, at reading distance.
+    static let restElevation: Float = 0.56, restDistance: Float = 0.47
 
     /// Interior hinge angle: 0 closed, 90 an L, about 120 a laptop, 180 flat.
     public var hingeDegrees: Float
     /// The fold line's place from the top of the view, 0 to 1 (the division region's middle).
     public var splitFraction: Float
-    /// Middle of the camera's occlusion region in the view, 0 to 1 from the top left, when known.
-    public var cameraPatch: SIMD2<Float>?
 
-    public init(hingeDegrees: Float = 119, splitFraction: Float = 0.5, cameraPatch: SIMD2<Float>? = nil) {
+    public init(hingeDegrees: Float = 119, splitFraction: Float = 0.5) {
         self.hingeDegrees = hingeDegrees
         self.splitFraction = min(max(splitFraction, 0.25), 0.75)
-        self.cameraPatch = cameraPatch
     }
 
     /// True for the angles drawn as a fold stage; flatter or more closed is drawn as an ordinary 3D view.
-    public static func isStageAngle(_ degrees: Float) -> Bool { degrees >= 75 && degrees <= 170 }
+    /// `was`: it is one already, and stays one a little past the limits, so a hinge resting there does not flicker.
+    public static func isStageAngle(_ degrees: Float, was: Bool = false) -> Bool {
+        was ? degrees >= 71 && degrees <= 174 : degrees >= 75 && degrees <= 170
+    }
 
     /// The angle drawn: a steep fold is held at 75 degrees so the wall never leans into the scene.
     public var renderDegrees: Float { hingeDegrees < 15 ? 119 : min(max(hingeDegrees, 75), 180) }
@@ -79,29 +79,24 @@ public struct FoldStage: Equatable, Sendable {
     /// Where the scene's origin (its floor centre) stands: on the floor panel, a little in front of the hinge.
     public var sceneOrigin: SIMD3<Float> { SIMD3(0, 0, floorDepthMeters * 0.42) }
 
-    /// From the camera's panel-aligned space (+X screen right, +Y up the wall, +Z out of the wall toward the viewer)
-    /// to stage metres. The lens sits on the wall panel, at the camera's occlusion patch or near the top middle.
-    public var cameraToStage: simd_float4x4 {
-        let panel = wallPanel
-        let u: Float, v: Float
-        if let patch = cameraPatch {
-            u = min(max(patch.x, 0), 1)
-            v = min(max(1 - patch.y / max(splitFraction, 1e-4), 0), 1)
-        } else {
-            u = 0.5
-            v = 0.92
-        }
-        let lens = panel.pa + panel.right * (u * panel.widthMeters) + panel.up * (v * panel.heightMeters)
-        let p = Self.cameraPitchDegrees * .pi / 180
-        let pitch = simd_float3x3(columns: (SIMD3(1, 0, 0), SIMD3(0, cos(p), sin(p)), SIMD3(0, -sin(p), cos(p))))
-        let r = simd_float3x3(columns: (panel.right, panel.up, panel.normal)) * pitch
-        return simd_float4x4(columns: (SIMD4(r.columns.0, 0), SIMD4(r.columns.1, 0), SIMD4(r.columns.2, 0), SIMD4(lens, 1)))
+    /// The viewer's eye when they sit as the camera first saw them (`lean` zero), and moved round the scene as they lean:
+    /// sideways about the upright, up and down about the hinge's direction. Only the change counts, so it does not
+    /// matter which half the lens is in or how it is tilted.
+    public func eye(lean: SIMD2<Float>) -> SIMD3<Float> {
+        let up = min(max(Self.restElevation + lean.y, 0.2), 1.35)
+        return clampedEye(sceneOrigin + SIMD3(sin(lean.x) * cos(up), sin(up), cos(lean.x) * cos(up)) * Self.restDistance)
     }
 
-    /// An eye found by the camera, in its panel-aligned space, as a stage point.
-    public func stagePoint(cameraPoint: SIMD3<Float>) -> SIMD3<Float> {
-        let s = cameraToStage * SIMD4(cameraPoint, 1)
-        return SIMD3(s.x, s.y, s.z)
+    /// A place in the view (0 to 1 from the left and from the top) that lies on the wall, in stage metres.
+    public func onWall(x: Float, y: Float) -> SIMD3<Float> {
+        let up = (splitFraction - min(max(y, 0), splitFraction)) * Self.totalHeightMeters
+        return SIMD3((min(max(x, 0), 1) - 0.5) * Self.widthMeters, 0, 0) + wallUp * up
+    }
+
+    /// How far an eye is from where one is taken to sit: to the right and up, seen from the scene, in radians.
+    public func lean(of eye: SIMD3<Float>) -> SIMD2<Float> {
+        let v = eye - sceneOrigin
+        return SIMD2(atan2(v.x, hypot(v.y, v.z)), atan2(v.y, max(v.z, 1e-3)) - Self.restElevation)
     }
 
     /// A raw ARKit camera-space point (`inverse(camera.transform) * face.transform * local`) in the wall's
@@ -118,13 +113,13 @@ public struct FoldStage: Equatable, Sendable {
         return SIMD3(simd_dot(raw, right), simd_dot(raw, up), simd_dot(raw, fwd))
     }
 
-    /// Keeps the eye in front of both panels, above the floor and within 1.2 m of the scene.
-    public func clampedEye(_ eye: SIMD3<Float>) -> SIMD3<Float> {
+    /// Keeps the eye in front of both panels, above the floor and within 2.5 m of the scene. `slack`: metres it may be beyond that.
+    public func clampedEye(_ eye: SIMD3<Float>, slack: Float = 0) -> SIMD3<Float> {
         var p = eye.x.isFinite && eye.y.isFinite && eye.z.isFinite ? eye : Self.defaultEye
-        let pivot = sceneOrigin, maxDist: Float = 1.2, floorMin: Float = 0.09, wallMin: Float = 0.14
+        let pivot = sceneOrigin, maxDist = 2.5 + slack, floorMin = 0.09 - slack, wallMin = 0.14 - slack
         let d = simd_length(p - pivot)
         if d > maxDist { p = pivot + (p - pivot) * (maxDist / d) }
-        let lateral = min(maxDist * 0.85, max(0.35, hypot(max(p.z - pivot.z, 0.15), max(p.y, floorMin)) * 1.75))
+        let lateral = min(maxDist * 0.85, max(0.35, hypot(max(p.z - pivot.z, 0.15), max(p.y, floorMin)) * 1.75)) + slack
         p.x = min(max(p.x, -lateral), lateral)
         p.y = max(p.y, floorMin)
         let wallDistance = simd_dot(wallNormal, p)
@@ -152,183 +147,6 @@ public enum PanelProjection {
             SIMD4(2 * n / rl, 0, 0, 0), SIMD4(0, 2 * n / tb, 0, 0),
             SIMD4((r + l) / rl, (t + b) / tb, -f / (f - n), -1), SIMD4(0, 0, -(f * n) / (f - n), 0)))
         return (view, projection)
-    }
-
-    /// An ordinary perspective projection (Metal clip space), for the flat view.
-    public static func perspective(fovY: Float, aspect: Float, near: Float, far: Float) -> simd_float4x4 {
-        let y = 1 / tan(fovY / 2), x = y / max(aspect, 1e-4)
-        return simd_float4x4(columns: (SIMD4(x, 0, 0, 0), SIMD4(0, y, 0, 0),
-                                       SIMD4(0, 0, far / (near - far), -1), SIMD4(0, 0, far * near / (near - far), 0)))
-    }
-
-    public static func lookAt(eye: SIMD3<Float>, target: SIMD3<Float>, up: SIMD3<Float> = SIMD3(0, 1, 0)) -> simd_float4x4 {
-        let z = PanelQuad.unit(eye - target, or: SIMD3(0, 0, 1))
-        let x = PanelQuad.unit(simd_cross(up, z), or: SIMD3(1, 0, 0))
-        let y = simd_cross(z, x)
-        return simd_float4x4(columns: (SIMD4(x.x, y.x, z.x, 0), SIMD4(x.y, y.y, z.y, 0), SIMD4(x.z, y.z, z.z, 0),
-                                       SIMD4(-simd_dot(x, eye), -simd_dot(y, eye), -simd_dot(z, eye), 1)))
-    }
-}
-
-/// Casiez's One Euro filter for one value: smooth when still, quick when moving.
-public struct OneEuroFilter: Sendable {
-    public var minCutoff: Float, beta: Float, dCutoff: Float
-    public private(set) var value: Float = 0
-    private var derivative: Float = 0
-    private var last: Double?
-
-    public init(minCutoff: Float = 1.2, beta: Float = 0.02, dCutoff: Float = 1) {
-        self.minCutoff = minCutoff
-        self.beta = beta
-        self.dCutoff = dCutoff
-    }
-
-    public mutating func reset() { last = nil }
-
-    public mutating func filter(_ x: Float, at time: Double) -> Float {
-        guard x.isFinite else { return value }
-        guard let last else { self.last = time; value = x; derivative = 0; return x }
-        let dt = max(Float(time - last), 1e-3)
-        self.last = time
-        derivative = Self.mix(Self.alpha(dt, dCutoff), (x - value) / dt, derivative)
-        value = Self.mix(Self.alpha(dt, max(minCutoff + beta * abs(derivative), 1e-4)), x, value)
-        return value
-    }
-
-    static func alpha(_ dt: Float, _ cutoff: Float) -> Float { 1 / (1 + 1 / (2 * .pi * max(cutoff, 1e-4)) / dt) }
-    static func mix(_ a: Float, _ x: Float, _ previous: Float) -> Float { a * x + (1 - a) * previous }
-}
-
-/// Three One Euro filters for an eye position, in millimetres as Ghostlight tunes them (steadier in depth).
-public struct OneEuroFilter3: Sendable {
-    var x = OneEuroFilter(minCutoff: 0.65, beta: 0.006), y = OneEuroFilter(minCutoff: 0.65, beta: 0.006)
-    var z = OneEuroFilter(minCutoff: 0.40, beta: 0.003)
-    public init() {}
-    public mutating func reset() { x.reset(); y.reset(); z.reset() }
-    public mutating func filter(_ meters: SIMD3<Float>, at time: Double) -> SIMD3<Float> {
-        let mm = meters * 1000
-        return SIMD3(x.filter(mm.x, at: time), y.filter(mm.y, at: time), z.filter(mm.z, at: time)) * 0.001
-    }
-}
-
-/// Ghostlight's default seated viewpoint (CalibrationSettings.autoCenterSeated = true, PosePredictor): the camera's
-/// first calm half second of the face is taken as "sitting straight in front", and from then on only head movement
-/// away from that anchor, turned into stage axes by the camera's rotation, moves the eye from a fixed resting eye.
-/// Movement across and up is scaled by the parallax gain (0.8). Then One Euro smoothing, Ghostlight's tanh cushion,
-/// the clamp in front of both panels, and a critically damped spring. When the face is lost the eye holds for 0.35 s,
-/// then eases back to rest over 0.9 s.
-public struct SeatedEye: Sendable {
-    public static let neutralEye = SIMD3<Float>(0, 0.168, 0.44)
-    public static let parallaxGain: Float = 0.8
-    static let lockSeconds = 0.45, lockFrames = 15, calmMeters: Float = 0.045
-    static let holdSeconds = 0.35, easeSeconds = 0.9, springOmega: Float = 20
-
-    private var anchor: SIMD3<Float>?
-    private var anchorCount = 0
-    private var anchorStart = 0.0
-    private var locked = false
-    private var filter = OneEuroFilter3()
-    private var lastTracked: (eye: SIMD3<Float>, time: Double)?
-    private var spring: (position: SIMD3<Float>, velocity: SIMD3<Float>, time: Double)?
-
-    public init() {}
-
-    /// Still taking the centre: a face has been seen and its calm half second is not over.
-    public var centring: Bool { anchor != nil && !locked }
-    /// Waiting for a face to centre on.
-    public var uncentred: Bool { anchor == nil }
-
-    /// The next calm moment becomes the new centre (Reset view).
-    public mutating func recenter() { anchor = nil; anchorCount = 0; locked = false }
-
-    public mutating func reset() {
-        recenter()
-        filter.reset()
-        lastTracked = nil
-        spring = nil
-    }
-
-    /// Ghostlight's seatedRestingEye: the neutral eye about the scene's pivot, turned by the pitch's difference from 24°.
-    public static func restingEye(_ stage: FoldStage) -> SIMD3<Float> {
-        let pivot = stage.sceneOrigin, rel = neutralEye - pivot
-        let d = min(max(FoldStage.cameraPitchDegrees - 24, -20), 22) * .pi / 180
-        return SIMD3(pivot.x + rel.x, pivot.y + cos(d) * rel.y - sin(d) * rel.z, pivot.z + sin(d) * rel.y + cos(d) * rel.z)
-    }
-
-    /// Ghostlight's applyErgonomicViewpointCushion: soft limits so a big lean never slams into a clamp.
-    public static func cushion(_ eye: SIMD3<Float>, resting: SIMD3<Float>) -> SIMD3<Float> {
-        func soft(_ v: Float, _ ref: Float, _ lo: Float, _ hi: Float) -> Float {
-            let d = v - ref, span = d >= 0 ? max(hi - ref, 0.01) : max(ref - lo, 0.01)
-            return ref + span * tanh(d / span)
-        }
-        let x = resting.x + 0.175 * tanh((eye.x - resting.x) / 0.175)
-        let refY = min(max(resting.y, 0.135), 0.37), refZ = min(max(resting.z, 0.30), 0.63)
-        return SIMD3(x, soft(eye.y, refY, 0.125, 0.38), soft(eye.z, refZ, 0.28, 0.65))
-    }
-
-    private mutating func resolveAnchor(_ cam: SIMD3<Float>, time: Double) -> SIMD3<Float> {
-        guard let a = anchor else { anchor = cam; anchorCount = 1; anchorStart = time; return cam }
-        if locked { return a }
-        if anchorCount >= Self.lockFrames || time - anchorStart >= Self.lockSeconds || simd_distance(cam, a) > Self.calmMeters {
-            locked = true
-            return a
-        }
-        anchorCount += 1
-        anchor = a + (cam - a) / Float(anchorCount)
-        return anchor!
-    }
-
-    /// The eye for this frame, from a camera point (the wall's panel-aligned camera space) or none.
-    public mutating func update(cameraPoint: SIMD3<Float>?, stage: FoldStage, time: Double) -> SIMD3<Float> {
-        let resting = Self.restingEye(stage)
-        let target: SIMD3<Float>
-        if let cam = cameraPoint, cam.x.isFinite, cam.y.isFinite, cam.z.isFinite {
-            if let last = lastTracked, time - last.time > 0.4 { filter.reset() }   // reacquired: no glide from old data
-            let a = resolveAnchor(cam, time: time)
-            let m = stage.cameraToStage
-            let r = simd_float3x3(SIMD3(m.columns.0.x, m.columns.0.y, m.columns.0.z),
-                                  SIMD3(m.columns.1.x, m.columns.1.y, m.columns.1.z),
-                                  SIMD3(m.columns.2.x, m.columns.2.y, m.columns.2.z))
-            let d = r * (cam - a)
-            let p = filter.filter(resting + SIMD3(d.x * Self.parallaxGain, d.y * Self.parallaxGain, d.z), at: time)
-            lastTracked = (p, time)
-            target = Self.cushion(p, resting: resting)
-        } else if let last = lastTracked {
-            let held = Self.cushion(last.eye, resting: resting)
-            let u = Float(min(max((time - last.time - Self.holdSeconds) / Self.easeSeconds, 0), 1))
-            target = simd_mix(held, Self.cushion(resting, resting: resting), SIMD3(repeating: u * u * (3 - 2 * u)))
-        } else {
-            target = resting
-        }
-        let goal = stage.clampedEye(target)
-        guard var s = spring else { spring = (goal, .zero, time); return goal }
-        let dt = Float(min(max(time - s.time, 0), 1)), w = Self.springOmega
-        let e = exp(-w * dt), x0 = s.position - goal, c = s.velocity + w * x0
-        s.position = goal + (x0 + c * dt) * e
-        s.velocity = (s.velocity - w * c * dt) * e
-        s.time = time
-        spring = s
-        return s.position
-    }
-}
-
-/// Only the inner lens has a known pose on the wall. Its first valid point already contains the
-/// absolute viewing height and distance. Keep that viewpoint through dropouts until reset or exit.
-struct PanelEye {
-    private var filter = OneEuroFilter3()
-    private var last: (point: SIMD3<Float>, time: Double)?
-
-    mutating func update(cameraPoint: SIMD3<Float>?, stage: FoldStage, time: Double) -> SIMD3<Float>? {
-        if let p = cameraPoint, p.x.isFinite, p.y.isFinite, p.z.isFinite, p.z > 0.08, p.z < 1.5 {
-            let measured = stage.stagePoint(cameraPoint: p)
-            // Reject physically implausible detections instead of moving the camera below a panel.
-            if measured.y >= 0.09, simd_dot(stage.wallNormal, measured) >= 0.14,
-               simd_distance(measured, stage.sceneOrigin) <= 1.2 {
-                if let last, time - last.time > 0.4 { filter.reset() }
-                last = (filter.filter(measured, at: time), time)
-            }
-        }
-        return last.map { stage.clampedEye($0.point) }
     }
 }
 

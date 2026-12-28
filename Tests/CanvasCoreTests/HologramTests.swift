@@ -170,8 +170,8 @@ final class HologramSceneTests: XCTestCase {
         XCTAssertTrue(HologramCore.rule.contains(HologramCore.example))
         XCTAssertNotNil(HologramCore.parse(HologramCore.example))
         XCTAssertLessThan(HologramCore.rule.count, 900)
-        XCTAssertTrue(CanvasCore.standingRule.contains(HologramCore.rule))
-        XCTAssertTrue(CanvasCore.choiceSuffix.contains(HologramCore.rule))
+        XCTAssertEqual(CanvasCore.standingRule.contains(HologramCore.rule), HologramCore.offered)
+        XCTAssertEqual(CanvasCore.choiceSuffix.contains(HologramCore.rule), HologramCore.offered)
         XCTAssertFalse(CanvasCore.turnSuffix.contains("json"))
     }
 
@@ -181,7 +181,53 @@ final class HologramSceneTests: XCTestCase {
     }
 }
 
+final class HologramFitTests: XCTestCase {
+    /// Every sample stands on the floor, in the middle, and fills the stage: a cat was 15 mm tall in the fold.
+    func testSamplesFillTheStage() throws {
+        for sample in HologramSamples.all {
+            let fit = HologramFit(try XCTUnwrap(sample.scene))
+            XCTAssertLessThanOrEqual(fit.footprint, HologramFit.radius + 1e-4, sample.title)
+            let lo = fit.matrix * SIMD4<Float>(0, 0, 0, 1)
+            XCTAssertEqual(lo.y, 0, accuracy: 0.05, sample.title)
+            XCTAssertGreaterThan(fit.scale, 0.6, sample.title)
+        }
+        let tree = HologramFit(try XCTUnwrap(HologramSamples.all.first { $0.title == "Christmas tree" }?.scene))
+        XCTAssertGreaterThan(0.9 * tree.scale, 0.95)   // as tall as things get
+    }
+
+    func testOneSmallThingIsBroughtUpAndABigOneDown() throws {
+        let small = HologramFit(try XCTUnwrap(HologramCore.parse("{\"objects\":[{\"kind\":\"ball\",\"pos\":[0.8,0.5,0],\"size\":0.2}]}")))
+        let c = small.matrix * SIMD4<Float>(0.8, 0.5, 0, 1)
+        XCTAssertEqual(c.x, 0, accuracy: 1e-4)                    // to the middle
+        XCTAssertEqual(c.y, 0.1 * small.scale, accuracy: 1e-4)    // and onto the floor
+        XCTAssertGreaterThan(small.scale, 4)
+        let big = HologramFit(try XCTUnwrap(HologramCore.parse("{\"objects\":[{\"kind\":\"box\",\"size\":[2,2,2]}]}")))
+        XCTAssertLessThanOrEqual(big.footprint, HologramFit.radius + 1e-4)
+        let empty = HologramFit(HologramScene(title: nil, mood: .dark, spin: 0, objects: []))
+        XCTAssertTrue(empty.scale.isFinite && empty.scale > 0)
+    }
+
+    func testTheModelCanWriteATree() throws {
+        XCTAssertEqual(HologramCore.parse("{\"objects\":[{\"kind\":\"Christmas tree\",\"size\":[0.6,0.9,0.6]}]}")?.objects.first?.kind, .tree)
+        let f = HologramFigure.tree
+        XCTAssertEqual(f.parts.map(\.count).reduce(0, +), f.mesh.indices.count)
+        XCTAssertEqual(f.lights.filter(\.star).count, 1)
+        XCTAssertLessThan(f.mesh.indices.count / 3, 40_000)
+    }
+}
+
 final class HologramMeshTests: XCTestCase {
+    func testTrianglesOfABinarySTL() {
+        func head(_ count: UInt32) -> Data { Data(count: 80) + withUnsafeBytes(of: count.littleEndian) { Data($0) } }
+        XCTAssertEqual(HologramMesh.stlTriangles(head: head(3_000_000), size: 150_000_084), 3_000_000)
+        XCTAssertEqual(HologramMesh.stlTriangles(head: head(12), size: 84 + 600 + 2), 12)   // some programs add bytes at the end
+        XCTAssertNil(HologramMesh.stlTriangles(head: head(12), size: 300))
+        XCTAssertNil(HologramMesh.stlTriangles(head: Data(count: 20), size: 20))
+        // A text STL says nothing here, however long it is.
+        let text = Data("solid scan\n  facet normal 0 0 1\n    outer loop\n      vertex 0 0 0\n      vertex 1 0 0\n".utf8)
+        XCTAssertNil(HologramMesh.stlTriangles(head: text, size: 400_000_000))
+    }
+
     func testShapesFitTheUnitBox() {
         for kind in HologramObject.Kind.allCases {
             let m = HologramMesh.shape(kind, tube: 0.3, arc: 200)

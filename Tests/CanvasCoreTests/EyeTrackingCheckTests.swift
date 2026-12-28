@@ -22,17 +22,19 @@ final class EyeTrackingCheckTests: XCTestCase {
 
     func testSimulatedLeanAtObservedHingeMovesBothProjections() {
         let stage = FoldStage(hingeDegrees: 116, splitFraction: 0.5)
-        var check = EyeTrackingCheck(), seated = SeatedEye()
+        var check = EyeTrackingCheck(), viewer = FlatEye()
+        viewer.gain = FlatEye.foldGain
         var start = FoldStage.defaultEye, end = start
         var line: String?
         for frame in 0...120 {
             let time = Double(frame) / 60
             let camera = SIMD3<Float>(frame < 60 ? 0 : 0.10, 0, 0.4)
-            end = seated.update(cameraPoint: camera, stage: stage, time: time)
+            let lean = viewer.update(cameraPoint: camera, time: time)
+            end = stage.eye(lean: lean)
             if frame == 0 { start = end }
-            line = check.record(cameraX: camera.x, stageX: end.x, time: time)
+            line = check.record(cameraX: camera.x, stageX: end.x, lean: lean, time: time)
         }
-        XCTAssertEqual(line, "eye input continuous, lateral change camera true, stage true, 121/121 render frames with fresh input")
+        XCTAssertEqual(line, "eye input continuous, lateral change camera true, stage true, leaned right, 121/121 render frames with fresh input")
         for (i, panel) in [stage.wallPanel, stage.floorPanel].enumerated() {
             func projectedX(_ eye: SIMD3<Float>, height: Float) -> Float {
                 let p = PanelProjection.compute(panel: panel, eye: eye)

@@ -5,7 +5,14 @@ extension WhatsNewNotes {
     static var bundled: WhatsNewNotes? {
         guard let url = Bundle.main.url(forResource: "whats-new", withExtension: "json"),
               let data = try? Data(contentsOf: url) else { return nil }
-        return decode(data)
+        var has = Set<String>()
+        #if VOICE_REMOTE
+        has.insert("remote")
+        #endif
+        #if SENSORS_ENABLED
+        has.insert("rooms")
+        #endif
+        return decode(data, has: has)
     }
 }
 

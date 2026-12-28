@@ -32,4 +32,31 @@ public enum Thoughts {
         let half = tail != open && tail != close && (open.hasPrefix(tail) || close.hasPrefix(tail))
         return half ? String(reply[..<at]) : reply
     }
+
+    /// `answer` for a reader that cannot take back what it was sent (a Local API caller): each piece gives the text to
+    /// send now. When the thinking turns out to have been sent as the answer, the real answer starts on a new line.
+    public struct Growth {
+        private var reply = "", sent: [UInt8] = []
+
+        public init() {}
+
+        public mutating func add(_ piece: String) -> String {
+            reply += piece
+            return grow(finished: false)
+        }
+
+        /// What is left to send when the reply is over.
+        public mutating func end() -> String { grow(finished: true) }
+
+        private mutating func grow(finished: Bool) -> String {
+            // The thinking has just ended: wait for the words after it, which show whether it was thinking.
+            if !finished, let end = reply.range(of: close, options: .backwards), reply[end.upperBound...].allSatisfy(\.isWhitespace) { return "" }
+            let now = Array(answer(reply, finished: finished).utf8)
+            if sent.starts(with: now) { return "" }
+            let more = now.starts(with: sent) ? String(decoding: now[sent.count...], as: UTF8.self)
+                : "\n" + String(decoding: now, as: UTF8.self)
+            sent = now
+            return more
+        }
+    }
 }

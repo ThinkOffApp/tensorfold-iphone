@@ -1,5 +1,6 @@
 import Darwin
 import Foundation
+import Metal
 
 /// Supported on-device TensorFold MoE models.
 public enum ModelFamily: String, CaseIterable, Identifiable, Sendable {
@@ -126,7 +127,8 @@ public enum ModelFamily: String, CaseIterable, Identifiable, Sendable {
         case .qwen4, .qwen4Listed: return FastMode.isOn ? FastMode.cacheMB : 1536
         // iPhone Duo (14 Dec 2026, test app): 3840 MB 15.2 tok/s (peak 5.65 GiB), 3584 MB 14.2, 1024 MB 13.9.
         // EngineMemory.effectiveCacheMB caps it on a phone with less free memory.
-        case .inkling2Exl3: return 3840
+        // 8 GB phones get 2048 (SmallPhone).
+        case .inkling2Exl3: return SmallPhone.inklingCacheMB(small: SmallPhone.isThis)
         case .minicpm5_15B: return 2048   // the engine's own default; not yet measured on a phone
         case .lfm3_1_7B, .minicpm5_2B: return 0
         }
@@ -138,7 +140,7 @@ public enum ModelFamily: String, CaseIterable, Identifiable, Sendable {
         // and 2560 MB was slower than 1536 MB (9 Dec 2026). The limit is the phone's memory, not the app's.
         // Fast mode: its always-loaded weights are 1.1 GB smaller. With the 2-bit expert file (iPhone 16 Pro Max,
         // 11 Dec 2026, forced 400): 1536 MB 9.2-9.9 tok/s, 2560 MB 11.1 tok/s (peak 4.21 GiB), 3008 MB 11.6 tok/s
-        // (peak 4.65 GiB). 3008 is offered to try in the app; the default stays 2560.
+        // (peak 4.65 GiB). On 8 GB phones the default is 1536 and 2560 the largest (SmallPhone).
         case .qwen4, .qwen4Listed: return FastMode.isOn ? FastMode.cacheChoicesMB : [256, 512, 1024, 1536, 2048]
         case .inkling2Exl3: return [1024, 1536, 2048, 2560, 3072, 3584, 3840]
         case .minicpm5_15B: return [512, 1024, 1536, 2048, 3072, 4096]
@@ -193,7 +195,8 @@ public enum ModelFamily: String, CaseIterable, Identifiable, Sendable {
     public var missingModelHint: String {
         switch self {
         case .qwen4:
-            return "No Qwen4 model found. Copy the Qwen4-35B-A3B-NVFP4 folder (with config.json) into the app's Documents."
+            return "The model is not on this \(ThisDevice.name) yet. Qwen4 knows the most and is a 47 GB download. "
+                + "Want to start sooner? Tap Choose another model: the smallest is 3.5 GB."
         case .qwen4Listed:
             return "This model is from the list you added. It is not on this \(ThisDevice.name) yet."
         case .inkling2Exl3:
@@ -277,9 +280,12 @@ public protocol TensorFoldEngine: AnyObject, Sendable {
     /// Processes the part every conversation starts with (the system message) ahead of the first turn, so that
     /// turn only has the user's words left to process. Call it on the engine's queue after `load` and `reset`.
     func prime() -> TurnStats
+    /// True when a Local API caller cannot use tools of its own now: the model would mix them up with the phone's.
+    var callerToolsBlocked: Bool { get }
 }
 
 public extension TensorFoldEngine {
+    var callerToolsBlocked: Bool { false }
     func prime() -> TurnStats { TurnStats(rc: 0) }
     func generateWithImage(prompt: String, imageRowsBF16: [UInt16], gridH: UInt32, gridW: UInt32, maxTokens: Int, temperature: Float, onToken: @escaping (String) -> Bool) -> TurnStats {
         TurnStats(rc: -1, errorName: "VisionUnsupported")
@@ -318,8 +324,9 @@ public enum FastMode {
     /// iPhone Duo (14 Dec 2026, Game Mode on, file-mapped weights, one question then a 3-question chat): 3008 MB 23.9-24.6,
     /// 3584 MB 25.1, 4096 MB 25.8-25.9 tok/s at a 4.73 GiB peak; 4544 MB was no faster and one of two chats at it fell to
     /// 17-19 tok/s, so 4096 is the default. EngineMemory.effectiveCacheMB still caps it on a phone with less free memory.
-    public static let cacheMB = 4096
-    public static let cacheChoicesMB = [1024, 1536, 2048, 2560, 3008, 3584, 4096]
+    /// 8 GB phones get 1536 MB (SmallPhone): the Duo's 4096 closed the app there.
+    public static let cacheMB = SmallPhone.fastCacheMB(small: SmallPhone.isThis)
+    public static let cacheChoicesMB = SmallPhone.fastChoicesMB(small: SmallPhone.isThis)
     /// Experts read ahead per layer (TF_QWEN4_EXPERT_FORECAST) in fast mode; exact mode keeps EngineConfig's 2.
     /// iPhone Duo (14 Dec 2026, 3008 MB, two runs each): 2 and 4 measured the same, both about 9% faster than none; 2 reads less.
     public static let forecastExperts = 2
@@ -340,17 +347,21 @@ public enum FastMode {
     /// MTP depth 1 in fast mode (one drafted token a forward, the same replies as without it). Off: on the iPhone 16
     /// Pro Max with the lanes GEMV it measured 9.7 tok/s against 10.1 without (11 Dec 2026), although it gained
     /// before the lanes GEMV (6.51 -> 7.50) and on the Mac. Even when on, it needs the head's file beside the model.
-    /// 14 Dec 2026: on again with antigravity's engine (fa1180dd9: multi-row lanes_mr verify + chained drafting at
+    /// 14 Dec 2026: on again with a reviewer's engine (fa1180dd9: multi-row lanes_mr verify + chained drafting at
     /// depth 2), 30.5 tok/s on the iPhone Duo in their test app.
     public static let mtp = true
     /// Drafted tokens per forward when drafting is on. 15 Dec 2026: 3 with Qwen's Dec 8 MTP weights (the head must
     /// be that update: the older head drafted ~2.9 tokens a pass at depth 5, the new one ~5). On the Duo, depth 3
-    /// measured 36.1 / 37.1 tok/s against 33.0 / 34.6 at depth 4 (antigravity's test app, 59-token Tetris prompt).
+    /// measured 36.1 / 37.1 tok/s against 33.0 / 34.6 at depth 4 (a reviewer's test app, 59-token Tetris prompt).
     /// 22 Dec 2026: 1. At depth 1 the engine's gate (mtp_gate.zig) also leaves out guesses that would not pay; above 1
     /// every pass drafts. iPhone Duo, 4096 MB cache, a rested phone, the same replies, depth 1 against 3: story 30.8 /
     /// 22.7 tok/s, Finnish 26.6 / 18.0, code 29.7 / 30.8. Several runs in a row slow the phone by about 40%, so compare
     /// only runs with a pause of some minutes before each.
-    public static let mtpDepth = "1"
+    /// 28 Dec 2026: up to 3, with a reviewer's engine 5babf0f20b (TF_QWEN4_MTP_ADAPT, on by default): it guesses on
+    /// only while the chance that all guesses land is worth another row, and stops at 0 or 1 in ordinary text. The same
+    /// replies on the Mac. NOT YET MEASURED ON A PHONE: go back to 1 before the release if it loses there to
+    /// TF_QWEN4_MTP_DEPTH=1 in the launch environment.
+    public static let mtpDepth = "3"
     /// What names the experts read ahead (TF_QWEN4_EXPERT_FORECAST_SRC). "0": the next layer's router on this layer's
     /// input, which costs no GPU pass of its own; "1", exact mode's: the next layer's mixer and router, right more
     /// often. iPhone Duo, 22 Dec 2026, 4096 MB cache, one guess, a rested phone, the same replies: story 31.6 tok/s
@@ -427,7 +438,8 @@ public enum EngineMemory {
     /// fit only once the old engine is closed: while it is loaded, its own memory makes the free space look tiny.
     public static func wantedCacheMB(for family: ModelFamily) -> Int {
         let stored = UserDefaults.standard.integer(forKey: family.cacheDefaultsKey)
-        return stored > 0 ? stored : family.defaultCacheMB
+        let wanted = stored > 0 ? stored : family.defaultCacheMB
+        return family.isQwen4 && FastMode.isOn ? SmallPhone.clampFast(wanted, small: SmallPhone.isThis) : wanted
     }
 
     /// What the Caramel voice takes once loaded (iPhone Duo, 17 Dec 2026: 1640 MB) and a margin.
@@ -440,60 +452,52 @@ public enum EngineMemory {
     /// What the app will use in all once the chat model's cache has filled. The cache fills during the first answers, so
     /// free memory just after a load looks much larger than it is.
     nonisolated(unsafe) private static var expectedMB = 0
+    nonisolated(unsafe) private static var noRoomForVoice = false
+
+    /// Qwen4 in fast mode on an 8 GB phone: the app's own limit has room for the voice too, the phone has not
+    /// (about 6.4 GiB in all with the mapped weights). The chat model gets the room and the system voice speaks.
+    public static func voiceStaysOut(_ family: ModelFamily) -> Bool { SmallPhone.isThis && family.isQwen4 && FastMode.isOn }
 
     public static func contextTokens(for family: ModelFamily) -> Int {
-        contextTokens(for: family, physicalBytes: ProcessInfo.processInfo.physicalMemory,
-                      availableMB: Int(availableBytes() / 1048576), enabled: ExtendedContext.isOn)
+        ChatMemory.contextTokens(qwen4: family.isQwen4, enabled: ExtendedContext.isOn,
+                                 phoneIsLarge: ExtendedContext.supportedOnThisDevice, availableMB: Int(availableBytes() / 1048576))
     }
 
-    /// Opt-in 16K context window for Qwen4 on 10+ GiB RAM devices with >= 5.6 GiB app headroom; 4096 otherwise.
-    static func contextTokens(for family: ModelFamily, physicalBytes: UInt64, availableMB: Int, enabled: Bool) -> Int {
-        guard family.isQwen4, enabled, physicalBytes >= ExtendedContext.minPhysicalBytes, availableMB >= 5600 else {
-            return 4096
-        }
-        return 16384
-    }
-
-    /// Conservative extra reserve over 4K (110 MB per 4K step covers Fast Mode's 305 MiB at 16K).
     static func extraKVMB(for family: ModelFamily, contextTokens: Int) -> Int {
-        guard family.isQwen4, contextTokens > 4096 else { return 0 }
-        return ((contextTokens - 4096 + 4095) / 4096) * 110
+        ChatMemory.extraMB(qwen4: family.isQwen4, contextTokens: contextTokens)
     }
 
     public static func effectiveCacheMB(for family: ModelFamily, requestedMB: Int? = nil, contextTokens: Int = 4096) -> Int {
-        let availableMB = Int(availableBytes() / 1048576)
+        var availableMB = Int(availableBytes() / 1048576)
+        if family == .inkling2Exl3 {
+            let gpuMB = Int((MTLCreateSystemDefaultDevice()?.recommendedMaxWorkingSetSize ?? 0) / 1048576)
+            availableMB = SmallPhone.inklingRoomMB(availableMB: availableMB, gpuMB: gpuMB, small: SmallPhone.isThis)
+        }
         let needMB = family.engineNeedMB + extraKVMB(for: family, contextTokens: contextTokens)
-        return cacheMB(wantedMB: requestedMB ?? wantedCacheMB(for: family), availableMB: availableMB,
-                            needMB: needMB, voiceToComeMB: voiceInstalled && !voiceLoaded ? voiceNeedMB : 0, voiceIsComing: voiceLoading)
-    }
-
-    /// The voice loads after the chat model: its memory is kept free when 1024 MB of cache still fit beside it.
-    /// Otherwise the model gets the room, and voiceFits keeps the voice out.
-    static func cacheMB(wantedMB: Int, availableMB: Int, needMB: Int, voiceToComeMB: Int,
-                        voiceIsComing: Bool) -> Int {
-        guard availableMB > 0 else { return min(wantedMB, 1024) }     // unknown: a size that fits every phone we support
-        let room = availableMB - needMB
-        let besideVoice = (room - voiceToComeMB) / 64 * 64
-        if voiceIsComing || besideVoice >= min(wantedMB, 1024) { return min(wantedMB, max(128, besideVoice)) }
-        return min(wantedMB, max(128, room / 64 * 64))
+        let voiceToCome = voiceInstalled && !voiceLoaded && !voiceStaysOut(family)
+        return ChatMemory.cacheMB(wantedMB: requestedMB ?? wantedCacheMB(for: family), availableMB: availableMB,
+                                  needMB: needMB, voiceToComeMB: voiceToCome ? voiceNeedMB : 0, voiceIsComing: voiceLoading)
     }
 
     /// Whether this model still gets a usable cache (1024 MB, or less if it wants less) beside the loaded voice. When it
     /// does not, the voice is let go before the model loads: the chat matters more, and the system voice speaks.
     public static func fitsBesideLoadedVoice(_ family: ModelFamily, contextTokens: Int = 4096) -> Bool {
+        if voiceStaysOut(family) { return false }
         let free = Int(availableBytes() / 1048576)
         let need = family.engineNeedMB + extraKVMB(for: family, contextTokens: contextTokens)
-        return free > 0 && free - need >= min(wantedCacheMB(for: family), 1024)
+        return ChatMemory.fitsBesideVoice(wantedMB: wantedCacheMB(for: family), availableMB: free, needMB: need)
     }
 
     /// Call just before a chat model loads.
     public static func willLoad(_ family: ModelFamily, cacheMB: Int) {
+        noRoomForVoice = voiceStaysOut(family)
         expectedMB = Int(footprint().now / 1048576) + cacheMB + family.engineNeedMB
     }
 
     /// Whether the voice fits beside the chat model with its cache full. Until 17 Dec 2026 only the free memory of the
     /// moment was asked for, and iOS closed the app at the first question when both grew at once.
     public static func voiceFits() -> Bool {
+        if noRoomForVoice { return false }
         let free = Int(availableBytes() / 1048576)
         return free > 0 && free - max(0, expectedMB - Int(footprint().now / 1048576)) >= voiceNeedMB - 150   // the app's own 60 MB, and rounding
     }
@@ -625,6 +629,14 @@ public final class Qwen4Engine: TensorFoldEngine, @unchecked Sendable {
 
     public var isLoaded: Bool { session != nil }
 
+    /// Whether tf_qwen4_reset takes the system message (TF_QWEN4_SYSTEM) anew. The pinned library reads it only at
+    /// tf_qwen4_open, so the plain message for a Local API caller is not used and the model still sees the phone tools.
+    /// Set this to true together with ENGINE_PINS.json, when the engine is commit 4666154fd or a later one.
+    static let resetReadsSystemMessage = false
+    private var openedWithPhoneTools = false
+    private var held = HeldSystemMessage(readAgainAtReset: Qwen4Engine.resetReadsSystemMessage)
+    public var callerToolsBlocked: Bool { openedWithPhoneTools && !Self.resetReadsSystemMessage }
+
     public init(family: ModelFamily = .qwen4) { self.family = family }
 
     deinit { close() }
@@ -664,7 +676,7 @@ public final class Qwen4Engine: TensorFoldEngine, @unchecked Sendable {
     }
 
     /// Fast mode's prompt-reading stack (CoreML ANE projections, the simdgroup_matrix GEMMs, Flash16 attention, one
-    /// pass of up to 4096 tokens with read-ahead), as antigravity's local/camera-vision 79273b0 sets it: measured on
+    /// pass of up to 4096 tokens with read-ahead), as a reviewer's local/camera-vision 79273b0 sets it: measured on
     /// the iPhone 16 Pro Max at 229.4 tok/s for a 3.3K-token prompt. MPS stays off until measured on A19/A20.
     /// Each switch is (key, fast value, exact value): the engine turns most of these on when unset, so exact mode
     /// names the values that keep its scalar path and 512-token passes, the prompt reading it shipped with.
@@ -678,7 +690,7 @@ public final class Qwen4Engine: TensorFoldEngine, @unchecked Sendable {
         ("TF_QWEN4_PREFILL_MOE_SG", "1", "0"),
         ("TF_QWEN4_PREFILL_P1_WIDE", "1", "0"),
         ("TF_QWEN4_ROUTER_SG", "1", "0"),
-        ("TF_QWEN4_PREFILL_MACRO", "4096", "512"),
+        ("TF_QWEN4_PREFILL_MACRO", SmallPhone.promptPass(small: SmallPhone.isThis), "512"),
         ("TF_QWEN4_PREFILL_PREFETCH", "1", "0"),
     ]
 
@@ -710,7 +722,8 @@ public final class Qwen4Engine: TensorFoldEngine, @unchecked Sendable {
             // Attention, shared layers and the output in 8 bits: about 1 GB less memory, which goes to the expert cache.
             if family == .minicpm5_15B { setenv("TF_MINICPM5_DENSE_Q8", "1", 1) }
             if family == .minicpm5_15B { setenv("TF_MINICPM5_CACHE_MB", String(min(4096, max(64, config.cacheMB))), 1) }
-            return refreshSystemEnv()
+            _ = refreshSystemEnv()
+            return
         }
         setenv("TF_QWEN4_ROUTED", "1", 0)
         setenv("TF_QWEN4_RESIDENT_Q8", "1", 0)
@@ -723,7 +736,7 @@ public final class Qwen4Engine: TensorFoldEngine, @unchecked Sendable {
             if FastMode.isOn { setenv("TF_QWEN4_RESIDENT_Q4", "1", 1) } else { unsetenv("TF_QWEN4_RESIDENT_Q4") }
         }
         let fourBit = Self.launchFourBit == "1" || (Self.launchFourBit == nil && FastMode.isOn)
-        if Self.residentFileUsable(in: config.modelDir, fourBit: fourBit) { setenv("TF_QWEN4_RESIDENT_Q8_FILE", "1", 0) }
+        Self.put("TF_QWEN4_RESIDENT_Q8_FILE", Self.residentFileUsable(in: config.modelDir, fourBit: fourBit) ? "1" : nil)
         // Fast mode's prompt reading and decode switches; exact mode's values are the ones it shipped with.
         for (key, fastValue, exactValue) in Self.prefillSwitches { Self.put(key, fourBit ? fastValue : exactValue) }
         for (key, value) in Self.decodeSwitches { Self.put(key, fourBit ? value : nil) }
@@ -746,15 +759,14 @@ public final class Qwen4Engine: TensorFoldEngine, @unchecked Sendable {
             // local API caller.
             if !Self.plainSystemPrompt, let personal = PersonalStore.systemLine { sys += " " + personal }
             if AgentToolsCore.isEnabled && !Self.plainSystemPrompt {
-                sys += "\n" + AgentToolsCore.systemBlock(webSearch: WebSearchKey.isSet, gmail: GmailKeychain.offered(.gmail),
+                sys += "\n" + AgentToolsCore.systemBlock(webSearch: BuiltInSearchStore.source(privateChat: !Self.roomSystemPrompt) != .none, gmail: GmailKeychain.offered(.gmail),
                                                           calendar: GmailKeychain.offered(.calendar), drive: GmailKeychain.offered(.drive),
                                                           outlook: OutlookKeychain.isConnected,
                                                           slack: SlackVault.read() != nil,
-                                                          pendant: PendantHIDBridge.isAvailable)
+                                                          pendant: PendantHIDBridge.isTold, calls: PhoneBook.canCall)
             }
             let canvas = !Self.plainSystemPrompt && UserDefaults.standard.bool(forKey: ChatSession.canvasKey)
             if canvas { sys += "\n" + CanvasCore.standingRule }
-            CanvasCore.ruleGiven = canvas
             setenv("TF_QWEN4_SYSTEM", sys, 1)
         }
         // Set at every load (a launch value still wins), so switching modes changes it at the next load.
@@ -806,6 +818,10 @@ public final class Qwen4Engine: TensorFoldEngine, @unchecked Sendable {
             throw EngineError.loadFailed(err.isEmpty ? "unknown" : err)
         }
         self.session = s
+        let message = getenv("TF_QWEN4_SYSTEM").map { String(cString: $0) } ?? ""
+        openedWithPhoneTools = message.contains(AgentToolsCore.toolsHeading)
+        held.opened(canvasRule: message.contains(CanvasCore.standingRule))
+        CanvasCore.ruleGiven = held.canvasRule
         if experts == .twoBitFile || experts == .writeTwoBitFile { note = "2-bit experts" }
         return TurnStats(
             rc: 0,
@@ -897,8 +913,13 @@ public final class Qwen4Engine: TensorFoldEngine, @unchecked Sendable {
     /// True while a local API request runs: its turn gets the plain system message, without the phone tools.
     /// Set and cleared on the engine queue, before each reset.
     nonisolated(unsafe) public static var plainSystemPrompt = false
+    /// True while the model's memory is a room's or Group mode's: it is told of web search only with the user's own key. Set
+    /// on the engine queue at each clean start, read by the next turn.
+    nonisolated(unsafe) static var roomSystemPrompt = false
 
-    private func refreshSystemEnv() {
+    /// Writes the system message for the engine. Returns whether it has the Canvas rule.
+    private func refreshSystemEnv() -> Bool {
+        var canvas = false
         let env = ProcessInfo.processInfo.environment
         if env["TF_VOICE_TEST"] != nil || (env["TF_QWEN4_AUTOCHAT"] == nil && env["TF_AUTOCHAT"] == nil), Self.launchSystemMessage == nil {
             // A small model does not know its own name, and gets no tools or page rule: long instructions confuse it.
@@ -908,22 +929,22 @@ public final class Qwen4Engine: TensorFoldEngine, @unchecked Sendable {
             // local API caller.
             if !Self.plainSystemPrompt, let personal = PersonalStore.systemLine { sys += " " + personal }
             if AgentToolsCore.isEnabled && !Self.plainSystemPrompt && !family.isPlain {
-                sys += "\n" + AgentToolsCore.systemBlock(webSearch: WebSearchKey.isSet, gmail: GmailKeychain.offered(.gmail),
+                sys += "\n" + AgentToolsCore.systemBlock(webSearch: BuiltInSearchStore.source(privateChat: !Self.roomSystemPrompt) != .none, gmail: GmailKeychain.offered(.gmail),
                                                           calendar: GmailKeychain.offered(.calendar), drive: GmailKeychain.offered(.drive),
                                                           outlook: OutlookKeychain.isConnected,
                                                           slack: SlackVault.read() != nil,
-                                                          pendant: PendantHIDBridge.isAvailable)
+                                                          pendant: PendantHIDBridge.isTold, calls: PhoneBook.canCall)
             }
-            let canvas = !family.isPlain && !Self.plainSystemPrompt && UserDefaults.standard.bool(forKey: ChatSession.canvasKey)
+            canvas = !family.isPlain && !Self.plainSystemPrompt && UserDefaults.standard.bool(forKey: ChatSession.canvasKey)
             if canvas { sys += "\n" + CanvasCore.standingRule }
-            CanvasCore.ruleGiven = canvas
             setenv("TF_QWEN4_SYSTEM", sys, 1)
         }
+        return canvas
     }
 
     public func reset() throws {
         guard let s = session else { throw EngineError.notLoaded }
-        refreshSystemEnv()
+        CanvasCore.ruleGiven = held.afterReset(write: refreshSystemEnv)
         if tf_qwen4_reset(s) != 0 { throw EngineError.resetFailed("tf_qwen4_reset") }
     }
 

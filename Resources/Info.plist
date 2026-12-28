@@ -24,7 +24,7 @@
 	<key>CFBundlePackageType</key>
 	<string>APPL</string>
 	<key>CFBundleShortVersionString</key>
-	<string>0.7.2</string>
+	<string>0.8</string>
 	<key>CFBundleVersion</key>
 	<string>$(CURRENT_PROJECT_VERSION)</string>
 	<key>ITSAppUsesNonExemptEncryption</key>
@@ -36,23 +36,26 @@
 	<key>NSLocalNetworkUsageDescription</key>
 	<string>Only when you turn on Connect: other devices on your Wi-Fi can then send questions to the model on this iPhone, with the key shown in the app.</string>
 	<key>NSBluetoothAlwaysUsageDescription</key>
-	<string>LocalFrontier connects directly over Bluetooth to your offline LocalFrontier HID pendant so the on-device model can move the pointer, tap, and type on this iPhone with no cloud.</string>
+	<string>LocalFrontier uses Bluetooth to find your pendant. The pendant taps, scrolls and types on this iPhone when you ask for it. Nothing goes to the internet.</string>
 	<key>UIBackgroundModes</key>
 	<array>
 		<string>bluetooth-central</string>
+		<string>audio</string>
 	</array>
 	<key>NSMicrophoneUsageDescription</key>
-	<string>LocalFrontier listens to your voice so you can talk to the model. Audio is transcribed on this iPhone and never leaves it.</string>
+	<string>LocalFrontier listens to your voice so you can talk to the model. With Remote on, it also hears your commands while other apps are open, until you turn it off. Audio is transcribed on this iPhone and never leaves it.</string>
 	<key>NSSpeechRecognitionUsageDescription</key>
 	<string>LocalFrontier turns your speech into a prompt using on-device speech recognition only. Nothing is sent to a server.</string>
 	<key>NSAlarmKitUsageDescription</key>
 	<string>LocalFrontier schedules timers and alarms that you confirm in chat, directly on this iPhone.</string>
 	<key>NSCalendarsWriteOnlyAccessUsageDescription</key>
-	<string>LocalFrontier pre-fills calendar events you ask for so you can review and save them.</string>
+	<string>LocalFrontier adds the events you ask for to your calendar.</string>
 	<key>NSCalendarsUsageDescription</key>
-	<string>LocalFrontier pre-fills calendar events you ask for so you can review and save them.</string>
+	<string>LocalFrontier adds the events you ask for to your calendar.</string>
+	<key>NSContactsUsageDescription</key>
+	<string>LocalFrontier looks up the person you ask it to call. Your contacts stay on this iPhone.</string>
 	<key>NSCameraUsageDescription</key>
-	<string>LocalFrontier uses the camera so you can point at signs, posters, receipts, or objects and ask about them completely offline, and to follow where your eyes are so a 3D Canvas looks solid in the fold. Nothing from the camera is stored or sent.</string>
+	<string>LocalFrontier uses the camera so you can point at signs, posters, receipts, or objects and ask about them completely offline, and, while a 3D Canvas is open, to follow where your eyes are with the front camera so the scene moves with you. Nothing from the camera is stored or sent.</string>
 	<key>NSPhotoLibraryUsageDescription</key>
 	<string>LocalFrontier lets you pick a photo to ask about completely offline on this iPhone.</string>
 	<key>LSApplicationQueriesSchemes</key>

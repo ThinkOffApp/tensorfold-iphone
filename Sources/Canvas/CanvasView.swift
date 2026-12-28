@@ -14,6 +14,8 @@ struct CanvasSplit<Chat: View>: View {
     let onClose: () -> Void
     /// Switches Canvas off, from the ✕ on the face (17 Dec 2026: "how do i close the canvas?").
     var onStageClose: (() -> Void)? = nil
+    /// Opens a 3D sample or file from the face, where the top bar has no place for that menu (a phone's width).
+    var onOpen3D: ((CanvasPage) -> Void)? = nil
     /// Sends Fix it's message (the page's script error) to the model as the next chat message.
     var onFix: ((String) -> Void)? = nil
     @ViewBuilder let chat: Chat
@@ -56,6 +58,7 @@ struct CanvasSplit<Chat: View>: View {
                     top
                 }
             }
+            .accessibilityHidden(fold3D)   // covered by the 3D scene below
             .animation(.easeInOut(duration: 0.25), value: picked)
             .environment(\.stageLayout, picked == nil ? pose.layout : .folded)
             .onChange(of: pose.layout) { _, _ in picked = nil }
@@ -81,7 +84,7 @@ struct CanvasSplit<Chat: View>: View {
         if let page {
             pane(page)
         } else if let stage {
-            StageControls(picked: $picked, content: stage, onClose: onStageClose) { stageFull = true }
+            StageControls(picked: $picked, content: stage, onClose: onStageClose, onOpen3D: onOpen3D) { stageFull = true }
         }
     }
 
@@ -96,6 +99,7 @@ private struct StageControls: View {
     @Binding var picked: StagePick?
     let content: AnyView
     var onClose: (() -> Void)? = nil
+    var onOpen3D: ((CanvasPage) -> Void)? = nil
     let onFull: () -> Void
 
     var body: some View {
@@ -118,6 +122,13 @@ private struct StageControls: View {
                 }
                 .accessibilityLabel("Canvas layout")
                 .padding(4)
+            }
+            .overlay(alignment: .topLeading) {
+                if let onOpen3D {
+                    Hologram3DMenu(onOpen: onOpen3D, onFace: true)
+                        .padding(4)
+                        .padding(.leading, 46)
+                }
             }
             .overlay(alignment: .topTrailing) {
                 if let onClose {
@@ -466,7 +477,9 @@ private final class SizedWebView: WKWebView {
 @MainActor
 private enum CanvasRules {
     private static var compiled: WKContentRuleList?
-    private static let json = #"[{"trigger":{"url-filter":"^(https?|wss?|ftp)://"},"action":{"type":"block"}}]"#
+    /// One rule each: WebKit refuses a list with "|" in it, and until 0.8 nothing was blocked here (only by the policy).
+    private static let json = "[" + ["https?", "wss?", "ftp"].map { #"{"trigger":{"url-filter":"^\#($0)://"},"action":{"type":"block"}}"# }
+        .joined(separator: ",") + "]"
 
     static func apply(to controller: WKUserContentController, then load: @escaping () -> Void) {
         if let compiled {

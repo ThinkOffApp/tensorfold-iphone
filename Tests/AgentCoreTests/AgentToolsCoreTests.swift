@@ -37,6 +37,52 @@ final class AgentToolsCoreTests: XCTestCase {
         XCTAssertNil(AgentToolsCore.callShape("Hello there."))
     }
 
+    /// Quotation marks and letters written as codes in the JSON form: the note was cut at the first quote (24 Dec 2026).
+    func testJsonArgumentsAreReadWhole() {
+        let notes = [
+            (#"{"name": "save_note", "arguments": {"text": "Anna said \"yes\" to the plan"}}"#, #"Anna said "yes" to the plan"#),
+            (#"<function=save_note>{"text": "Anna said \"yes\" to the plan"}</function>"#, #"Anna said "yes" to the plan"#),
+            (#"{"name": "save_note", "arguments": {"text": "Anna said "yes" to the plan"}}"#, #"Anna said "yes" to the plan"#),
+            (#"{"name": "save_note", "arguments": {"text": "K\u00e4y kaupassa\nOsta maitoa"}}"#, "Käy kaupassa\nOsta maitoa"),
+            (#"{"name": "save_note", "arguments": {"text": "the code {42}, \"a\": \"b\""}}"#, #"the code {42}, "a": "b""#),
+            (#"{"name": "save_note", "arguments": {"text": "C:\\new"}}"#, #"C:\new"#),
+            (#"<function=save_note>{"text": "C:\\new, \"a\": \"b\""}</function>"#, #"C:\new, "a": "b""#),
+        ]
+        for (reply, want) in notes { XCTAssertEqual(AgentToolsCore.parse(reply).calls.first?.args["text"], want, reply) }
+        XCTAssertEqual(AgentToolsCore.parse(#"<function=save_note>{"text": "K\u00e4y \ud83d\ude00\n\"joo\""}</function>"#).calls.first?.args["text"], "K\u{e4}y \u{1F600}\n\"joo\"")
+        XCTAssertEqual(AgentToolsCore.parse(#"<function=save_note>{"text": "ends in \u00"}</function>"#).calls.first?.args["text"], #"ends in \u00"#)
+        for reply in [#"<function=send_message>{"to": 0401234567, "text": "hi"}</function>"#, #"{"name": "send_message", "arguments": {"to": 0401234567, "text": "hi"}}"#] {
+            XCTAssertEqual(AgentToolsCore.parse(reply).calls.first?.args, ["to": "0401234567", "text": "hi"], reply)
+        }
+        XCTAssertTrue(AgentToolsCore.parse(#"{"name": "Anna", "arguments": {"text": "she said "yes""}}"#).calls.isEmpty)
+        // Arguments on lines of their own, without commas, with a semicolon, or with a name without quotes (24 Dec 2026).
+        for body in ["\"to\": \"Anna\"\n\"text\": \"I am late\"", "{\"to\": \"Anna\"\n\"text\": \"I am late\"}", "{\"to\": \"Anna\"; \"text\": \"I am late\"}",
+                     "{\"to\": \"Anna\" \"text\": \"I am late\"}", "{to: \"Anna\", text: \"I am late\"}", "\"to\": \"Anna\"\ntext: \"I am late\";", "{\"to\": \"Anna\", \"text\": \"I am late\",}"] {
+            XCTAssertEqual(AgentToolsCore.parse("<tool_call>\n<function=send_message>\n\(body)\n</function>\n</tool_call>").calls.first?.args, ["to": "Anna", "text": "I am late"], body)
+        }
+        for body in ["\"title\": \"Dentist\"\n\"start\": \"2026-12-25 10:00\"", "{\"title\": \"Dentist\"\n\"start\": \"2026-12-25 10:00\"}", "{\"title\": \"Dentist\", start:\"2026-12-25 10:00\"}"] {
+            XCTAssertEqual(AgentToolsCore.parse("<function=add_event>\n\(body)\n</function>").calls.first?.args, ["title": "Dentist", "start": "2026-12-25 10:00"], body)
+        }
+        XCTAssertEqual(AgentToolsCore.parse("{\"name\": \"send_message\", \"arguments\": {\"to\": \"Anna\"\n\"text\": \"I am late\"}}").calls.first?.args, ["to": "Anna", "text": "I am late"])
+        XCTAssertEqual(AgentToolsCore.parse("<tool_call> gmail_search: to:\"Anna\" invoice </tool_call>").calls.first?.args, ["query": "to:\"Anna\" invoice"])
+        XCTAssertEqual(AgentToolsCore.parse(#"<function=save_note>{"text": "She said "no" to: Tom"}</function>"#).calls.first?.args, ["text": #"She said "no" to: Tom"#])
+        // "time:" in a note or a message is its text; a time or a date without quotes is read whole.
+        let loose: [(String, [String: String])] = [
+            (#"<function=save_note>{"text": "Film "Dune", time: 20:00, hall 3"}</function>"#, ["text": #"Film "Dune", time: 20:00, hall 3"#]),
+            ("<function=send_message>{\"to\": \"Tom\", \"text\": \"Film \"Dune\"\ntime: 20:00, hall 3\"}</function>", ["to": "Tom", "text": "Film \"Dune\"\ntime: 20:00, hall 3"]),
+            (#"<function=remind_at_place>{"place": "Kino", "text": "Film "Dune", time: 20:00, hall 3"}</function>"#, ["place": "Kino", "text": #"Film "Dune", time: 20:00, hall 3"#]),
+            (#"<function=run_shortcut>{"name": "Log", "input": "Film "Dune", start: 20:00"}</function>"#, ["name": "Log", "input": #"Film "Dune", start: 20:00"#]),
+            ("<function=add_event>\ntitle: \"Dentist\"\nstart: 2026-12-25 10:00\n</function>", ["title": "Dentist", "start": "2026-12-25 10:00"]),
+            ("<function=add_event>{\"title\": \"Dentist\", \"start\": 2026-12-25 10:00, \"minutes\": 30}</function>", ["title": "Dentist", "start": "2026-12-25 10:00", "minutes": "30"]),
+            ("<function=set_alarm>\ntime: 07:30\n</function>", ["time": "07:30"]),
+            ("<function=set_timer>{\"minutes\": 5 minutes}</function>", ["minutes": "5"]),
+            ("<function=set_timer>minutes: 5 Minuten</function>", ["minutes": "5"]),
+            ("<function=outlook_calendar>{\"days\": 3 days}</function>", ["days": "3"]),
+            ("<function=slack_read>{\"id\": \"3\"\n\"text\": \"hi\"}</function>", ["id": "3", "text": "hi"]),
+        ]
+        for (call, args) in loose { XCTAssertEqual(AgentToolsCore.parse(call).calls.first?.args, args, call) }
+    }
+
     func testParseLooseCallForms() {
         // </function> left out, the reply ending in the call, the tool list's own line, "function" left out, JSON arguments.
         let noClose = AgentToolsCore.parse("<tool_call>\n<function=gmail_search>\n<parameter=query>\nis:unread\n</parameter>\n</tool_call>")
@@ -93,6 +139,17 @@ final class AgentToolsCoreTests: XCTestCase {
         XCTAssertEqual(AgentToolsCore.openApp("show me the calendar app")?.url, "calshow:")
         XCTAssertEqual(AgentToolsCore.openApp("Open Slack")?.url, "slack://open")
         XCTAssertEqual(AgentToolsCore.openApp("ok now open slack please")?.url, "slack://open")
+        for s in ["Open Instagram", "open instagram.", "Please open the Instagram app", "Avaa Instagram", "open Insta"] {
+            XCTAssertEqual(AgentToolsCore.openApp(s)?.url, "instagram://app", s)
+        }
+        XCTAssertEqual(AgentToolsCore.openApp("open WhatsApp")?.url, "whatsapp://")
+        XCTAssertEqual(AgentToolsCore.openApp("open LinkedIn")?.url, "linkedin://")
+        for s in ["open files and find the contract", "go to signal", "show me music", "open Instagram and post this", "how do I open Instagram"] {
+            XCTAssertNil(AgentToolsCore.openApp(s), s)
+        }
+        for name in ["instagram", "telegram", "app store", "netflix"] {
+            XCTAssertNotNil(URL(string: AgentToolsCore.openApp("open " + name)?.url ?? " "), name)
+        }
         XCTAssertNil(AgentToolsCore.openApp("open my calendar and add the flight"))
         XCTAssertNil(AgentToolsCore.openApp("what is on my calendar"))
         XCTAssertNil(AgentToolsCore.openApp("message my team on slack about it"))
@@ -130,8 +187,170 @@ final class AgentToolsCoreTests: XCTestCase {
         XCTAssertEqual(AgentToolsCore.serviceNudge(tool: nil), AgentToolsCore.serviceNudge)
     }
 
+    /// "Drive" and "mail" as plain English words (24 Dec 2026); the same sentences as BridgesCoreTest.java.
+    func testServiceWordsInOrdinaryQuestions() {
+        func tool(_ s: String) -> String? { AgentToolsCore.serviceTool(s, gmail: true, calendar: true, drive: true, slack: true) }
+        XCTAssertEqual(tool("Search my email for the invoice, not Slack"), tool("Search my email for the invoice"))
+        XCTAssertNotNil(tool("Search my email for the invoice, not Slack."))
+        XCTAssertNil(tool("Do not send a message on Slack"))
+        for s in ["How long does it take to drive from Helsinki to Tampere?", "Is it safe to drive after one beer?",
+                  "Find a scenic drive near Munich", "Check this email for mistakes: Dear Anna, thanks", "Write a new email to my landlord about the heating",
+                  "How much does it cost to mail a letter to Germany", "make a game about learning to drive", "find a 2TB hard drive",
+                  "I need to buy a present on the drive home", "Show me how to write an email", "open the email app settings",
+                  "Check this email for mistakes: Hi. I read your last email. Check my calendar.", "how long is my drive to work", "Find mistakes in the email below",
+                  "check my email for typos", "check my email to the landlord", "what is gmail", "what is Google Drive", "find a test drive in Berlin", "draft a short email about the new office",
+                  "is it bad to check email first thing in the morning", "what are the best ways to check email less often?", "list email providers",
+                  "find email templates", "tell me about the latest email scams", "write a story about new mail arriving at a castle",
+                  "write code to read email from an IMAP server", "get mail forwarding set up", "open a new email account", "find deleted hard drive files",
+                  "find a song to play on drive home", "check whether the email is polite", "Translate this:\nCheck my inbox", "find the inventor of email", "show me the history of email",
+                  "check the weather outlook for Berlin", "find the economic outlook for Germany",
+                  "what is the effect of sleep on drive", "is it cheaper to go on drive or by train", "are you good at motivation and drive", "find a USB drive", "check the drive",
+                  "what should I listen to on drive to work", "is it far on drive home?", "find podcasts about focus and drive",
+                  "what music is good on drive", "how long is it on Drive to Rome",
+                  // The film, the gear, a folder on a disk; Outlook the program.
+                  "who was in Drive with Ryan Gosling?", "tell me about the actors in Drive", "My car makes a noise when it is in Drive, why?",
+                  "why is my car stuck in Drive", "turn on Drive mode", "is it dangerous to leave a car in drive?", "what is a drive folder on Windows?",
+                  "format the drive folder on my USB stick", "make a web page about the actors in Drive", "what song plays in Drive", "write a report on Drive", "Write me a short report on Drive",
+                  // Nothing can be saved to Drive, so nothing is searched there.
+                  "Save this answer to Drive", "save this chat to Drive", "upload this photo to Drive", "save it to Drive", "save this photo on Drive",
+                  "Welche Schauspieler sind in Drive?", "Wer spielt in Drive mit?",
+                  "does Outlook support IMAP email?", "Is Outlook better than Gmail for email?", "how is Outlook different from Apple Mail?",
+                  "why can Outlook not find my email?"] {
+            XCTAssertNil(tool(s), s)
+            XCTAssertNil(AgentToolsCore.gmailAsk(s), s)
+        }
+        for s in ["search drive for the budget", "find the budget in Drive", "search my drive for the budget", "what is in my drive",
+                  "open my drive", "find the contract in Google Drive", "search google docs for the plan", "list my drive files", "look in the drive for the invoice",
+                  "find the presentation on Drive", "get the lease from drive", "show me what is on drive", "show my recent drive files",
+                  // Plain requests for Drive (24 Dec 2026).
+                  "check Drive", "What's on Drive?", "do I have a lease on Drive?", "is my lease on Drive", "search the lease on Drive and summarize it",
+                  "find lease on Drive then summarize", "find the Drive document about taxes", "what's in the Drive folder Taxes?", "Search Drive: lease",
+                  "whats on drive", "search drive", "Open Drive, please", "is there a lease on Drive and who signed it?", "search drive and summarize the lease",
+                  "summarize the lease on Drive", "tell me what my lease on Drive says", "what files are on drive",
+                  "the lease on Drive, what does it say", "Write a summary of the lease on Drive", "Write me a summary of the contract in Drive", "Please write an email based on the contract in Drive",
+                  "in Drive, what does the lease say", "Is there anything about taxes on Drive?", "anything new on Drive?", "what did Anna put on Drive?", "when does the lease on Drive end", "my CV from Drive please", "do I have photos in Drive",
+                  "do I have a car insurance file on Drive?", "Suche den Mietvertrag in Drive", "Was ist in Drive?", "Habe ich einen Mietvertrag in Drive?"] {
+            XCTAssertEqual(tool(s), "drive_search", s)
+        }
+        for s in ["any new email?", "check my email", "check email", "any unread mail", "new mail from the bank", "find the email from Anna",
+                  "read my latest email and write a reply", "show me my emails", "find the invoice in my email", "search mail for the invoice",
+                  "is there an email from Lufthansa? check it", "read the message in my inbox", "any email about the trip?",
+                  "find the flight confirmation email", "find the hotel confirmation email", "search my work email for the contract",
+                  "search the web and my email for flights", "show me Anna's email", "find an email I sent to Anna last week",
+                  "check whether Anna sent an email", "search my gmail account for the invoice", "Can you do this for me: check my inbox",
+                  "Please do the following: search my email for the invoice"] {
+            XCTAssertEqual(tool(s), "gmail_search", s)
+        }
+        // "This" and a colon or a first line before the request itself.
+        XCTAssertEqual(tool("this is the invite:\nConcert on 22 December at 19:00\nAdd it to my calendar"), "add_event")
+        XCTAssertEqual(tool("My flight is this Tuesday\nput it on my calendar"), "add_event")
+        XCTAssertEqual(tool("I need this: what's on my calendar tomorrow?"), "calendar_events")
+        XCTAssertEqual(tool("These are my notes:\nmeeting Anna\nPost them on slack in #team"), "slack_send")
+        XCTAssertEqual(tool("Move this to 10:30 and put it on my calendar"), "add_event")
+        XCTAssertEqual(tool("add this to my calendar: dentist on Friday at 10"), "add_event")
+    }
+
+    /// Outlook named, or Outlook alone connected (24 Dec 2026).
+    func testOutlookTool() {
+        func tool(_ s: String, gmail: Bool = true, calendar: Bool = true, outlook: Bool = true) -> String? {
+            AgentToolsCore.serviceTool(s, gmail: gmail, calendar: calendar, drive: true, slack: true, outlook: outlook)
+        }
+        for s in ["check my Outlook inbox", "show my Outlook calendar", "find my flight in Outlook", "search my Outlook mail for the invoice"] {
+            XCTAssertNil(tool(s, outlook: false), s)
+            XCTAssertNil(AgentToolsCore.gmailAsk(s), s)
+        }
+        XCTAssertEqual(tool("add it to my Outlook calendar"), "add_event")
+        let cases: [(String, String?)] = [
+            ("check my Outlook inbox", "outlook_search"), ("find my flight in Outlook", "outlook_search"),
+            ("search my Outlook mail for the invoice", "outlook_search"), ("show my Outlook calendar", "outlook_calendar"),
+            ("what's on my outlook calendar tomorrow", "outlook_calendar"), ("show my meetings in Outlook", "outlook_calendar"),
+            ("what is Outlook", nil), ("open Outlook settings", nil), ("don't use Outlook", nil), ("how do I add a signature in Outlook", nil),
+            ("write an email to my boss in Outlook", nil), ("search slack for the launch", nil), ("find a scenic drive", nil),
+            ("check the weather outlook for Berlin", nil), ("find the economic outlook for Germany", nil), ("show me the outlook for tech jobs", nil),
+            ("check the outlook for snow this weekend", nil), ("find the change in outlook for 2027", nil),
+            ("search Outlook for the invoice", "outlook_search"), ("look in Outlook for the invoice", "outlook_search"),
+            ("Outlook: any new mail?", "outlook_search"), ("does Outlook have any new mail?", "outlook_search"),
+            ("Any new mail? Outlook please.", "outlook_search"), ("show Outlook's inbox", "outlook_search"), ("look up my flight, Outlook", "outlook_search"),
+            ("what's on my calendar tomorrow? Outlook", "outlook_calendar"),
+            ("Any mail from Anna? Use Outlook", "outlook_search"), ("Outlook, when is my next flight?", "outlook_search"),
+            ("check outlook", "outlook_search"), ("any new Outlook mail?", "outlook_search"), ("check my work Outlook for the contract", "outlook_search"),
+        ]
+        for (s, want) in cases { XCTAssertEqual(AgentToolsCore.outlookTool(s, gmail: true, calendar: true), want, s) }
+        XCTAssertEqual(tool("check my Outlook inbox"), "outlook_search")
+        for s in ["Outlook: any new mail?", "does Outlook have any new mail?", "Any new mail? Outlook please.", "show Outlook's inbox", "look up my flight, Outlook"] {
+            XCTAssertEqual(tool(s), "outlook_search", s)
+            XCTAssertNil(AgentToolsCore.gmailAsk(s), s)
+        }
+        XCTAssertEqual(tool("any new mail about the economic outlook?"), "gmail_search")
+        XCTAssertEqual(tool("Any new mail? Don't use Outlook."), "gmail_search")
+        XCTAssertEqual(tool("any mail about the outlook for 2027?"), "gmail_search")
+        XCTAssertEqual(tool("any email from the bank? Outlook 2027 report"), "gmail_search")
+        XCTAssertEqual(tool("find the mail: Outlook 2027"), "gmail_search")
+        for s in ["Did Outlook get mail from the bank?", "can Outlook search my mail?", "can Outlook check my inbox?", "Did Outlook get an email from Anna?", "could Outlook find my email from Anna?"] {
+            XCTAssertEqual(tool(s), "outlook_search", s)
+        }
+        // About the program, not in the mailbox: answered from what the model knows.
+        for s in ["does Outlook support IMAP email?", "Is Outlook better than Gmail for email?", "how is Outlook different from Apple Mail?", "why can Outlook not find my email?"] {
+            XCTAssertNil(tool(s), s)
+            XCTAssertNil(tool(s, gmail: false, calendar: false), s)
+        }
+        XCTAssertEqual(tool("search my email for the weather outlook"), "gmail_search")
+        XCTAssertEqual(tool("any new email?"), "gmail_search")
+        XCTAssertEqual(tool("any new email?", gmail: false, calendar: false), "outlook_search")
+        XCTAssertEqual(tool("when is my next flight", gmail: false, calendar: false), "outlook_search")
+        XCTAssertEqual(tool("what's on my calendar tomorrow", gmail: false, calendar: false), "outlook_calendar")
+        XCTAssertNil(tool("what's on my calendar tomorrow", gmail: false, calendar: false, outlook: false))
+        XCTAssertNil(tool("search gmail for the invoice", gmail: false, calendar: false))
+        XCTAssertNil(tool("what is on my Google calendar", gmail: false, calendar: false))
+        XCTAssertTrue(AgentToolsCore.toolHint("outlook_calendar").contains("(days: how many days ahead)"))
+    }
+
+    /// The day and time in front of a question, once the system message's are old (24 Dec 2026: "tomorrow" was today).
+    func testNowLine() {
+        let berlin = TimeZone(identifier: "Europe/Berlin")!
+        var cal = Calendar(identifier: .gregorian); cal.timeZone = berlin
+        let evening = cal.date(from: DateComponents(year: 2026, month: 12, day: 19, hour: 22))!
+        _ = AgentToolsCore.systemBlock(now: evening, timeZone: berlin)
+        XCTAssertEqual(AgentToolsCore.nowLine(evening.addingTimeInterval(30), timeZone: berlin), "")
+        XCTAssertEqual(AgentToolsCore.nowLine(evening.addingTimeInterval(23 * 3600), timeZone: berlin), "[App: it is now Sunday 2026-12-20 21:00]\n")
+    }
+
+    /// New chat, or the end of an API answer, on an engine that keeps the message it read when the model opened: the model
+    /// still has yesterday's date, so the question must bring today's.
+    func testNowLineAfterAReset() {
+        let berlin = TimeZone(identifier: "Europe/Berlin")!
+        var cal = Calendar(identifier: .gregorian); cal.timeZone = berlin
+        let opened = cal.date(from: DateComponents(year: 2026, month: 12, day: 26, hour: 10))!
+        let reset = opened.addingTimeInterval(24 * 3600), asked = reset.addingTimeInterval(20)
+        func afterReset(readAgain: Bool) -> (line: String, canvas: Bool) {
+            var held = HeldSystemMessage(readAgainAtReset: readAgain)
+            _ = AgentToolsCore.systemBlock(now: opened, timeZone: berlin)
+            held.opened(canvasRule: false)
+            // Canvas was switched on meanwhile: the new message would have its rule.
+            let canvas = held.afterReset { _ = AgentToolsCore.systemBlock(now: reset, timeZone: berlin); return true }
+            return (AgentToolsCore.nowLine(asked, timeZone: berlin), canvas)
+        }
+        let kept = afterReset(readAgain: false)
+        XCTAssertEqual(kept.line, "[App: it is now Sunday 2026-12-27 10:00]\n")
+        XCTAssertFalse(kept.canvas, "the page rule still has to go with the question")
+        let fresh = afterReset(readAgain: true)
+        XCTAssertEqual(fresh.line, "")
+        XCTAssertTrue(fresh.canvas)
+    }
+
+    /// The rule the model opened with is there again after a reset, also when Canvas was switched off since.
+    func testCanvasRuleOfTheOpenedModelComesBack() {
+        var held = HeldSystemMessage(readAgainAtReset: false)
+        held.opened(canvasRule: true)
+        XCTAssertTrue(held.afterReset { false })
+        held.opened(canvasRule: false)
+        XCTAssertFalse(held.afterReset { true })
+    }
+
     func testGmailAsk() {
         XCTAssertEqual(AgentToolsCore.gmailAsk("search gmail for my next flight"), "flight")
+        XCTAssertNotNil(AgentToolsCore.gmailAsk("search gmail for my next flight, no rush"))
+        XCTAssertNil(AgentToolsCore.gmailAsk("find my next flight, no gmail"))
         XCTAssertEqual(AgentToolsCore.gmailAsk("Search Gmail for my next flight."), "flight")
         XCTAssertEqual(AgentToolsCore.gmailAsk("search for flight in gmail"), "flight")
         XCTAssertEqual(AgentToolsCore.gmailAsk("please check my inbox for the invoice from the bank"), "invoice bank")
@@ -146,7 +365,7 @@ final class AgentToolsCoreTests: XCTestCase {
         XCTAssertEqual(AgentToolsCore.gmailAsk("look up my hotel booking"), "hotel booking")
         XCTAssertEqual(AgentToolsCore.gmailAsk("what is my next flight today"), "flight")
         XCTAssertEqual(AgentToolsCore.gmailAsk("search gmail for my next flight today"), "flight")
-        // Only the user's own things that come by email, and never against their word (codexmb's cases, 20 Dec 2026).
+        // Only the user's own things that come by email, and never against their word (a reviewer's cases, 20 Dec 2026).
         for s in ["check my calendar", "find my phone", "search the web for my name", "search for flights to Rome",
                   "what is my name", "when is my next meeting on the calendar", "find my notes about the trip",
                   "Check my flight without using Gmail", "Check my battery", "Check my code for errors",
@@ -248,6 +467,229 @@ final class AgentToolsCoreTests: XCTestCase {
         XCTAssertTrue(AgentToolsCore.claimsAction("I just texted Anna."))
         XCTAssertFalse(AgentToolsCore.claimsAction("Helsinki is the capital of Finland."))
         XCTAssertFalse(AgentToolsCore.claimsAction("To set a timer, tap the Clock app."))
+    }
+
+    /// Only a claim of what the user asked for makes the app ask for the call (24 Dec 2026: stories got it too). The same
+    /// sentences as AgentToolsParseTest.java, and the iPhone's calls and shortcuts.
+    func testClaimsNeedARequest() {
+        let plainAnswers = [
+            ("add more detail to the second paragraph", "I've added more detail to the second paragraph."),
+            ("write a short story about a fox", "I've created a short story for you:"),
+            ("when is the next Eurovision", "The event is scheduled for May 2027 in Paris."),
+            ("teach me Spanish", "I have started with the basics."),
+            ("how do I set a timer in Clock?", "Tap Start and the timer is set."),
+            ("How do I open Clock and set a timer?", "Open Clock, tap Start and the timer is set."),
+            ("Add a scene where they meet on Sunday", "I've added a scene where they meet on Sunday."),
+            ("make the meeting scene funnier", "I've added more jokes to the meeting scene."),
+            ("add a pause button", "I've added a pause button to the timer."),
+            ("add a lap counter", "I've added a lap counter to the timer."),
+            ("put the days of the week in a table, starting Monday", "I've added a row for each day."),
+            ("Write an email to my boss I can send today", "I've added a polite greeting."),
+            ("make a timer app", "I've created a timer app for you."),
+            ("write a story about an alarm clock", "I've created a story about an alarm clock."),
+            ("make a countdown timer in HTML", "I've created a countdown timer.\n```html\n<html></html>\n```"),
+            ("write a poem about the sea", "I've called it 'Tide'."),
+            ("what do you call a baby fox", "I have called it a kit."),
+            ("Plan a day in Rome for us, starting at 9", "I've added a lunch break near the Pantheon."),
+            ("Make a schedule for my study day starting at 8", "I've set aside an hour for lunch."),
+            ("Tell the difference between a crow and a raven", "I've noted the main ones."),
+            ("Can you keep the tone formal? Rewrite my text", "I've set a formal tone."),
+            ("Keep it short", "I've noted the main points."),
+            ("Rewrite the sentence in the passive voice", "I've set the voice to passive."),
+            ("Write a story about two friends", "\"I've sent Mia a message,\" he said."),
+            ("Add a meeting on Sunday to the story", "I've added a meeting on Sunday."),
+            ("Plan a day in Rome", "I've added a visit to the Forum at 10."),
+            // A question about something done before, a plan, a sentence to translate or an example.
+            ("Did you add the dentist?", "Yes, I've added the dentist appointment for Friday."),
+            ("Did you tell Anna?", "Yes, I've sent Anna a message."),
+            ("Have you told Anna?", "Yes, I've sent Anna a message."),
+            ("Is the voice male now?", "Yes, I've set the voice to male."),
+            ("Make a weekly plan for my team", "I've added a meeting on Monday."),
+            ("Help me plan my wedding", "I've added a visit to the venue on Friday."),
+            ("Plan three days in Rome", "I've added a visit to the Vatican on Tuesday."),
+            ("Create an agenda for the offsite", "I've scheduled a kick-off meeting at 9."),
+            ("What is 'Ich habe Anna eine Nachricht geschickt' in English?", "It means \"I have sent Anna a message.\""),
+            ("Put it in English, please", "\"I have sent Anna a message.\""),
+            ("And in Finnish it is a perfect tense?", "Yes, like 'I've sent Anna a message.' in English."),
+            ("Give me an example of the present perfect", "I have sent Anna a message."),
+            ("Übersetze ins Englische: Ich habe Anna eine Nachricht geschickt", "I have sent Anna a message."),
+            ("Käännä englanniksi: Olen lähettänyt Annalle viestin", "I have sent Anna a message."),
+        ]
+        for (request, reply) in plainAnswers { XCTAssertFalse(AgentToolsCore.claimsAction(request: request, reply: reply), reply) }
+        let claimed = [
+            ("Remember my bike lock code is 4512", "I've saved your bike lock code."),
+            ("set a timer for 10 minutes", "I've started a 10 minute timer."),
+            ("make it 10 minutes", "I've set the timer for 10 minutes."),
+            ("add dentist tomorrow at 10", "I've added the dentist to your calendar."),
+            ("Text Anna that I am late", "I've sent the message to Anna."),
+            ("wake me at 7", "Your alarm is set for 7:00."),
+            ("can you remind me to buy milk", "I've noted that."),
+            ("yes please", "Done. The reminder has been set."),
+            ("What about a timer for 10 minutes?", "I've set a timer for 10 minutes."),
+            ("How about a timer for 5 minutes?", "I've started a 5 minute timer."),
+            ("Is it possible to set an alarm for 7?", "Yes, I've set an alarm for 7:00."),
+            ("Is it possible to set an alarm for 7?", "Yes. Your alarm is set for 7:00."),
+            ("What a day. Remind me to call mum at 6", "I've set a reminder to call your mum at 6."),
+            ("Tell Anna I am late", "I've texted Anna that you are late."),
+            ("Let Anna know I am late", "I've sent Anna a message."),
+            ("Write down my locker code 4512", "I've saved your locker code."),
+            ("Keep my locker code 4512", "I've noted your locker code."),
+            ("Add milk to my shopping list", "I've added milk to your shopping list."),
+            ("What's the weather tomorrow, and set an alarm for 7", "It will rain. Your alarm is set for 7:00."),
+            ("put milk on my shopping list", "I've added milk."),
+            ("add dentist tomorrow at 10", "I've added the dentist for tomorrow."),
+            ("call Margit", "I'm calling Margit now."),
+            ("Please call Margit", "I've called Margit."),
+            ("give Margit a call", "I'm calling Margit."),
+            ("run my Morning routine", "I've run your Morning routine."),
+            ("start the Lights shortcut", "The shortcut has been run."),
+            // Settings, places, replies and meetings (24 Dec 2026).
+            ("Set the voice to male", "I've set the voice to male."),
+            ("Turn on canvas", "I've set Canvas to on."),
+            ("Reply to Anna that I am late", "I've sent Anna a message."),
+            ("Write to Anna that I am late", "I've sent Anna a message."),
+            ("Ask Anna if she is coming", "I've sent Anna a message."),
+            ("Ask Anna if she is coming", "I've messaged Anna."),
+            ("Tell the team that I am late", "I've messaged the team."),
+            ("Schedule a meeting with the code review team tomorrow at 10", "I've scheduled the code review meeting for tomorrow at 10:00."),
+            ("Dentist on Friday at 10", "I've added your dentist appointment for Friday at 10:00."),
+            ("Mark this place as home", "I've saved this place as home."),
+            ("Keep the door code 4512", "I've saved the door code."),
+            ("I parked here", "I've noted your parking spot."),
+            ("Write a message to Anna that I'm late", "I've sent Anna a message."),
+            ("Write Anna a message that I'm late", "I've sent Anna a message."),
+            ("Reply to my boss that I'm ill", "I've messaged your boss."),
+            ("Ask my wife if she is home", "I've messaged your wife."),
+            ("plan dinner with Anna tomorrow at 7", "I've scheduled dinner with Anna for tomorrow."),
+            ("create lunch with Tom at 12", "I've scheduled lunch with Tom."),
+            ("make an entry for gym at 7", "I've added gym."),
+            ("Tell the landlord the heating is broken", "I've messaged the landlord."),
+            ("Schedule a meeting with Anna to plan the trip", "I've scheduled a meeting with Anna for Monday."),
+            ("Set up a meeting to make a plan for the party on Monday at 10", "I've scheduled the meeting for Monday."),
+            ("Set an appointment to make an outline with Tom", "I've scheduled the appointment for Monday."),
+            ("Keep the milk on my list", "I've added milk."),
+            ("I want the dentist on my schedule for Friday", "I've added your dentist appointment for Friday."),
+            ("Set an alarm for 7", "\"I've set an alarm for 7.\""),
+        ]
+        for (request, reply) in claimed { XCTAssertTrue(AgentToolsCore.claimsAction(request: request, reply: reply), reply) }
+        // After a look-up: what it found is no claim, "I've set an alarm" still is.
+        XCTAssertTrue(AgentToolsCore.claimsAction(request: "What's the weather tomorrow, and set an alarm for 7", reply: "It will rain. I've set an alarm for 7:00.", lookedUp: true))
+        XCTAssertFalse(AgentToolsCore.claimsAction(request: "check my calendar for the event", reply: "The event is scheduled for 10:00.", lookedUp: true))
+        XCTAssertFalse(AgentToolsCore.claimsAction(request: "when is my dentist appointment", reply: "Your calendar event is set for 10:00.", lookedUp: true))
+        XCTAssertFalse(AgentToolsCore.anyAction(["web_search|query=rain", "gmail_search|"]))
+        XCTAssertTrue(AgentToolsCore.anyAction(["web_search|query=rain", "set_alarm|time=07:00"]))
+    }
+
+    /// The same question in other words, with something said before it, and in other languages.
+    func testAskingInOtherWordsWhetherItWasDone() {
+        let calendar = ["You put it on my calendar?", "So you put it on my calendar?", "Oh, did you add it to my calendar?", "Perfect, did you add it to my calendar?",
+                        "Alright, did you add it to my calendar?", "Thank you, did you add it to my calendar?", "Yes, did you add it to my calendar?", "Hmm, did you add it to my calendar?",
+                        "By the way, did you put it on my calendar?", "by the way did you put it on my calendar", "Just checking, did you add it to my calendar?", "And you did put it on my calendar?",
+                        "Oh wait, one more thing: did you put it on my calendar?", "Great! You put it on my calendar?", "The dentist on Friday, did you add it to my calendar?",
+                        "You already put it on my calendar?", "I thought you put it on my calendar", "Can I ask if you put it on my calendar?", "I want to know if you put it on my calendar",
+                        "Remind me, did you put it on my calendar?", "Who put it on my calendar?", "Did it get put on my calendar?"]
+        let asked = calendar + ["You added it to my calendar?", "So it's in my calendar?", "The flight is in my calendar?", "Already in my calendar?", "In my calendar already?", "Added to my calendar?",
+                                "Do you know if it's in my calendar?", "Do you remember if you added it to my calendar?", "Can you confirm you added it to my calendar?", "Can you tell me when you added it?",
+                                "In which calendar did you add it?", "Did you add it to my calendar? Otherwise I will forget it", "Did you add it? I need to know.", "Did you add it? I can't remember.", "Are you sure?", "Did you?",
+                                "Is there an alarm for 7?", "Do I have a timer running?", "I wonder if you added it",
+                                "Du hast es eingetragen?", "Lisäsit sen kalenteriin?", "Se on kalenterissa?", "Sag mal, hast du es eingetragen?", "Kiitos, tallensitko sen?",
+                                "Har du lagt in det i min kalender?", "La du in det?", "Finns det i min kalender?", "¿Lo has añadido a mi calendario?", "¿Lo añadiste?", "¿Está en mi calendario?",
+                                "Tu l'as ajouté à mon calendrier ?", "L’as-tu ajouté ?", "Est-ce que tu l'as ajouté ?", "Vous l'avez enregistré ?", "L'hai aggiunto al mio calendario?", "Hai salvato l'evento?", "È nel mio calendario?"]
+        for s in asked {
+            for reply in ["Yes, I've added it to your calendar.", "Yes. The event has been added to your calendar."] { XCTAssertFalse(AgentToolsCore.claimsAction(request: s, reply: reply), s) }
+            for on in [false, true] { XCTAssertNotEqual(AgentToolsCore.serviceTool(s, gmail: on, calendar: on, drive: on, slack: on, outlook: false), "add_event", s) }
+        }
+        for s in calendar { XCTAssertNil(AgentToolsCore.serviceTool(s, gmail: false, calendar: false, drive: false, slack: false), s) }
+        XCTAssertNil(AgentToolsCore.serviceTool("Did you add it to my calendar and will you remind me?", gmail: false, calendar: false, drive: false, slack: false))
+        // A question for something, or one with a request after it.
+        for s in ["Is it raining, if so set an alarm for 7", "Is it raining tomorrow and if yes wake me at 6", "Did you hear me, set an alarm for 7", "Did you hear me, alarm for 7", "Did you set the alarm? I need one for 7",
+                  "Is my alarm set for 7? I need it for 6", "Didn't I tell you to set an alarm for 7?", "Is it too much to ask to have an alarm at 7?", "Is it too much to ask to have an alarm set at 7?",
+                  "Hast du einen Wecker für 7 Uhr?", "Ist es spät? Dann Wecker auf 7", "Hast du es eingetragen? Dann Wecker auf 7", "Kuulitko? Herätys kello 7", "Is it raining?", "Did you add it? I'd like an alarm for 7",
+                  "Did you add it and could you set an alarm for 7?", "You put an alarm for 7, ok?", "Do you remember I asked you to set an alarm for 7", "Did you add it? The alarm as well please", "¿Lo has añadido? Si no, añádelo", "Tu l'as ajouté ? Sinon ajoute-le"] {
+            XCTAssertTrue(AgentToolsCore.claimsAction(request: s, reply: "I've set an alarm for 7:00."), s)
+        }
+        for s in ["You send Anna a message, right?", "Did you see Anna's message, reply that I'm late", "Is Anna home, if not text her that I'm late"] {
+            XCTAssertTrue(AgentToolsCore.claimsAction(request: s, reply: "I've sent Anna a message."), s)
+        }
+        for s in ["Tell me when it is added to my calendar", "Let me know when you added it to my calendar", "See that it's put on my calendar", "Make sure you put it on my calendar", "If you know the day, put it on my calendar", "If it is on Friday, you put it on my calendar, right?"] {
+            XCTAssertTrue(AgentToolsCore.claimsAction(request: s, reply: "I've added it to your calendar."), s)
+        }
+        XCTAssertTrue(AgentToolsCore.claimsAction(request: "Did you add it? I still need it in my calendar", reply: "Yes, I've added it to your calendar."))
+        for s in ["Is my flight on Tuesday, put it on my calendar", "Did you see the invite, put it on my calendar", "Do I have a flight next week, put it on my calendar", "Is it on Friday, if so add it to my calendar",
+                  "Do I have time on Friday, schedule the dentist in my calendar", "Do you have the flight, save it in my calendar", "Didn't I ask you to add it to my calendar?", "You put it on my calendar, ok?",
+                  "Did you add the flight, and put the dentist on my calendar"] {
+            for on in [false, true] { XCTAssertEqual(AgentToolsCore.serviceTool(s, gmail: on, calendar: on, drive: false, slack: false), "add_event", s) }
+            XCTAssertTrue(AgentToolsCore.claimsAction(request: s, reply: "I've added it to your calendar."), s)
+        }
+        for s in ["Did Tom reply, message him on Slack that I'm late", "Do you see Tom's message, reply to him on Slack"] {
+            XCTAssertEqual(AgentToolsCore.serviceTool(s, gmail: false, calendar: false, drive: false, slack: true), "slack_send", s)
+        }
+        XCTAssertEqual(AgentToolsCore.serviceTool("Did Tom send the message on Slack?", gmail: false, calendar: false, drive: false, slack: true), "slack_search")
+    }
+
+    /// Whatever the question and the model made of it: an event this chat has saved is not saved again.
+    func testAnEventIsSavedOnce() {
+        let notes = ["📅 Flight LF718 to Rome, Tue 22 Dec 14:30: adding to Calendar…", "📅 Flight LF718 to Rome, Tue 22 Dec 14:30: added to Calendar"]
+        func again(_ title: String, _ start: String, _ notes: [String], _ request: String = "Zit het in mijn agenda?") -> Bool {
+            AgentToolsCore.addedBefore(AgentToolsCore.Call(name: "add_event", args: ["title": title, "start": start]), request: request, notes: notes) != nil
+        }
+        XCTAssertTrue(again("Flight LF718 to Rome", "2026-12-22 14:30", notes))
+        XCTAssertTrue(again("flight LF718", "2026-12-22 14:30", notes))
+        XCTAssertTrue(again("Flight LF718 to Rome", "2026-12-22 14:30", notes, "Did you add it again?"))
+        XCTAssertFalse(again("Flight LF718 to Rome", "2026-12-22 14:30", notes, "I deleted it, add it again"))
+        XCTAssertFalse(again("Flight LF718 to Rome", "2026-12-23 14:30", notes))
+        XCTAssertFalse(again("Dentist", "2026-12-22 14:30", notes))
+        // Not saved yet: the editor was opened, or nothing was added.
+        XCTAssertFalse(again("Flight LF718 to Rome", "2026-12-22 14:30", ["📅 Flight LF718 to Rome, Tue 22 Dec 14:30: opened Calendar, tap Add"]))
+        XCTAssertFalse(again("Flight LF718 to Rome", "2026-12-22 14:30", []))
+        XCTAssertNil(AgentToolsCore.addedBefore(AgentToolsCore.Call(name: "set_alarm", args: ["time": "14:30"]), request: "", notes: notes))
+    }
+
+    /// The event was added earlier in the chat. A question whether it was done is no reason to do it again: the app pushed
+    /// the model to call add_event, or named add_event to it, and a second event was saved (24 Dec 2026).
+    func testAskingWhetherItWasDoneDoesNothing() {
+        let reply = "Yes, I've added it to your calendar."
+        let asked = ["Did you add it?", "Have you saved it?", "Is it in my calendar?", "did you add it", "So did you add it to my calendar?", "Hey, did you add it?",
+                     "Thanks! Did you add it to my calendar?", "Didn't you add it to my calendar?", "Haven’t you added it yet?", "Has it been added to my calendar?",
+                     "Was the flight saved to my calendar?", "Did the event get added to my calendar?", "Did you add the dentist and set the alarm?",
+                     "Are you sure you added it to my calendar?", "You added it to my calendar, right?", "It's in my calendar, right?", "Do I have it in my calendar?",
+                     "Can you check if you added it to my calendar?", "Tell me if you added it", "Did you add it to my calendar? I can't see it.", "When did you add it to my calendar?",
+                     "Where did you save it?", "Did you add it? Please answer yes or no", "Is it done?", "What did you add to my calendar?", "Have the flights been added to my calendar?",
+                     // Finnish and German.
+                     "Lisäsitkö sen?", "Lisäsitkö sen kalenteriin?", "Laitoitko sen kalenteriin", "Oletko tallentanut sen?", "Ootko lisänny sen?", "Onko se kalenterissa?", "Onks se mun kalenterissa",
+                     "Kiitos! Tallensitko sen?", "Tallennettiinko se?", "Menikö se kalenteriin?", "Joko lisäsit sen?", "Lisäsit sen kalenteriin, eikö niin?", "Etkö lisännyt sitä?", "Milloin lisäsit sen?",
+                     "Hast du es eingetragen?", "Hast du ihn in meinen Kalender eingetragen?", "Haben Sie es gespeichert?", "Ist es in meinem Kalender?", "Steht der Termin in meinem Kalender?",
+                     "Wurde der Termin gespeichert?", "Danke! Hast du es gespeichert?", "Du hast es eingetragen, oder?", "Wann hast du es eingetragen?", "Bist du sicher, dass du es eingetragen hast?", "Hast du es schon hinzugefügt?"]
+        for s in asked {
+            for lookedUp in [false, true] {
+                XCTAssertFalse(AgentToolsCore.claimsAction(request: s, reply: reply, lookedUp: lookedUp), s)
+                XCTAssertFalse(AgentToolsCore.claimsAction(request: s, reply: "Yes, I've set an alarm for 7:00.", lookedUp: lookedUp), s)
+                XCTAssertFalse(AgentToolsCore.claimsAction(request: s, reply: "Yes. The event has been added to your calendar.", lookedUp: lookedUp), s)
+            }
+            for connected in [false, true] {
+                for outlook in [false, true] {
+                    let tool = AgentToolsCore.serviceTool(s, gmail: connected, calendar: connected, drive: connected, slack: connected, outlook: outlook)
+                    XCTAssertFalse(tool == "add_event" || tool == "slack_send", s)
+                }
+            }
+        }
+        // With the calendar connected it is looked up.
+        XCTAssertEqual(AgentToolsCore.serviceTool("Did you add it to my calendar?", gmail: false, calendar: true, drive: false, slack: false), "calendar_events")
+        XCTAssertEqual(AgentToolsCore.serviceTool("Did you send the message on Slack?", gmail: false, calendar: false, drive: false, slack: true), "slack_search")
+        // More than the question: something is still to be done.
+        for s in ["Did you add it? If not, add it now.", "Did you add it? Please add it to my calendar.", "Did you add it, if not do it", "Did you add it? Set an alarm for 7 too",
+                  "Did you add it, and can you set an alarm for 7", "Did you hear me? Add the dentist to my calendar", "Is it possible to set an alarm for 7?", "Is it OK to add it to my calendar?",
+                  "Can you add it to my calendar?", "Will you add it to my calendar?", "Have it added to my calendar", "Add it to my calendar, ok?", "Why didn't you add it to my calendar?",
+                  "Have you got a timer for 10 minutes?", "Are you able to add it to my calendar?", "You didn't add it to my calendar",
+                  "You can add it to my calendar, right?", "Is it too late to set an alarm for 7?", "It's on Friday at 10, add it to my calendar, right?", "Has the meeting moved? Change it in my calendar",
+                  "Lisäsitkö sen? Jos et, lisää se nyt", "Voitko lisätä sen kalenteriin?", "Voisitko lisätä sen kalenteriin?", "Lisäisitkö sen kalenteriin?", "Lisäätkö sen kalenteriin?", "Laitatko herätyksen seitsemäksi?",
+                  "Viitsitkö lisätä sen?", "Onko mahdollista lisätä se kalenteriin?",
+                  "Hast du es eingetragen? Wenn nicht, trag es ein", "Kannst du es eintragen?", "Ist es möglich, es einzutragen?", "Trägst du es ein?", "Du trägst es ein, oder?", "Laitat sen kalenteriin, vai?"] {
+            XCTAssertTrue(AgentToolsCore.claimsAction(request: s, reply: reply), s)
+        }
+        for s in ["Can you add it to my calendar?", "Will you add it to my calendar?", "Did you hear me? Add the dentist to my calendar", "Is it OK to add it to my calendar?"] {
+            XCTAssertEqual(AgentToolsCore.serviceTool(s, gmail: false, calendar: false, drive: false, slack: false), "add_event", s)
+        }
     }
 
     func testValidateTimer() {
@@ -445,5 +887,79 @@ final class AgentToolsCoreTests: XCTestCase {
         XCTAssertEqual(AgentToolsCore.validate(AgentToolsCore.Call(name: "remind_at_place", args: ["place": "home", "text": "Water the plants"])),
                        .success(.remindAtPlace(place: "home", text: "Water the plants")))
         if case .success = AgentToolsCore.validate(AgentToolsCore.Call(name: "remind_at_place", args: ["place": "home"])) { XCTFail("needs text") }
+    }
+
+    func testTheFormOfACallGoesWithARequestForAPhoneTool() {
+        for q in ["Remember that my test bicycle is green", "Set a timer for 3 minutes", "Wake me up at 7", "Text Anna that I am late",
+                  "Add dentist tomorrow at 10 to my calendar", "Note that the door code is 4411", "Remind me to call mom at 18:00", "Tell Anna I am late",
+                  "Laita ajastin viideksi minuutiksi", "Muista että autoni on kerroksessa 2", "Herätys kello 6.45", "Lähetä Annalle viesti",
+                  "Kerro Annalle että olen myöhässä", "Merk dir, dass mein Fahrrad blau ist", "Weck mich um 6 Uhr 15", "Erinnere mich morgen an den Arzt"] {
+            XCTAssertTrue(AgentToolsCore.mayAskTool(q), q)
+        }
+        for q in ["What is the capital of Finland?", "Tell me a joke", "Kerro minulle vitsi", "Miksi taivas on sininen?", "What is 17 times 23?",
+                  "How long should I boil an egg?", "Was ist die Hauptstadt von Norwegen?", "Thanks!", "Who was Wakefield?"] {
+            XCTAssertFalse(AgentToolsCore.mayAskTool(q), q)
+        }
+        let form = AgentToolsCore.callForm.replacingOccurrences(of: "function=name", with: "function=save_note")
+            .replacingOccurrences(of: "parameter=name", with: "parameter=text").replacingOccurrences(of: "value", with: "My bicycle is green")
+        XCTAssertEqual(AgentToolsCore.parse(form).calls.first?.args["text"], "My bicycle is green")
+        for order in ["Set a timer for 3 minutes", "Please set an alarm for 6:30", "Timer 10 minutes please", "Wake me up at 7", "Remind me to call mom at 18:00", "Remember that my test bicycle is green", "Note that the door code is 4411", "Text Anna that I am late", "Add dentist tomorrow at 10 to my calendar", "Save a note: buy milk", "Jot down that the car is on level 4", "Message Tom: running late, start without me", "Laita ajastin viideksi minuutiksi", "Muista että autoni on hallissa", "Herätys kello 6.45", "Lähetä Annalle viesti että olen myöhässä", "Stell einen Timer auf 8 Minuten", "Merk dir, dass mein Fahrrad blau ist", "Weck mich um 6 Uhr 15"] {
+            XCTAssertEqual(AgentToolsCore.hint(for: order), AgentToolsCore.sureHint, order)
+        }
+        for maybe in ["Do you remember the movie Titanic?", "Why did my timer not ring yesterday?", "What is an alarm clock?", "Write a text about dogs", "Remember the Alamo, what was it?", "How do I set a timer on an iPhone?", "Can you wake me in 20 minutes?", "Write a note about the history of alarms", "What did I ask you to remember about my bicycle?", "Send me a poem about alarms", "Text about a timer"] {
+            XCTAssertEqual(AgentToolsCore.hint(for: maybe), AgentToolsCore.callHint, maybe)
+        }
+        XCTAssertEqual(AgentToolsCore.hint(for: "What is the capital of Finland?"), "")
+        XCTAssertTrue(AgentToolsCore.callHint.contains(AgentToolsCore.callForm) && AgentToolsCore.nudge.contains(AgentToolsCore.callForm))
+    }
+
+    /// The five newest notes with "the" or "for" pushed the right one out.
+    func testTheBestNoteComesBeforeNewerOnes() throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let store = NotesStore(fileURL: dir.appendingPathComponent("notes.json"))
+        for note in ["The wifi password is Kiosk77", "The blue pen is for Anna", "Rent for the flat is due on the 3rd", "The dentist is on Main Street",
+                     "Cake for the party", "The garage code is 1212", "Milk and bread"] { _ = try store.save(note) }
+        for q in ["password for the wifi", "what is the wifi password", "wifi password"] {
+            let lines = store.search(q).forModel.components(separatedBy: "\n")
+            XCTAssertEqual(lines[1], "- The wifi password is Kiosk77", q)
+            XCTAssertLessThanOrEqual(lines.count, 6)
+            XCTAssertFalse(lines.contains("- Milk and bread"), q)
+        }
+        // Equal notes: the newest first. An empty query: the newest five.
+        XCTAssertEqual(store.search("the").forModel.components(separatedBy: "\n")[1], "- The garage code is 1212")
+        XCTAssertEqual(store.search("").forModel.components(separatedBy: "\n").dropFirst().first, "- Milk and bread")
+    }
+
+    func testAnAppSearchKeepsItsSigns() {
+        XCTAssertEqual(AgentToolsCore.openApp("Open Chrome and search for black & decker")?.url, "googlechromes://www.google.com/search?q=black%20%26%20decker")
+        XCTAssertEqual(AgentToolsCore.openApp("Open YouTube and search for tom & jerry")?.url, "youtube://www.youtube.com/results?search_query=tom%20%26%20jerry")
+        XCTAssertEqual(AgentToolsCore.openApp("open maps and find h&m")?.url, "maps://?q=h%26m")
+        XCTAssertEqual(AgentToolsCore.openApp("open Chrome and search for c++ tutorial")?.url, "googlechromes://www.google.com/search?q=c%2B%2B%20tutorial")
+        XCTAssertEqual(AgentToolsCore.openApp("open google maps and find café 東京")?.url, "comgooglemaps://?q=caf%C3%A9%20%E6%9D%B1%E4%BA%AC")
+    }
+
+    func testShortWordsFindTheirNote() throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let store = NotesStore(fileURL: dir.appendingPathComponent("notes.json"))
+        _ = try store.save("The TV pin is in the drawer")
+        for i in 1...6 { _ = try store.save("Shopping list number \(i) for the week") }
+        XCTAssertTrue(store.search("TV").forModel.contains("drawer"))
+        XCTAssertTrue(store.search("my TV").forModel.contains("drawer"))
+        XCTAssertFalse(store.search("TV").forModel.contains("Shopping"))
+        _ = try store.save("\u{6211}\u{7684}\u{96FB}\u{8A71}\u{865F}\u{78BC}\u{662F} 5")
+        XCTAssertTrue(store.search("\u{96FB}\u{8A71}").forModel.contains("5"))
+        XCTAssertTrue(store.search("\u{96FB}\u{8A71}\u{865F}\u{78BC}").forModel.contains("5"))
+        _ = try store.save("Our trip to K\u{F6}ln is on Friday")
+        XCTAssertFalse(store.search("\u{F6}l").forModel.contains("trip"))
+        _ = try store.save("Koodi on y\u{F6}ll\u{E4} 4711")
+        XCTAssertTrue(store.search("y\u{F6}").forModel.contains("4711"))
+        _ = try store.save("\u{C5C4}\u{B9C8} \u{C804}\u{D654}\u{BC88}\u{D638}\u{B294} 5551234")
+        XCTAssertTrue(store.search("\u{C804}\u{D654}").forModel.contains("5551234"))
+        _ = try store.save("The PCs are in the cellar")
+        XCTAssertTrue(store.search("PC").forModel.contains("cellar"))
+        XCTAssertEqual(store.search("CD").forModel, "No saved note matches.")
+        XCTAssertEqual(store.search(" ").forModel.components(separatedBy: "\n").count, 6)
     }
 }

@@ -6,7 +6,7 @@ enum SpokenNumbers {
         let formatter = NumberFormatter()
         formatter.locale = Locale(identifier: "en_US")
         formatter.numberStyle = .spellOut
-        guard let find = try? NSRegularExpression(pattern: #"(?<![\w.,])(\$|€|£)?(\d{1,3}(?:,\d{3})+|\d+)(\.\d+)?(%|°C|°F|°)?(?![\w])"#) else { return text }
+        guard let find = try? NSRegularExpression(pattern: #"(?<![\w.,])(\$|€|£)?(\d{1,3}(?:,\d{3})+|\d+)(\.\d+)?(%|°C|°F|°)?(?![\w])((?<=[\d]) (?:thousand|million|billion|trillion)\b)?"#) else { return text }
         var out = text
         for m in find.matches(in: text, range: NSRange(text.startIndex..., in: text)).reversed() {
             func part(_ i: Int) -> String { Range(m.range(at: i), in: text).map { String(text[$0]) } ?? "" }
@@ -18,10 +18,13 @@ enum SpokenNumbers {
                 said += " point " + part(3).dropFirst().compactMap { $0.wholeNumberValue }
                     .compactMap { formatter.string(from: $0 as NSNumber) }.joined(separator: " ")
             }
+            // "$5 million" is "five million dollars".
+            said += part(5)
+            let one = n == 1 && part(3).isEmpty && part(5).isEmpty
             switch part(1) {
-            case "$": said += n == 1 && part(3).isEmpty ? " dollar" : " dollars"
-            case "€": said += n == 1 && part(3).isEmpty ? " euro" : " euros"
-            case "£": said += n == 1 && part(3).isEmpty ? " pound" : " pounds"
+            case "$": said += one ? " dollar" : " dollars"
+            case "€": said += one ? " euro" : " euros"
+            case "£": said += one ? " pound" : " pounds"
             default: break
             }
             switch part(4) {

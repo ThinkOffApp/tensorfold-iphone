@@ -13,85 +13,133 @@ enum SlackCore {
     """
     static func handles(_ name: String) -> Bool { name == "slack_search" || name == "slack_read" || name == "slack_send" }
 
-    /// "#Team", "team", "my team" or an id like C0123ABCD: what chat.postMessage takes, or nil. Names are Slack's own lower-case
+    /// "#Team", "team", "my team", "#team." or an id like C0123ABCD: what chat.postMessage takes, or nil. Names are Slack's own lower-case
     /// characters, ids its upper-case ones.
     static func channel(_ raw: String) -> String? {
         let t = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         if t.range(of: #"^[CGD][A-Z0-9]{6,20}$"#, options: .regularExpression) != nil { return t }
         var name = (t.hasPrefix("#") ? String(t.dropFirst()) : t).lowercased()
-        if name.hasPrefix("my ") { name = String(name.dropFirst(3)).trimmingCharacters(in: .whitespaces) }
-        else if name.hasPrefix("the ") { name = String(name.dropFirst(4)).trimmingCharacters(in: .whitespaces) }
+        name = name.replacingOccurrences(of: #"^(?:my|the|our)\s+|\.+$"#, with: "", options: .regularExpression)
         guard name.range(of: #"^[a-z0-9][a-z0-9._-]{0,79}$"#, options: .regularExpression) != nil else { return nil }
         return "#" + name
     }
 
-    private static let namedChannelRegex = try! NSRegularExpression(
-        pattern: #"(?:#([a-z0-9][a-z0-9._-]{0,79})|\b(?:to|in|on)\s+(?:the\s+|my\s+)?([a-z0-9][a-z0-9._-]{0,79})\s+channel\b)"#,
-        options: [.caseInsensitive]
-    )
-    private static let namedTeamRegex = try! NSRegularExpression(
-        pattern: #"\b(?:tell|message|ping|notify|text|send)\s+(?:to\s+)?(?:(?:my|the|our)\s+)?(team)\b|\b(?:to|in|on)\s+(?:my|the|our)\s+(team)\b"#,
-        options: [.caseInsensitive]
-    )
+    private static func regex(_ pattern: String) -> NSRegularExpression {
+        try! NSRegularExpression(pattern: pattern, options: [.caseInsensitive])
+    }
+    private static func whole(_ s: String) -> NSRange { NSRange(location: 0, length: (s as NSString).length) }
 
-    /// The Slack channel the user's own words name ("#team", "the general channel", "my team"), else nil.
-    /// Mirrors Android `BridgesCore.slackChannelNamed` (72d9538): when the user names one, the card uses it
-    /// whatever channel the model picked.
-    static func channelNamed(in prompt: String) -> String? {
-        let ns = prompt as NSString
-        let whole = NSRange(location: 0, length: ns.length)
-        if let m = namedChannelRegex.firstMatch(in: prompt, options: [], range: whole) {
-            let raw = m.range(at: 1).location != NSNotFound ? ns.substring(with: m.range(at: 1))
-                : (m.range(at: 2).location != NSNotFound ? ns.substring(with: m.range(at: 2)) : "")
-            return channel(raw)
-        }
-        if namedTeamRegex.firstMatch(in: prompt, options: [], range: whole) != nil {
-            return "#team"
-        }
-        return nil
+    // Which Slack channel. The model reads the request, the app only checks it with one loose list of names. The same
+    // rules as Android's BridgesCore.
+    private static let namePattern = #"([a-z0-9](?:[a-z0-9._-]*[a-z0-9_-])?)(?![\p{L}\p{N}_-])"#
+    /// Anything that looks like a channel, in groups 2 to 4: "#team" without the full stop after it, "the general channel",
+    /// "my team". Group 1: the message begins with it ("that #dev is down").
+    private static let channelRegex = regex(#"((?:\b(?:that|saying|says)\s|:)\s*)?(?:(?<![\p{L}\p{N}/&])#"# + namePattern
+        + #"|\b(?:the|my|our|an?|to|in|on|tell|message|ping|notify)\s+(?!(?:the|my|our|your|their|an?|this|that|slack|same|other|another|different|new|right|wrong|whole|any|every|each|which|what)\s)"#
+        + namePattern + #"\s+channel\b|\b(?:my|our|the|to|tell|message)\s+(team)(?![\p{L}\p{N}_-]))"#)
+    private static let quotedRegex = regex(#"["“]([^"”]*)["”]|(?<![a-z0-9])['‘]([^'’]*)['’](?![a-z0-9])"#)
+    private static let textRegex = try! NSRegularExpression(
+        pattern: #"(?:\b(?:that|saying|says)\b|:(?!\d))\s*["“]?(.+?)["”]?\s*[.!]?\s*$"#, options: [.caseInsensitive, .dotMatchesLineSeparators])
+    private static let sendPattern = #"(?:tell|message|ping|notify|text|send|post|write|reply|say|share|let)\b(?!\s+me\b)"#
+    private static let orderRegex = regex(#"\b"# + sendPattern)
+    /// A second thing to send, or not to send, after the message has begun: "and tell", ". Post", "but don't send".
+    private static let secondRegex = regex(#"(?:\b(?:and|then|also|but|don['’]?t|not|never)|[.,;!?])\s+(?:(?:please|then|also)\s+)?"# + sendPattern + #"|\bsaying\b"#)
+    private static let notRegex = regex(#"\b(?:don['’]?t|not|never|without|no need to)\b"#)
+
+    /// One channel-like name in a request. quoted: in a text in quotes. first: the message begins with it.
+    private struct Name {
+        let name: String, start: Int, end: Int, quoted: Bool, first: Bool
+        var number: Bool { name.dropFirst().allSatisfy { ("0"..."9").contains($0) } }
     }
 
-    private static let directChannelRegex = try! NSRegularExpression(
-        pattern: #"(?:#([a-z0-9][a-z0-9._-]{0,79})|\b(?:to|in|on)\s+(?:the\s+|my\s+)?([a-z0-9][a-z0-9._-]{0,79})\s+channel\b|\b(?:tell|message|ping|notify)\s+(?:my\s+|the\s+)?(team)\b)"#,
-        options: [.caseInsensitive]
-    )
-    private static let directTextRegex = try! NSRegularExpression(
-        pattern: #"(?:\bthat\b|\bsaying\b|\bsays\b|:)\s*["“]?(.+?)["”]?\s*[.!]?\s*$"#,
-        options: [.caseInsensitive, .dotMatchesLineSeparators]
-    )
-    private static let quotedTextRegex = try! NSRegularExpression(
-        pattern: #"["“]([^"”]{1,3000})["”]"#,
-        options: []
-    )
-
-    /// A Slack send the user's own words spell out, for when the model misses `slack_send` (mirrors Android `031151e`).
-    /// Only presents the Send card; nothing goes to Slack until the user taps Send.
-    static func directArgs(from prompt: String) -> [String: String]? {
-        if prompt.range(of: #"\b(?:don['’]t|dont|do not|never|without|no need to|not)\b"#,
-                        options: [.regularExpression, .caseInsensitive]) != nil {
-            return nil
-        }
+    /// The texts in quotes; a channel alone in quotes is a name, not a text.
+    private static func quotes(in prompt: String) -> [NSRange] {
         let ns = prompt as NSString
-        let whole = NSRange(location: 0, length: ns.length)
-        guard let ch = directChannelRegex.firstMatch(in: prompt, options: [], range: whole) else { return nil }
-        let rawCh = (1...3).compactMap { i -> String? in
-            let r = ch.range(at: i)
-            return r.location != NSNotFound ? ns.substring(with: r) : nil
-        }.first ?? ""
-        guard let channel = channel(rawCh) else { return nil }
-        let after = ns.substring(from: ch.range.location + ch.range.length)
-        let afterNS = after as NSString
-        var text: String? = nil
-        if let tx = directTextRegex.firstMatch(in: after, options: [], range: NSRange(location: 0, length: afterNS.length)),
-           tx.range(at: 1).location != NSNotFound {
-            text = sendText(afterNS.substring(with: tx.range(at: 1)))
+        return quotedRegex.matches(in: prompt, range: whole(prompt)).map(\.range).filter { r in
+            let text = ns.substring(with: NSRange(location: r.location + 1, length: r.length - 2))
+            return !text.hasPrefix("#") || text.contains(where: \.isWhitespace)
         }
-        if text == nil, let q = quotedTextRegex.firstMatch(in: prompt, options: [], range: whole),
-           q.range(at: 1).location != NSNotFound {
-            text = sendText(ns.substring(with: q.range(at: 1)))
+    }
+
+    private static func names(in prompt: String) -> [Name] {
+        let ns = prompt as NSString, quotes = Self.quotes(in: prompt)
+        return channelRegex.matches(in: prompt, range: whole(prompt)).compactMap { m in
+            let r = (2...4).map { m.range(at: $0) }.first { $0.location != NSNotFound }!
+            guard let name = channel("#" + ns.substring(with: r)) else { return nil }
+            return Name(name: name, start: r.location, end: NSMaxRange(m.range),
+                        quoted: quotes.contains { NSLocationInRange(r.location, $0) }, first: m.range(at: 1).location != NSNotFound)
         }
-        guard let text else { return nil }
-        return ["channel": channel, "text": text]
+    }
+
+    private static func distinct(_ names: [Name]) -> [String] {
+        names.reduce(into: [String]()) { if !$0.contains($1.name) { $0.append($1.name) } }
+    }
+
+    /// Every channel-like name in the request, the message included, each once, in order.
+    static func channelsNamed(in prompt: String) -> [String] { distinct(names(in: prompt)) }
+
+    /// The channels to ask about: no names from a text in quotes and no plain numbers (PR #42), unless there are no others.
+    static func channelChoices(in prompt: String) -> [String] {
+        let all = names(in: prompt), likely = all.filter { !$0.quoted && !$0.number }
+        return distinct(likely.isEmpty ? all : likely)
+    }
+
+    /// Where the message begins.
+    private static let beginsRegex = regex(#"\b(?:that|saying|says)\b|:(?!\d)"#)
+    /// The channel is written without its #: anywhere before the message begins ("let general know", "Slack general"),
+    /// after "channel", or after a word such as "to" ("product updates" for #product-updates).
+    private static func spoken(_ channel: String, in prompt: String) -> Bool {
+        var name = channel.replacingOccurrences(of: "#", with: "").lowercased()
+        if name == "slack" { return false }   // "on Slack" is the app
+        name = name.replacingOccurrences(of: ".", with: #"\."#).replacingOccurrences(of: "[-_]", with: #"[-_\\s]"#, options: .regularExpression)
+        let word = #"(?<![\p{L}\p{N}_.#-])"# + name + #"(?!\.?[\p{L}\p{N}_]|-(?!kanava))"#
+        let begins = beginsRegex.firstMatch(in: prompt, range: whole(prompt))?.range.location
+        let head = begins.map { (prompt as NSString).substring(to: $0) } ?? prompt
+        if regex(word).firstMatch(in: head, range: whole(head)) != nil
+            || regex(#"\bchannel(?:\s+(?:called|named)|:)?\s+["“'‘]?"# + word).firstMatch(in: prompt, range: whole(prompt)) != nil { return true }
+        return regex(#"\b(?:to|in|into|on|and|tell|message|ping|notify)\s+(?:(?:the|my|our|an?)\s+)?["“'‘]?"# + name + #"(?!\.?[\p{L}\p{N}_-])"#
+            + #"|(?<![\p{L}\p{N}_.-])"# + name + #"\s+channel\b"#).firstMatch(in: prompt, range: whole(prompt)) != nil
+    }
+
+    /// The channel for the Send card. The model's stays when the user wrote it anywhere, with or without #. It gives way
+    /// only to the one channel-like name in the whole request, when that is not in a quote, not a number and not what the
+    /// message begins with. Several names and none of them the model's: nil, the user is asked (channelChoices),
+    /// unless only one of them can be meant ("tell #team that PR #42 is merged").
+    static func sendChannel(picked: String, in prompt: String) -> String? {
+        let all = names(in: prompt), named = distinct(all)
+        if named.isEmpty { return picked }
+        if let own = channel(picked), named.contains(own) || spoken(own, in: prompt) { return own }
+        if named.count > 1, channelChoices(in: prompt).count > 1 { return nil }
+        return all.first { !$0.quoted && !$0.first && !$0.number }?.name ?? picked
+    }
+
+    /// A Slack send the user's own words spell out, for when the model misses `slack_send`, else nil. "Tell #team in Slack
+    /// that I am late" gives #team and "I am late". Exactly one channel stands outside the message, and the message names
+    /// no other one but as its first word (#dev is down) or as a number (PR #42), and holds no second order. In doubt nil:
+    /// the model or a question handles it. Only the card sends, after the user taps Send.
+    static func directArgs(from prompt: String) -> [String: String]? {
+        let ns = prompt as NSString, names = Self.names(in: prompt)
+        func finds(_ regex: NSRegularExpression, _ text: String) -> Bool { regex.firstMatch(in: text, range: whole(text)) != nil }
+        guard let to = names.first(where: { !$0.quoted }), finds(orderRegex, ns.substring(to: to.end)) else { return nil }
+        // The message: what follows "that", "saying" or a colon, or the one text in double quotes.
+        let after = NSRange(location: to.end, length: ns.length - to.end)
+        let words = textRegex.firstMatch(in: prompt, options: [.withTransparentBounds], range: after)
+        var message = words.map(\.range) ?? NSRange(location: ns.length, length: 0)
+        var text = words.map { ns.substring(with: $0.range(at: 1)) }
+        let quoted = quotes(in: prompt).filter { $0.location < message.location && "\"“".contains(ns.substring(with: NSRange(location: $0.location, length: 1))) }
+        if quoted.count > 1 { return nil }
+        if let quote = quoted.first {
+            message = quote
+            text = ns.substring(with: NSRange(location: quote.location + 1, length: quote.length - 2))
+        } else {
+            message.length = ns.length - message.location
+        }
+        let rest = ns.substring(from: NSMaxRange(message))
+        guard let text, !finds(notRegex, ns.substring(to: message.location) + " " + rest), !finds(secondRegex, quoted.isEmpty ? text : rest) else { return nil }
+        for n in names where n.name != to.name {
+            guard NSLocationInRange(n.start, message), !quoted.isEmpty || n.first || n.number else { return nil }
+        }
+        return sendText(text).map { ["channel": to.name, "text": $0] }
     }
 
     /// The message as it is sent: trimmed, at most 3000 characters (one Slack message), or nil when empty.
@@ -105,6 +153,18 @@ enum SlackCore {
     static func notSent(_ code: URLError.Code) -> Bool {
         [.notConnectedToInternet, .cannotFindHost, .cannotConnectToHost, .dnsLookupFailed, .dataNotAllowed,
          .internationalRoamingOff, .secureConnectionFailed].contains(code)
+    }
+
+    /// Renewing the sign-in failed, before anything was posted: whether another try later can help. No connection, a busy
+    /// Slack or a locked phone passes; a refusal does not, so the user has to connect again.
+    static func canRenewLater(_ error: Error) -> Bool {
+        guard let failure = error as? Failure else { return true }
+        return [.offline, .limited, .storage].contains(failure)
+    }
+
+    /// Slack's own trouble, not a refusal: the same request can work a minute later.
+    static func isSlackTrouble(_ reason: String) -> Bool {
+        ["internal_error", "fatal_error", "service_unavailable", "request_timeout"].contains(reason)
     }
 
     static func sendBody(channel: String, text: String) throws -> Data {

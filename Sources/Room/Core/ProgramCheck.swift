@@ -155,6 +155,6 @@ enum ProgramCheck {
         var code = parts.count > 1 ? parts[1] : reply
         if parts.count > 1, let nl = code.firstIndex(of: "\n"), code[..<nl].allSatisfy({ $0.isLetter }) { code = String(code[code.index(after: nl)...]) }
         code = code.trimmingCharacters(in: CharacterSet(charactersIn: "` \n"))
-        return code.isEmpty || code.count > 600 ? nil : code.replacingOccurrences(of: "\n", with: " ")
+        return code.isEmpty || code.count > 600 ? nil : code   // its lines stay apart: a // comment would swallow the next one
     }
 }

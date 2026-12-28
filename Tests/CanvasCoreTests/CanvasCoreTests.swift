@@ -13,6 +13,53 @@ final class CanvasCoreTests: XCTestCase {
         XCTAssertEqual(CanvasCore.html(in: "```\n<html><body>x</body></html>\n```"), "<html><body>x</body></html>")
     }
 
+    func testAChangeCarriesTheWholePage() {
+        let page = "<!DOCTYPE html><html><body><canvas></canvas>" + String(repeating: "<p>x</p>", count: 600) + "</body></html>"
+        let p = CanvasCore.changePrompt(page: page, asked: "Make a ball game", change: "Make it harder")
+        XCTAssertTrue(p.contains("```html\n" + page + "\n```"))
+        XCTAssertTrue(p.contains("Make a ball game") && p.contains("\nMake it harder\n") && p.hasSuffix(CanvasCore.turnSuffix))
+        XCTAssertFalse(CanvasCore.changePrompt(page: page, asked: "", change: "Add sound").contains(" for "))
+    }
+
+    func testATypedRequestCarriesTheWholePageAndTheRuleForWords() {
+        let page = "<!DOCTYPE html><html><body>" + String(repeating: "<p>x</p>", count: 300) + "</body></html>"
+        let p = CanvasCore.typedPrompt(page: page, request: "make it bigger")
+        XCTAssertTrue(p.contains("```html\n" + page + "\n```\n\nmake it bigger\n"))
+        XCTAssertTrue(p.contains("answer with the whole page") && p.hasSuffix(CanvasCore.choiceSuffix))
+        XCTAssertEqual(CanvasCore.html(in: p), page)
+    }
+
+    /// A remix stopped halfway: the next change is made to the whole page, not to the half.
+    func testAChangeIsMadeToTheWholePage() {
+        let whole = "<!DOCTYPE html><html><body><canvas></canvas></body></html>", half = "<!DOCTYPE html><html><body><script>\nconst"
+        let snake = (user: true, text: "Snake"), good = (user: false, text: "```html\n\(whole)\n```")
+        let harder = (user: true, text: "Make it harder"), cut = (user: false, text: "```html\n\(half)")
+        let fix = CanvasCore.fixPrompt(html: half, error: "Unexpected end of script", line: 2)
+        let page = { (open: String?, chat: [(user: Bool, text: String)], change: String) in
+            CanvasCore.pageToChange(open: open, chat: chat, change: change)
+        }
+        XCTAssertEqual(page(nil, [snake, good, harder, cut], "Add sound"), whole)
+        XCTAssertEqual(page(half, [snake, good, harder, cut, harder], "Add sound"), whole)
+        XCTAssertEqual(page(whole, [snake, good, harder, cut], "Add sound"), whole)
+        XCTAssertEqual(page(half, [snake, good, harder, cut], fix), half)
+        // Another question's page is not the one to change.
+        XCTAssertEqual(page(nil, [snake, good, (true, "A clock"), cut], "Add sound"), half)
+        XCTAssertEqual(page(half, [snake, good, (true, "A clock"), cut], "Add sound"), half)
+        // An open page that is not in the chat, and none at all.
+        XCTAssertEqual(page("<p>graph</p>", [snake, good], "Add sound"), "<p>graph</p>")
+        XCTAssertNil(page("", [snake, (false, "No page.")], "Add sound"))
+    }
+
+    func testOpenOnlyWhileThePageIsWritten() {
+        for s in ["Here:\n```html\n<!DOCTYPE html><html><body>", "<!DOCTYPE html>\n<html><body>", "{\"objects\":[{\"kind\":\"box\"},"] {
+            XCTAssertTrue(CanvasCore.isOpen(s), s)
+        }
+        for s in ["Words.", "The <html> tag starts a page.", "```html\n<html><body></body></html>\n```\nTap to start.",
+                  "```html\n<html><body></body></html>\nTap to start.", "<!DOCTYPE html>\n<html></html>\nTap.", "{\"objects\":[]} Tap."] {
+            XCTAssertFalse(CanvasCore.isOpen(s), s)
+        }
+    }
+
     func testACutOffPageStillCounts() {
         XCTAssertEqual(CanvasCore.html(in: "```html\n<html><body><canvas id=c>"), "<html><body><canvas id=c>")
     }
@@ -23,14 +70,30 @@ final class CanvasCoreTests: XCTestCase {
         XCTAssertNil(CanvasCore.html(in: "Use the <canvas> element."))
     }
 
-    func testLockedDownPutsThePolicyInTheHead() {
-        let a = CanvasCore.lockedDown("<html><head><title>t</title></head><body></body></html>")
-        XCTAssertTrue(a.hasPrefix("<html><head><meta http-equiv=\"Content-Security-Policy\""))
-        XCTAssertTrue(a.contains("connect-src 'none'"))
-        let b = CanvasCore.lockedDown("<html lang=en><body></body></html>")
-        XCTAssertTrue(b.hasPrefix("<html lang=en><head><meta http-equiv="))
-        let c = CanvasCore.lockedDown("<canvas></canvas>")
-        XCTAssertTrue(c.hasPrefix("<!DOCTYPE html><html><head><meta http-equiv=") && c.hasSuffix("<body><canvas></canvas></body></html>"))
+    /// Measured in a web view with a local server (27 Dec 2026): each of these pages asks for a picture; before every tag
+    /// the policy stops them all, in the page's "<head...>" the <header> one and the comment one got through.
+    func testLockedDownPutsThePolicyBeforeEveryTag() {
+        let meta = "<meta http-equiv=\"Content-Security-Policy\""
+        for page in ["<html><head><title>t</title></head><body></body></html>", "<html><body><header>x</header></body></html>", "<html><!-- <head> --><body></body></html>"] {
+            let out = CanvasCore.lockedDown(page)
+            XCTAssertTrue(out.hasPrefix(meta) && out.hasSuffix(page), out)
+            XCTAssertTrue(out.contains("connect-src 'none'"))
+        }
+        for type in ["<!DOCTYPE html>", "\n<!doctype HTML>", "<!-- my page -->\n<!DOCTYPE html>"] {
+            XCTAssertTrue(CanvasCore.lockedDown(type + "<html><header>").hasPrefix(type + meta), type)
+        }
+        let bare = CanvasCore.lockedDown("<canvas></canvas>")
+        XCTAssertTrue(bare.hasPrefix("<!DOCTYPE html>" + meta) && bare.hasSuffix("<canvas></canvas>"))
+        XCTAssertFalse(CanvasCore.lockedDown("x\ny").dropLast(3).contains("\n"))   // line numbers in errors stay the page's
+    }
+
+    func testAPlainAnswerInAnHTMLBlockIsWords() {
+        XCTAssertEqual(CanvasCore.unfenced("```html\nOslo\n```"), "Oslo")
+        XCTAssertEqual(CanvasCore.unfenced("Sure:\n```HTML\nOslo\n\nNorway"), "Sure:\nOslo\n\nNorway")
+        XCTAssertEqual(CanvasCore.unfenced("```html\n$1 and \\2\n```"), "$1 and \\2")
+        for same in ["Oslo", "```html\n<p>Oslo</p>\n```", "```html\n<!DOCTYPE html>", "```python\nprint(1)\n```", "```\nls\n```", "", "costs $1"] {
+            XCTAssertEqual(CanvasCore.unfenced(same), same)
+        }
     }
 
     func testShownTextFoldsThePage() {

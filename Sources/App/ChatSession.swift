@@ -12,6 +12,8 @@ struct ChatMessage: Identifiable {
     var image: UIImage? = nil
     /// On an error note: the message to send again when the user taps Try again.
     var retryPrompt: String? = nil
+    /// With it: whether that message asked for a page (a starter, a remix, Fix it); nil follows the Canvas setting.
+    var retryCanvas: Bool? = nil
 }
 
 final class StopFlag: @unchecked Sendable {
@@ -21,6 +23,14 @@ final class StopFlag: @unchecked Sendable {
         get { lock.lock(); defer { lock.unlock() }; return value }
         set { lock.lock(); value = newValue; lock.unlock() }
     }
+    /// The engine works on this turn (false while it waits its turn on the queue).
+    var begun: Bool {
+        get { lock.lock(); defer { lock.unlock() }; return started }
+        set { lock.lock(); started = newValue; lock.unlock() }
+    }
+    private var started = false
+    /// Stopped because the app left the screen (main thread only).
+    var leftApp = false
 }
 
 /// Small on-device event log, so a problem seen on the phone can be read back over the cable afterwards.
@@ -67,6 +77,8 @@ final class ChatSession: ObservableObject {
     @Published var cacheMB: Int
     /// Active engine context window (opt-in 16K on 10+ GiB RAM devices for Qwen4).
     @Published private(set) var activeContextTokens = ChatSession.contextTokens
+    /// True when Local API callers cannot bring tools of their own (see `Qwen4Engine.resetReadsSystemMessage`).
+    var callerToolsBlocked: Bool { engine?.callerToolsBlocked ?? false }
     /// Qwen4 fast mode (4-bit always-loaded weights, a larger cache; faster and less exact). See `FastMode`.
     @Published var fastMode = FastMode.isOn
     /// Opt-in 16K Qwen4 context on 10+ GiB RAM devices (default off -> 4096). See `ExtendedContext`.
@@ -90,9 +102,18 @@ final class ChatSession: ObservableObject {
     private var appRanTool = false
     /// The voice was told this turn started when the question was sent (before the app's own search).
     private var turnStartAnnounced = false
+    /// Private mail, events, files or messages were read for this answer: no web search runs after them.
+    private var turnReadPrivate = false
     /// The app's own Gmail search is running (no model turn yet); Stop ends it.
     private var appSearching = false
     private var appSearchID = 0
+    /// The model's own online tools are running (its turn is over, the next has not begun); Stop ends the wait and drops
+    /// what they bring. `room`: who waits for the answer of a face-to-face turn.
+    private struct ToolsRun {
+        let id = UUID()
+        var room: ((String?) -> Void)? = nil
+    }
+    private var toolsRun: ToolsRun?
     func dismissDraftHeadUpdate() { draftHeadDismissed = true; draftHeadUpdateBytes = nil }
     /// The update finished: load again so the engine takes the draft head.
     func draftHeadMayHaveArrived() {
@@ -104,20 +125,13 @@ final class ChatSession: ObservableObject {
         }
     }
     @Published var agentToolsEnabled = AgentToolsCore.isEnabled
+    /// The user has a search key of their own: the only web search that rooms, Group mode and other phones can lead to.
     @Published var webSearchOn = WebSearchKey.isSet
+    /// The private chat here can search the web: with that key, or with the built-in search (BuiltInSearch).
+    var canSearch: Bool { webSearchOn || BuiltInSearchStore.isOn }
     @Published var slackOn = SlackVault.read() != nil
-    @Published var pendantOn = PendantHIDBridge.isAvailable
+    @Published var pendantOn = PendantHIDBridge.isTold
     private var slackTurn = UUID()
-
-    func updatePendant() {
-        let on = PendantHIDBridge.isAvailable
-        guard on != pendantOn else { return }
-        pendantOn = on
-        if agentToolsEnabled && (phase == .ready || phase.isFailure) {
-            if phase == .ready { markFreshStart(on ? "Pendant connected." : "Pendant disconnected.") }
-            reload()
-        }
-    }
 
     func updateSlack() {
         let on = SlackVault.read() != nil
@@ -200,8 +214,6 @@ final class ChatSession: ObservableObject {
     }
     /// Notes (ids in notes.json) the engine's stream already holds from this chat's questions; not given again.
     private var notesGiven = Set<Int>()
-    /// Most tokens of notes in front of one question (the estimate ChatArchive.tokens counts).
-    nonisolated static let notesCapTokens = 256
     @Published var visionPreset: VisionResolutionPreset = .fast
     @Published var messages: [ChatMessage] = []
     @Published var phase: Phase = .idle {
@@ -228,11 +240,18 @@ final class ChatSession: ObservableObject {
     /// (a reopened chat, a relaunch, a model reload). See `ChatArchive.recap`.
     private var pendingRecap: String?
     private var faceToFaceBegun = false
+    /// The next Group mode line is the first of such a fresh talk: no clean start gives it the saved chat either.
+    private var freshTalk = false
     /// Tool outcomes the user saw after the last turn, given to the model in front of the next question.
     private var pendingStatus: [String] = []
     /// Room talk: room lines (`[Room] author: text`) the model has not been given yet. They go in front of the next
     /// turn, a room reply or a typed question, newest `RoomPrompt.pendingCap` only.
     private(set) var pendingRoomLines: [String] = []
+    /// The same lines for the model's next answer in the room: the room and the private chat each get them once.
+    private var linesForRoom: [String] = []
+    /// The room whose talk is in the model's memory; nil: the private chat. The two never share it. A room turn read
+    /// the whole private chat before, and its answer is posted for everyone (review, 23 Dec 2026).
+    private var contextRoom: String?
     @Published var status = ""
     /// True while answering a network Local API request so the UI keeps its layout steady instead of flashing.
     @Published private(set) var servingLocalAPI = false
@@ -241,6 +260,10 @@ final class ChatSession: ObservableObject {
     @Published private(set) var lastDecodeTokPerSec: Double?
     /// The last load's note for the stats line (fast mode's expert source; empty in exact mode).
     private var engineNote = ""
+    /// The load that the last run did not outlive (LoadGuard), until the first load of this run has looked at it.
+    private var closedLoad = LoadGuard.takeLast(build: ChatSession.build, in: .standard)
+    private static let build = Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? "?"
+    private var loadCount = 0
     @Published var sampling = false
     @Published var checkLines: [String] = []
     @Published var checkMatched = false
@@ -254,25 +277,35 @@ final class ChatSession: ObservableObject {
     private nonisolated(unsafe) var engine: TensorFoldEngine?
     private var loadedModelDir: URL?
     var loadedModelLabel: String { loadedModelDir?.lastPathComponent ?? "" }
-    private var stopFlag: StopFlag?
+    private var stopFlag: StopFlag? {
+        didSet { if stopFlag == nil { endLeaveTask() } }
+    }
+    /// The app is in the background. iOS refuses it the graphics chip there, and the engine is unusable after an error,
+    /// so an answer being written is stopped and other engine work waits until the app is in front again.
+    private nonisolated(unsafe) var away = false
+    /// Engines about to close for the voice remote: what is queued for them does not wait for the app to be in front.
+    private nonisolated let closing = ModelRest.Closing()
+    private var leaveTask = UIBackgroundTaskIdentifier.invalid
     private var turnStartedAt = Date.distantPast
 
     /// Streaming hooks (used by VoiceChat). Called on the main actor.
     var onAssistantPiece: ((String) -> Void)?
+    /// The answer was cut because it repeated itself: so many Unicode scalars at the end of what was handed over are gone.
+    var onAssistantTakenBack: ((Int) -> Void)?
     /// Runs a location tool (where_am_i, save_place, find_place, remind_at_place); set by the sensors build only.
     var onPlaceTool: ((AgentToolsCore.Call) async -> AgentToolsCore.ToolOutcome)?
     /// Changes a voice setting ("voice" or "speak") for the model's `change_setting` tool; set by VoiceChat.
     var onVoiceSetting: ((_ name: String, _ value: String) -> AgentToolsCore.ToolOutcome)?
     /// Called when a turn starts generating (not for headless benchmark turns).
     var onTurnStart: (() -> Void)?
+    /// This turn's answer is not read aloud and the microphone stays closed.
+    var onQuietTurn: (() -> Void)?
     /// Headless voice test (launch environment TF_VOICE_TEST): true while an answer is still being spoken.
     var voiceBusy: (() -> Bool)?
     /// Lets the Caramel voice go and then calls back, when the next chat model needs its memory.
     var releaseVoice: ((@escaping @MainActor () -> Void) -> Void)?
     static let voiceTest = ProcessInfo.processInfo.environment["TF_VOICE_TEST"] != nil
     var onAssistantDone: (() -> Void)?
-    /// Called when a running turn or app-side search is cancelled before producing an answer.
-    var onTurnCancelled: (() -> Void)?
     var onLocalAPIReady: (() -> Void)?
     var onLocalAPIStopped: (() -> Void)?
 
@@ -298,7 +331,8 @@ final class ChatSession: ObservableObject {
             initial = .qwen4
         } else if let saved = UserDefaults.standard.string(forKey: "tf.selectedModel"),
                   let family = ModelFamily(rawValue: saved),
-                  detected.contains(family) {
+                  detected.contains(family) || (detected.isEmpty && ModelFamily.offered.contains(family)) {
+            // With no model on the phone yet, the one the user chose: it may be on its way.
             initial = family
         } else {
             // Qwen4 when it is here, whatever the selector's order: nobody who updates finds another model loaded.
@@ -311,7 +345,9 @@ final class ChatSession: ObservableObject {
         EventLog.add("app start, built \(built?.ISO8601Format() ?? "?"), model \(initial.rawValue)")
         SlackOutbox.shared.onNote = { [weak self] note in self?.agentRunner.onStatusNote?(note) }
         PendantHIDBridge.shared.onAvailabilityChanged = { [weak self] on in
-            guard let self, self.agentToolsEnabled else { return }
+            guard let self else { return }
+            self.pendantOn = on
+            guard self.agentToolsEnabled else { return }
             if self.phase == .ready || self.phase.isFailure {
                 if self.phase == .ready { self.markFreshStart(on ? "Pendant connected." : "Pendant disconnected.") }
                 self.reload()
@@ -330,6 +366,19 @@ final class ChatSession: ObservableObject {
             }
         }
         PendantHIDBridge.shared.startIfEnabled()
+        let center = NotificationCenter.default
+        center.addObserver(forName: UIApplication.didEnterBackgroundNotification, object: nil, queue: .main) { [weak self] _ in
+            MainActor.assumeIsolated { self?.leftApp() }
+        }
+        center.addObserver(forName: UIApplication.didBecomeActiveNotification, object: nil, queue: .main) { [weak self] _ in
+            MainActor.assumeIsolated {
+                self?.away = false
+                #if VOICE_REMOTE
+                self?.backInFront()
+                #endif
+            }
+        }
+        self.agentRunner.onCallWords = { [weak self] e, words in self?.writeCallWords(e, words) }
         self.agentRunner.onStatusNote = { [weak self] note in
             self?.messages.append(ChatMessage(role: .note, text: note))
             self?.onToolNote?(note)
@@ -351,12 +400,154 @@ final class ChatSession: ObservableObject {
         savedChats = archive.list()
     }
 
+    // MARK: Leaving the app
+
+    /// Stops the answer being written. A short background task lets it end and be saved before iOS suspends the app.
+    private func leftApp() {
+        away = true
+        LoadGuard.end(in: .standard)   // iOS may close an app in the background; that says nothing about the cache
+        #if VOICE_REMOTE
+        restModelBehindOtherApps()
+        #endif
+        guard let flag = stopFlag, flag.begun, !flag.isStopped else { return }
+        EventLog.add("left the app during an answer: stopped")
+        flag.leftApp = true
+        flag.isStopped = true
+        endLeaveTask()
+        leaveTask = UIApplication.shared.beginBackgroundTask(withName: "end-of-answer") { [weak self] in
+            MainActor.assumeIsolated { self?.endLeaveTask() }
+        }
+    }
+
+    /// The app was closed soon after this model loaded: the next smaller cache, before it loads again.
+    private func useSmallerCacheAfterCrash(_ family: ModelFamily) {
+        guard let last = closedLoad else { return }
+        closedLoad = nil
+        guard last.family == family.rawValue,
+              let mb = LoadGuard.smaller(than: min(last.cacheMB, EngineMemory.wantedCacheMB(for: family)), choices: family.cacheChoicesMB) else { return }
+        UserDefaults.standard.set(mb, forKey: family.cacheDefaultsKey)
+        EventLog.add("the last run ended soon after loading with a \(last.cacheMB) MB cache: now \(mb) MB")
+        messages.append(ChatMessage(role: .note, text: "The app closed soon after \(family.shortName) had loaded, perhaps because "
+            + "memory ran low. Its cache is now smaller, \(EngineMemory.formatMB(mb)). You can change it in Settings > Expert cache."))
+    }
+
+    /// The app has run on for a while after the load, and no answer is being written: this cache size works.
+    private func endLoadGuardWhenCalm(load: Int) {
+        DispatchQueue.main.asyncAfter(deadline: .now() + LoadGuard.calmSeconds) { [weak self] in
+            guard let self, load == self.loadCount, !self.away else { return }
+            if self.phase == .generating { return self.endLoadGuardWhenCalm(load: load) }
+            LoadGuard.end(in: .standard)
+        }
+    }
+
+    private func endLeaveTask() {
+        guard leaveTask != .invalid else { return }
+        let task = leaveTask
+        leaveTask = .invalid
+        // After the end of the turn, which runs on the main thread now.
+        DispatchQueue.main.async { UIApplication.shared.endBackgroundTask(task) }
+    }
+
+    /// Before the engine works, on its queue. False: this engine closes next and has nothing more to do.
+    @discardableResult
+    private nonisolated func waitUntilBack(_ eng: TensorFoldEngine? = nil) -> Bool {
+        while away {
+            if let eng, closing.contains(eng) { return false }
+            usleep(50_000)
+        }
+        return eng.map { !closing.contains($0) } ?? true
+    }
+
+    #if VOICE_REMOTE
+    // MARK: The voice remote behind other apps
+
+    /// The voice remote listens on behind other apps and does not need the chat model there. With its 7 GB in memory the
+    /// app was gone a minute later, when Chrome was opened (iPhone with 12 GB, 27 Dec 2026; no report names the cause).
+    /// See ModelRest.
+    private var modelRest = ModelRest.Turnstile()
+    private var restWatch: Task<Void, Never>?
+    /// Who else needs the model while the app is behind (the Local API, Group mode); set by the main view.
+    var othersNeedModel: (() -> (localAPI: Bool, groupMode: Bool))?
+
+    /// The microphone keeps the app running, so it can look again until nothing needs the model any more.
+    private func restModelBehindOtherApps() {
+        restWatch?.cancel()
+        guard VoiceRemote.shared.on else { return }
+        let left = ProcessInfo.processInfo.systemUptime
+        restWatch = Task { [weak self] in
+            var wait = ModelRest.delay, told = ""
+            while true {
+                try? await Task.sleep(for: .seconds(wait))
+                guard !Task.isCancelled, let self else { return }
+                var f = ModelRest.Facts()
+                f.remoteOn = VoiceRemote.shared.on
+                f.behind = self.away
+                f.loaded = self.engine != nil
+                f.secondsBehind = ProcessInfo.processInfo.systemUptime - left
+                f.busy = self.phase == .generating || self.phase == .loading
+                f.voiceLoading = EngineMemory.voiceLoading
+                if let others = self.othersNeedModel?() { (f.localAPI, f.groupMode) = others }
+                f.phoneCall = CallTalk.shared.isOpen
+                switch ModelRest.decide(f) {
+                case .done: return
+                case .free: self.letModelGo(); return
+                case .wait(let why):
+                    if why != told { EventLog.add("voice remote: the model stays loaded behind other apps (\(why))") }
+                    told = why
+                    wait = ModelRest.again
+                }
+            }
+        }
+    }
+
+    /// Closing the engine gives the graphics chip no work, so it may happen behind another app. The chat stays; the
+    /// model is given it again with the next message, as after every reload.
+    private func letModelGo() {
+        guard phase == .ready, let old = engine else { return }
+        if messages.contains(where: { $0.role != .note }) {
+            // With the page only when all of it fits: a part of a page is worse than none.
+            let fits = messages.last { $0.role == .assistant }.map { ChatArchive.tokens($0.text) < 1100 } ?? true
+            pendingRecap = ChatArchive.recap(fits ? archivedMessages : archivedMessages.filter { !$0.text.contains("```") })
+        }
+        modelRest.letGo()
+        closing.begin(old)
+        engine = nil
+        phase = .idle
+        contextUsed = 0
+        status = "loading \(selectedModel.shortName)"   // seen for a moment when the app is back
+        let before = EngineMemory.footprint().now >> 20
+        let close = {
+            self.queue.async {
+                old.close()
+                self.closing.end(old)
+                Self.waitForRelease(log: false)
+                Self.logFreed(before)
+                DispatchQueue.main.async { if self.modelRest.gone(inFront: !self.away) { self.load() } }
+            }
+        }
+        // The Caramel voice too (1.6 GB); it loads again after the chat model.
+        if EngineMemory.voiceLoaded, let releaseVoice { releaseVoice(close) } else { close() }
+    }
+
+    private nonisolated static func logFreed(_ before: UInt64) {
+        EventLog.add("voice remote: model freed behind other apps, \(before) MB before, \(EngineMemory.footprint().now >> 20) MB after")
+    }
+
+    private func backInFront() {
+        restWatch?.cancel()
+        if modelRest.back() { load() }
+    }
+    #endif
+
     // MARK: Saved chats
 
     private static func chatMessage(_ m: ChatArchive.Message) -> ChatMessage {
         ChatMessage(role: m.role == "user" ? .user : m.role == "assistant" ? .assistant : .note, text: m.text)
     }
 
+    /// What the chat file and the recap get: the lines on screen. A tool's result (the passages of a web search, a mail's
+    /// text) goes only into the model's memory, as the hidden turn after the call, and is never among `messages`: a built-in
+    /// search leaves its line and the model's answer here, nothing of the pages (Brave's terms).
     private var archivedMessages: [ChatArchive.Message] {
         messages.compactMap { m in
             if m.role == .assistant && m.text.isEmpty { return nil }   // an answer not yet written
@@ -379,8 +570,9 @@ final class ChatSession: ObservableObject {
 
     /// The chat no longer fits in the model's memory: the model starts again and is given the newest part of the chat
     /// (about 900 tokens) with the next message. The chat on screen stays whole; a note says what happened.
-    private func keepNewestContext(_ eng: TensorFoldEngine) {
-        pendingRecap = ChatArchive.recap(archivedMessages, maxTokens: 900)
+    /// `pages` false: without the pages in it. A page without its beginning is worse than none.
+    private func keepNewestContext(_ eng: TensorFoldEngine, pages: Bool = true) {
+        pendingRecap = ChatArchive.recap(pages ? archivedMessages : archivedMessages.filter { !$0.text.contains("```") }, maxTokens: 900)
         contextUsed = 0
         messages.append(ChatMessage(role: .note, text: "This chat is longer than the model's memory, so from here it "
             + "remembers only the newest part of it. Start a new chat for a fresh topic."))
@@ -397,6 +589,7 @@ final class ChatSession: ObservableObject {
 
     /// Clears the screen for a new chat; the old one stays in the archive.
     private func startFreshChat() {
+        messageTo = nil
         saveChat()
         canvasPage = nil   // the page belonged to the chat that is closing
         messages = []
@@ -406,30 +599,28 @@ final class ChatSession: ObservableObject {
         archive.currentID = nil
     }
 
-    /// Opens a saved chat: it is shown again, and the model is given it as text with the next message.
+    /// Opens a saved chat: it is shown again, and the model is given it as text with the next message. Reading it needs
+    /// no model.
     func openChat(_ id: String) {
-        guard phase == .ready, let eng = engine, id != chatID, let saved = archive.load(id) else { return }
+        guard phase != .generating, id != chatID, let saved = archive.load(id) else { return }
         saveChat()
         canvasPage = nil
+        messageTo = nil      // both belong to the chat that is closing
+        pendingStatus = []
         chatID = id
         archive.currentID = id
         messages = saved.messages.map(Self.chatMessage)
         pendingRecap = ChatArchive.recap(saved.messages)
-        contextUsed = 0
-        queue.async {
-            do {
-                try eng.reset()
-                self.primeNow(eng)
-            } catch {
-                DispatchQueue.main.async { self.phase = .failed(error.localizedDescription) }
-            }
-        }
+        if phase == .ready { newChatEngineReset() }
     }
 
     func deleteChat(_ id: String) {
         guard phase != .generating else { return }
         archive.delete(id)
         if id == chatID {
+            messageTo = nil
+            pendingStatus = []
+            canvasPage = nil   // the page belonged to the chat that is deleted
             messages = []
             chatID = nil
             pendingRecap = nil
@@ -519,13 +710,14 @@ final class ChatSession: ObservableObject {
         return nil
     }
 
-    func switchModel(to family: ModelFamily) {
+    /// `keepChat`: the chat on the screen goes on with the new model instead of a new one.
+    func switchModel(to family: ModelFamily, keepChat: Bool = false) {
         guard family != selectedModel, phase != .generating, phase != .loading else { return }
         UserDefaults.standard.set(family.rawValue, forKey: "tf.selectedModel")
         selectedModel = family
         if family.isPlain { attachedImage = nil }
         cacheMB = EngineMemory.wantedCacheMB(for: family)   // fitted to free memory by load, after the old engine closed
-        startFreshChat()
+        if keepChat { pendingRecap = ChatArchive.recap(archivedMessages) } else { startFreshChat() }
         contextUsed = 0
         checkLines = []
         checkMatched = false
@@ -568,19 +760,23 @@ final class ChatSession: ObservableObject {
     }
 
     /// Saves the user's web search key, or removes one service's key. The model's instructions name the search tool
-    /// only while a key is stored, so the model starts again with the chat given back to it.
+    /// only while a search can run, so the model starts again with the chat given back to it.
     func setWebSearchKey(_ key: String) -> Bool { changeWebSearchKey { WebSearchKey.save(key) } }
 
     func removeWebSearchKey(_ service: WebSearchService) -> Bool {
         changeWebSearchKey { WebSearchKey.remove(service); return true }
     }
 
+    /// The built-in search, on or off. A saved key still comes first.
+    func setBuiltInSearch(_ on: Bool) -> Bool { changeWebSearchKey { BuiltInSearchStore.switchedOn = on; return true } }
+
     private func changeWebSearchKey(_ change: () -> Bool) -> Bool {
         guard phase != .generating, phase != .loading else { return false }
+        let before = canSearch
         guard change() else { return false }
-        let on = WebSearchKey.isSet
-        guard on != webSearchOn else { return true }
-        webSearchOn = on
+        webSearchOn = WebSearchKey.isSet   // published, so the views read canSearch again too
+        let on = canSearch
+        guard on != before else { return true }
         EventLog.add("web search \(on ? "on" : "off")")
         if agentToolsEnabled && (phase == .ready || phase.isFailure) {
             if phase == .ready { markFreshStart(on ? "Web search switched on." : "Web search switched off.") }
@@ -605,7 +801,7 @@ final class ChatSession: ObservableObject {
             let before = GoogleService.allCases.map(googleOn)
             readGoogle()
             let got = services.filter(googleOn), missed = services.filter { !googleOn($0) }
-            if !got.isEmpty { Premium.shared.bridgeConnected() }
+            if !got.isEmpty, GmailKeychain.builtInClientId { Premium.shared.bridgeConnected() }
             EventLog.add("\(got.map(\.rawValue).joined(separator: ", ")) connected (read-only)")
             if before != GoogleService.allCases.map(googleOn) && agentToolsEnabled && (phase == .ready || phase.isFailure) {
                 if phase == .ready { markFreshStart("\(GoogleScopes.names(got)) (read-only) connected.") }
@@ -641,7 +837,7 @@ final class ChatSession: ObservableObject {
             let changed = !outlookOn
             outlookOn = OutlookKeychain.isConnected
             outlookEmail = email
-            Premium.shared.bridgeConnected()
+            if OutlookKeychain.builtInClientId { Premium.shared.bridgeConnected() }
             EventLog.add("outlook connected (read-only)")
             if changed && agentToolsEnabled && (phase == .ready || phase.isFailure) {
                 if phase == .ready { markFreshStart("Outlook (read-only) connected.") }
@@ -692,12 +888,24 @@ final class ChatSession: ObservableObject {
     func reload() {
         guard phase != .generating, phase != .loading else { return }
         let old = engine
+        #if VOICE_REMOTE
+        // Also behind another app, or left in a moment: the first words to the model, still queued, would hold up the
+        // closing until the app is back.
+        let remote = VoiceRemote.shared.on, before = EngineMemory.footprint().now >> 20
+        if remote, let old { closing.begin(old) }
+        #endif
         engine = nil
         phase = .idle
         contextUsed = 0
         queue.async {
             old?.close()
+            #if VOICE_REMOTE
+            if let old { self.closing.end(old) }
+            #endif
             if old != nil { Self.waitForRelease() }
+            #if VOICE_REMOTE
+            if remote, old != nil, self.away { Self.logFreed(before) }
+            #endif
             DispatchQueue.main.async { self.load() }
         }
     }
@@ -706,13 +914,14 @@ final class ChatSession: ObservableObject {
     /// still showed 4.31 GiB when the next load measured, so Inkling got a 1.8 GB cache instead of 3.8 and wrote at
     /// 12.7 tok/s instead of 14.6). The next load sizes its cache from the memory left, so wait until the footprint
     /// is down near the app's own (at most 5 s).
-    private static func waitForRelease() {
+    private static func waitForRelease(log: Bool = true) {
         let start = Date()
         // The loaded voice stays in the footprint: without its share every switch waited the full 5 s (17 Dec 2026).
         let floor: UInt64 = (EngineMemory.voiceLoaded || EngineMemory.voiceLoading ? 600 + 1640 : 600) << 20
         while EngineMemory.footprint().now > floor, Date().timeIntervalSince(start) < 5 {
             Thread.sleep(forTimeInterval: 0.1)
         }
+        guard log else { return }
         let waited = Date().timeIntervalSince(start)
         EventLog.add(String(format: "engine release waited %.1f s, footprint %@", waited,
                             EngineMemory.formatGiB(EngineMemory.footprint().now)))
@@ -721,6 +930,13 @@ final class ChatSession: ObservableObject {
 
     func load() {
         guard phase == .idle || phase.isFailure else { return }
+        #if VOICE_REMOTE
+        guard modelRest.mayLoad(inFront: !away, remoteOn: VoiceRemote.shared.on) else {
+            // Closed by a reload behind another app: the voice goes too, as in letModelGo.
+            if away, EngineMemory.voiceLoaded { releaseVoice?({}) }
+            return
+        }
+        #endif
         availableModels = ModelDiscovery.availableFamilies()
         let family = selectedModel
         guard let dir = ModelDiscovery.directory(for: family) else {
@@ -733,7 +949,7 @@ final class ChatSession: ObservableObject {
             } else {
                 phase = .failed(family.missingModelHint)
             }
-            status = "limit \(EngineMemory.formatGiB(EngineMemory.availableBytes())) available"
+            status = "Model not downloaded yet"
             onLocalAPIReady?()
             return
         }
@@ -750,10 +966,15 @@ final class ChatSession: ObservableObject {
         }
 
         // Ask for the setting's size every load (cacheMB holds the last fitted size, which only ever shrinks).
+        useSmallerCacheAfterCrash(family)
         let wanted = EngineMemory.wantedCacheMB(for: family)
-        EngineMemory.voiceInstalled = CaramelVoice.installed
+        // TF_NO_VOICE: a measuring run gives the chat model the voice's memory too (then voiceFits keeps the voice out).
+        EngineMemory.voiceInstalled = CaramelVoice.installed && ProcessInfo.processInfo.environment["TF_NO_VOICE"] == nil
         let effectiveCache = EngineMemory.effectiveCacheMB(for: family, requestedMB: wanted, contextTokens: ctxTokens)
         EngineMemory.willLoad(family, cacheMB: effectiveCache + EngineMemory.extraKVMB(for: family, contextTokens: ctxTokens))
+        // Not in a measuring run: its script closes the app in the middle.
+        if autochatPrompt() == nil { LoadGuard.begin(family.rawValue, cacheMB: effectiveCache, build: Self.build, in: .standard) }
+        loadCount += 1
         EventLog.add("load, ctx \(ctxTokens), cache \(effectiveCache) MB of \(wanted) MB wanted")
         activeContextTokens = ctxTokens
         cacheMB = effectiveCache
@@ -789,6 +1010,7 @@ final class ChatSession: ObservableObject {
         }
 
         queue.async {
+            self.waitUntilBack()
             do {
                 // Before the engine reads the folder: the files it parses are the ones that were downloaded.
                 let installed = manifest.map { InstalledModel.check(manifest: $0, dir: dir) } ?? .sideLoaded
@@ -801,6 +1023,7 @@ final class ChatSession: ObservableObject {
                     self.loadedModelDir = dir
                     self.contextUsed = 0
                     self.phase = .ready
+                    self.endLoadGuardWhenCalm(load: self.loadCount)
                     self.engineNote = stats.note
                     self.status = String(
                         format: "loaded %@ in %.1f s%@ · peak %@",
@@ -819,13 +1042,16 @@ final class ChatSession: ObservableObject {
                     }
                 }
             } catch {
+                let left = self.away
+                self.waitUntilBack()
                 let fp = EngineMemory.footprint()
                 let msg = error.localizedDescription
                 print("TF load failed [\(family.rawValue)]: \(msg), peak \(EngineMemory.formatGiB(fp.peak)), now \(EngineMemory.formatGiB(fp.now)), available \(EngineMemory.formatGiB(EngineMemory.availableBytes())), cache \(effectiveCache) MB")
                 DispatchQueue.main.async {
                     progressTimer?.invalidate()
                     self.phase = .failed(msg)
-                    self.onLocalAPIReady?()
+                    LoadGuard.end(in: .standard)
+                    if left { self.load() } else { self.onLocalAPIReady?() }   // left: the app was left while the model loaded
                 }
             }
         }
@@ -840,7 +1066,17 @@ final class ChatSession: ObservableObject {
     /// The prime itself; call it only on `queue`.
     private func primeNow(_ eng: TensorFoldEngine) {
         do {
+            guard waitUntilBack(eng) else { return }
             let stats = eng.prime()
+            if stats.rc != 0, away {
+                // Left in the middle of it: the engine has to start again, with the chat.
+                guard waitUntilBack(eng) else { return }
+                DispatchQueue.main.async {
+                    guard self.phase == .ready, self.engine === eng else { return }
+                    if self.pendingRecap == nil { self.pendingRecap = ChatArchive.recap(self.archivedMessages) }
+                    self.reload()
+                }
+            }
             guard stats.rc != 0 || stats.promptTokens > 0 else { return }
             if stats.rc == 0 {
                 let held = stats.contextTokens
@@ -855,6 +1091,7 @@ final class ChatSession: ObservableObject {
         guard phase == .ready, engine != nil, let prompt = note.retryPrompt,
               let i = messages.firstIndex(where: { $0.id == note.id }) else { return }
         messages[i].retryPrompt = nil
+        canvasNext = note.retryCanvas
         runTurn(prompt: prompt, hiddenUserTurn: false, depth: 0)
     }
 
@@ -871,14 +1108,15 @@ final class ChatSession: ObservableObject {
 
     // MARK: Room talk
 
-    func addRoomLine(_ line: String) {
+    func addRoomLine(_ line: String, ofRoom: Bool = false) {
+        if ofRoom { linesForRoom = Array((linesForRoom + [line]).suffix(RoomPrompt.pendingCap)) }
         pendingRoomLines.append(line)
         if pendingRoomLines.count > RoomPrompt.pendingCap {
             pendingRoomLines.removeFirst(pendingRoomLines.count - RoomPrompt.pendingCap)
         }
     }
 
-    func clearRoomLines() { pendingRoomLines = [] }
+    func clearRoomLines() { pendingRoomLines = []; linesForRoom = [] }
 
     /// Most tokens of a room reply (asked for in 1 to 3 sentences).
     nonisolated static let roomReplyTokens = 200
@@ -890,7 +1128,7 @@ final class ChatSession: ObservableObject {
     /// Returns whether the turn started (the model must be ready). An empty `shown`: the line is in the chat already.
     @discardableResult
     func sendRoomTurn(line: String, shown: String, name: String, faceToFace: Bool = false, phoneLines: Int = 1,
-                      talk: FaceTalk = .topic, other: String? = nil, figures: Bool = false, about: String? = nil,
+                      talk: FaceTalk = .topic, other: String? = nil, figures: Bool = false, about: String? = nil, room: String? = nil,
                       done: @escaping (String?) -> Void) -> Bool {
         guard phase == .ready, engine != nil else { return false }
         #if SENSORS_ENABLED
@@ -901,17 +1139,18 @@ final class ChatSession: ObservableObject {
         // old subjects back (16 Dec 2026). Later restarts of the model in the same run do give the talk back.
         if faceToFace, !faceToFaceBegun {
             faceToFaceBegun = true
+            freshTalk = pendingRecap != nil
             pendingRecap = nil
         }
         let cannotLookUp = faceToFace && !webSearchOn && other != nil && line.hasPrefix("[Face to face] person:")
             && FaceToFacePrompt.needsLiveData(line) && talk != .answer
         let prompt = faceToFace ? FaceToFacePrompt.turn(lines: pendingRoomLines + [line], name: name, identity: identity, phoneLines: phoneLines,
                                                           talk: cannotLookUp ? .relay : talk, other: other, figures: figures, about: about)
-            : RoomPrompt.turn(lines: pendingRoomLines + [line], name: name)
+            : RoomPrompt.turn(lines: linesForRoom + [line], name: name, room: room)
         #else
-        let prompt = RoomPrompt.turn(lines: pendingRoomLines + [line], name: name)
+        let prompt = RoomPrompt.turn(lines: linesForRoom + [line], name: name, room: room)
         #endif
-        pendingRoomLines = []
+        if faceToFace { pendingRoomLines = [] } else { linesForRoom = [] }
         #if SENSORS_ENABLED
         // A question only, a person's or the other phone's ("ask your friend about it"): another phone saying "weather
         // check" had this one read its position (16 Dec 2026). Not for the phone that only passes the question on.
@@ -928,7 +1167,8 @@ final class ChatSession: ObservableObject {
             return true
         }
         #endif
-        runTurn(prompt: prompt, shownText: shown, hiddenUserTurn: false, depth: 0, room: done, faceToFace: faceToFace, faceLine: faceToFace ? line : nil)
+        runTurn(prompt: prompt, shownText: shown, hiddenUserTurn: false, depth: 0, room: done, roomPlace: faceToFace ? nil : room ?? "",
+                faceToFace: faceToFace, faceLine: faceToFace ? line : nil)
         return true
     }
 
@@ -983,8 +1223,22 @@ final class ChatSession: ObservableObject {
     private var workTokens: Int?
     #endif
 
-    private func forgetPage(_ eng: TensorFoldEngine) {
-        pendingRecap = ChatArchive.recap(archivedMessages.filter { !$0.text.contains("```") && !$0.text.contains("\u{1F527}") }, maxTokens: 400)
+    /// The page a remix or Fix it is about.
+    private func pageToChange(_ change: String) -> String? {
+        CanvasCore.pageToChange(open: canvasPage?.html, chat: messages.filter { $0.role != .note }.map { ($0.role == .user, $0.text) },
+                                change: change)
+    }
+
+    /// After a page was changed on a clean start: the chat goes back to the model with the next message, with the new
+    /// page when there is room for all of it. A part of a page is worse than none.
+    private func givePageBack(_ eng: TensorFoldEngine) {
+        let whole = messages.last { $0.role == .assistant }.map { ChatArchive.tokens($0.text) < 1100 } ?? false
+        forgetPage(eng, recap: whole ? ChatArchive.recap(archivedMessages, maxTokens: 1200) : nil)
+    }
+
+    private func forgetPage(_ eng: TensorFoldEngine, recap: String? = nil) {
+        pendingRecap = recap
+            ?? ChatArchive.recap(archivedMessages.filter { !$0.text.contains("```") && !$0.text.contains("\u{1F527}") }, maxTokens: 400)
         contextUsed = 0
         queue.async {
             do {
@@ -1015,7 +1269,6 @@ final class ChatSession: ObservableObject {
             let (html, added, fault) = checked ?? (page, 0, nil)
             EventLog.add("face to face: page \(html.count) chars, " + (checked == nil ? "not checked in time" : fault.map { "line \($0.line): \($0.message)" } ?? "runs")
                 + ", brackets added \(added), mended \(tries)" + String(format: ", %.2f s", Date().timeIntervalSince(began)))
-            EventLog.add("face to face: page base64 " + Data(html.utf8).base64EncodedString())
             if let fault, tries < 2, self.phase == .ready, let line = ProgramCheck.line(fault.line, of: html) {
                 self.runTurn(prompt: FaceToFacePrompt.mendPrompt(line: line, error: fault.message), shownText: "\u{1F527} Mending line \(fault.line)",
                              hiddenUserTurn: false, depth: 0, room: { [weak self] reply in
@@ -1040,14 +1293,146 @@ final class ChatSession: ObservableObject {
     var environmentReading: (@MainActor () async -> String)?
     /// Reads battery/memory/thermal/model status for this phone and paired phones (set in sensors builds only).
     var phoneStatusReading: (@MainActor () async -> String)?
+    /// Runs once when the current turn is over: the model's answer, or nil when it was stopped or failed.
+    private var afterTurn: ((String?) -> Void)?
+    /// Stop was tapped while the words for a call were on their way: no call, also when the turn itself runs on.
+    private var callStopped = false
+
+    /// "…and tell her I'm late": the model writes what is said, the chat shows it, and then the call starts.
+    private func writeCallWords(_ e: CallCore.Entry, _ words: String) {
+        guard phase == .ready, engine != nil else { agentRunner.onStatusNote?("⚠️ The model is busy. No call was made."); return }
+        let first = e.id.isEmpty ? "the person you phone" : e.name.split(separator: " ").first.map(String.init) ?? e.name
+        EventLog.add("call: writing the words first")
+        appRanTool = true       // words, not a page, and no second look for a tool
+        callStopped = false
+        afterTurn = { [weak self] answer in
+            guard let self else { return }
+            guard let answer, !self.callStopped else { self.agentRunner.onStatusNote?("📞 No call was made."); return }
+            self.agentRunner.placeCall(e, say: CallWords.clean(answer))
+        }
+        runTurn(prompt: CallWords.prompt(words, to: first, owner: CallTalk.shared.owner), shownText: "", hiddenUserTurn: false, depth: 0)
+    }
+
+    /// `byMail`: the answer goes to the mail app, not to Messages.
+    private struct Receiver { let name: String; let byMail: Bool }
+
+    /// Who the message is for while "What should I write to Margit?" waits for its answer, and since when.
+    private var messageTo: Receiver?
+    private var messageAsked = Date.distantPast
+
+    /// The user went to Rooms: what is typed next in this chat is not the answer any more.
+    func dropMessageQuestion() { messageTo = nil }
+
+    /// "Send a message to Margit", "Email Margit": asks what to write; the next line is the text. True: taken here, no model turn.
+    private func messageOrder(_ text: String, _ waiting: Receiver?) -> Bool {
+        func say(_ note: String, aloud: Bool, icon: String = "💬 ") {
+            messages.append(ChatMessage(role: .user, text: text))
+            if turnStartAnnounced { turnStartAnnounced = false } else { onTurnStart?() }
+            messages.append(ChatMessage(role: .note, text: icon + note))
+            if aloud { onToolNote?(note) }
+            saveChat()
+            onAssistantDone?()
+        }
+        if let to = MessageCore.bareTo(text).map({ Receiver(name: $0, byMail: false) })
+            ?? MessageCore.bareEmail(text).map({ Receiver(name: $0, byMail: true) }) {
+            messageTo = to
+            messageAsked = Date()
+            say("What should I write to \(to.name)?", aloud: true)
+            return true
+        }
+        // Another order instead of an answer ("set a timer", "open Slack") is that order.
+        guard let waiting else { return false }
+        let said = waiting.byMail ? MessageCore.mailAnswer(text, to: waiting.name) : text
+        guard !MessageCore.otherOrder(said, to: waiting.name), AgentToolsCore.openApp(text) == nil else { return false }
+        let to = waiting.name, thing = waiting.byMail ? "email" : "message"
+        // No model turn ran, so the model is told with the next question: "make it twenty minutes" needs the text.
+        if MessageCore.cancelled(said) {
+            pendingStatus.append("the user called off the \(thing) to \(to); nothing was sent")
+            say("OK, no \(thing).", aloud: true)
+            return true
+        }
+        let words = MessageCore.text(said, to: to)
+        let call = AgentToolsCore.Call(name: "send_message", args: ["to": to, "text": words])
+        let done = waiting.byMail ? agentRunner.email(call) : agentRunner.execute(call)
+        let app = waiting.byMail ? "the mail app" : "Messages"
+        pendingStatus.append("the user asked for \(waiting.byMail ? "an email" : "a message") to \(to); "
+            + (done.forModel.hasPrefix("Not done") ? "\(app) could not be opened and nothing was sent. The text was: "
+                : "the app opened \(app), where the user taps Send, with the text: ")
+            + (words.count > 1500 ? words.prefix(1500) + "…" : words))
+        say(done.shown.replacingOccurrences(of: "💬 ", with: ""), aloud: false, icon: waiting.byMail ? "" : "💬 ")
+        return true
+    }
+
+    /// Never a text the model made up, and never a message where a call was asked for. "Email Anna that…" opens a mail
+    /// draft instead of a message.
+    private func messageRefusal(_ call: AgentToolsCore.Call) -> AgentToolsCore.ToolOutcome? {
+        guard call.name == "send_message" else { return nil }
+        if CallCore.asked(askedPrompt) != nil { return .refused("the user asked for a phone call, not a message") }
+        if MessageCore.bareTo(askedPrompt) != nil || MessageCore.bareEmail(askedPrompt) != nil { return .refused("the user has not said what to write; ask that first") }
+        return MessageCore.asksEmail(askedPrompt) ? agentRunner.email(call) : nil
+    }
+
+    /// `waiting`: "What should I write to Tom?" was open, so "Call Mum" may be the text for Tom. The app then never calls
+    /// without a card, and a line that fits no contact is the text.
+    private func callOrder(_ ask: CallCore.Ask, _ text: String, words: String? = nil, waiting: Receiver? = nil) {
+        phase = .generating
+        let mine = ChatMessage(role: .user, text: text)
+        messages.append(mine)
+        onTurnStart?()            // while the voice still knows this line was spoken
+        appSearchID += 1
+        let id = appSearchID
+        appSearching = true
+        turnStartedAt = Date()
+        Task { @MainActor in
+            var found = CallCore.Found.nobody
+            var access = PhoneBook.Access.open
+            if let number = ask.number {
+                found = .call(CallCore.Entry(id: "", name: number, number: number))
+            } else {
+                access = await self.agentRunner.contactsAccess()
+                if access == .open || access == .some { found = CallCore.find(ask, in: await PhoneBook.entries()) }
+            }
+            // Stop was tapped during the lookup: no call.
+            guard id == self.appSearchID, self.appSearching else { return }
+            self.appSearching = false
+            EventLog.add("call: \(found.count) found")
+            self.phase = .ready
+            if waiting != nil, case .call(let e) = found { found = .ask([e]) }
+            switch found {
+            case .call(let e):
+                self.saveChat()
+                self.agentRunner.startCall(e, words: words)
+                if self.phase != .ready { return }   // the words are being written
+            case .ask(let choices):
+                self.messages.append(ChatMessage(role: .note, text: "📞 " + CallCore.question(choices)))
+                self.agentRunner.askCall(choices, words: words)
+            case .nobody where waiting == nil && (ask.certain || access == .refused):
+                let note = PhoneBook.nobody(ask.who, access)
+                self.messages.append(ChatMessage(role: .note, text: "📞 " + note))
+                self.onToolNote?(note)
+            case .nobody:
+                // "Call customer support": perhaps not a contact at all, so the model answers.
+                self.messages.removeAll { $0.id == mine.id }
+                self.turnStartAnnounced = true
+                if waiting != nil, self.messageOrder(text, waiting) { return }
+                if !self.send(text) { self.turnStartAnnounced = false }
+                return
+            }
+            self.saveChat()
+            self.onAssistantDone?()
+        }
+    }
+
     /// Tools a face-to-face turn may run: reading prices and the web, and the notes (a tester's demo, 16 Dec 2026).
     /// Nothing that sends, books or changes anything: other phones' voices reach these turns too.
     /// No Gmail, Google Calendar or Google Drive either: anyone in the room could ask the phone to read the owner's
     /// mail, appointments or documents aloud.
     static let faceToFaceTools: Set<String> = ["where_am_i", "phone_status", "market_quote", "web_search", "save_note", "search_notes"]
 
+    /// `byUser`: the composer's Send or the microphone. Only then may a line start a phone call by itself; starters,
+    /// sensor events and pages never can.
     @discardableResult
-    func send(_ rawText: String) -> Bool {
+    func send(_ rawText: String, byUser: Bool = false) -> Bool {
         let text = rawText.trimmingCharacters(in: .whitespacesAndNewlines)
         if attachedDocument != nil {
             return sendDocument(question: text)
@@ -1064,6 +1449,7 @@ final class ChatSession: ObservableObject {
             return true
         }
         attachedImage = nil
+        Premium.shared.newQuestion()
         let effectivePrompt = text.isEmpty ? "Describe what is in this photo concisely." : text
         #if SENSORS_ENABLED
         if photo == nil, EnvironmentQuestion.matches(text), let reading = environmentReading {
@@ -1076,24 +1462,37 @@ final class ChatSession: ObservableObject {
             return true
         }
         #endif
+        // "Call Margit": the app finds the number and calls; no model turn.
+        let waitingTo = byUser && Date().timeIntervalSince(messageAsked) < 180 ? messageTo : nil
+        messageTo = nil
+        let errand = CallWords.split(text), contactsOpen = PhoneBook.access == .open || PhoneBook.access == .some
+        // While "What should I write to Tom?" waits, only a plain "Call Mum" is a call: "Phone died" is the text.
+        if byUser, photo == nil, autochatPrompt() == nil, PhoneBook.canCall, let ask = CallCore.asked(errand?.call ?? text),
+           waitingTo == nil ? ask.likely || contactsOpen : ask.sure && (ask.certain || contactsOpen) {
+            callOrder(ask, text, words: errand?.words, waiting: waitingTo)
+            return true
+        }
+        if byUser, photo == nil, autochatPrompt() == nil, messageOrder(text, waitingTo) { return true }
         // "Open my calendar", "open chrome", "show me Slack": the app opens that app; no model turn.
         if photo == nil, autochatPrompt() == nil, let target = AgentToolsCore.openApp(text), let url = URL(string: target.url) {
             messages.append(ChatMessage(role: .user, text: text))
+            onTurnStart?()
             EventLog.add("open app: \(target.name)")
             UIApplication.shared.open(url, options: [:]) { ok in
                 EventLog.add("open app: \(target.name) \(ok ? "opened" : "not opened")")
-                if !ok {
-                    if PendantHIDBridge.isAvailable {
-                        Task { @MainActor in
-                            let note = await PendantHIDBridge.shared.openViaSpotlight(target.name)
-                            self.messages.append(ChatMessage(role: .note, text: note))
-                            self.saveChat()
-                        }
-                    } else {
+                Task { @MainActor in
+                    if !ok, PendantHIDBridge.isAvailable {
+                        let note = await PendantHIDBridge.shared.openViaSpotlight(target.name)
+                        self.messages.append(ChatMessage(role: .note, text: note))
+                        self.saveChat()
+                    } else if !ok {
                         let note = "\(target.name) could not be opened. Is it installed?"
                         self.messages.append(ChatMessage(role: .note, text: note))
                         self.onToolNote?(note)
                     }
+                    // Ends the turn for the voice: still in this app, a conversation listens on. Without it the conversation
+                    // stayed open with nobody listening, and requests to Connect waited for its end.
+                    self.onAssistantDone?()
                 }
             }
             return true
@@ -1102,11 +1501,14 @@ final class ChatSession: ObservableObject {
         if photo == nil, agentToolsEnabled, PendantHIDBridge.isAvailable, autochatPrompt() == nil,
            let appName = PendantHIDCore.directOpenAppName(for: text) {
             messages.append(ChatMessage(role: .user, text: text))
+            onTurnStart?()
             EventLog.add("pendant open app: \(appName)")
             Task { @MainActor in
                 let note = await PendantHIDBridge.shared.openViaSpotlight(appName)
+                EventLog.add("pendant open app done")
                 self.messages.append(ChatMessage(role: .note, text: note))
                 self.saveChat()
+                self.onAssistantDone?()   // as above: the app may not have opened
             }
             return true
         }
@@ -1163,26 +1565,25 @@ final class ChatSession: ObservableObject {
 
     // MARK: Attached document
 
-    /// Characters per token the cap assumes. The shown estimate uses 4 (English prose is about that); 3.5 leaves
-    /// room for text that splits into more tokens, so a document cut to the cap still fits.
-    nonisolated static let capCharsPerToken = 3.5
     /// Room kept for the system message before the engine has reported what it holds.
     nonisolated static let systemReserveTokens = 256
-    /// Room kept for the chat template and the line that names the document.
-    nonisolated static let documentFramingTokens = 32
 
-    /// How many characters of a document fit this chat now, next to a question of `questionChars` characters and a
+    /// How many tokens of a document (as ChatArchive.tokens counts) fit this chat now, next to the question and a
     /// full-length reply. The engine refuses a turn whose prompt plus `replyTokens` would pass `contextTokens`.
-    func documentBudgetChars(questionChars: Int = 0) -> Int {
+    private func documentRoom(_ doc: AttachedDocument, question: String) -> Int {
         let held = contextUsed > 0 ? contextUsed : Self.systemReserveTokens
-        let question = max(64, Int((Double(questionChars) / 3.0).rounded(.up)))
-        let tokens = activeContextTokens - held - Self.replyTokens - 1 - Self.documentFramingTokens - question
-        return max(0, Int(Double(tokens) * Self.capCharsPerToken))
+        let frame = ChatArchive.tokens(Self.documentPrompt(doc, text: "", truncated: true, question: question))
+        return max(0, activeContextTokens - held - Self.replyTokens - 96 - frame)
+    }
+
+    private static func documentPrompt(_ doc: AttachedDocument, text: String, truncated: Bool, question: String) -> String {
+        "Document: \(doc.name)\n\n" + text + "\n\n"
+            + (truncated ? "(The document continues; only this first part is included.)\n\n" : "") + question
     }
 
     /// The fit the chip shows: what would be sent with a short question.
     var attachedDocumentFit: AttachedDocument.Fit? {
-        attachedDocument.map { $0.fitted(maxChars: documentBudgetChars()) }
+        attachedDocument.map { $0.fitted(maxTokens: documentRoom($0, question: AttachedDocument.defaultQuestion)) }
     }
 
     /// "report.pdf (12 pages)", or "(first 5 of 12 pages)" when the rest did not fit.
@@ -1197,28 +1598,45 @@ final class ChatSession: ObservableObject {
     private func sendDocument(question rawQuestion: String) -> Bool {
         guard phase == .ready, engine != nil, let doc = attachedDocument else { return false }
         let question = rawQuestion.isEmpty ? AttachedDocument.defaultQuestion : rawQuestion
-        let fit = doc.fitted(maxChars: documentBudgetChars(questionChars: question.count))
-        guard !fit.text.isEmpty else {
+        let room = documentRoom(doc, question: question)
+        guard !doc.fitted(maxTokens: room).text.isEmpty else {
             messages.append(ChatMessage(role: .note, text: "No room left in this chat for \(doc.name): start a new chat."))
             return false
         }
         attachedDocument = nil
-        var prompt = "Document: \(doc.name)\n\n" + fit.text + "\n\n"
-        if fit.truncated { prompt += "(The document continues; only this first part is included.)\n\n" }
-        prompt += question
-        let shown = "📄 " + Self.documentLabel(doc, fit) + "\n" + question
-        EventLog.add("document turn, \(doc.pageCount) pages, \(fit.text.count) of \(doc.pages.reduce(0) { $0 + $1.count }) chars sent")
-        runTurn(prompt: prompt, shownText: shown, hiddenUserTurn: false, depth: 0)
-        status = "reading \(doc.name), about \(fit.approxTokens) tok..."
+        runDocumentTurn(DocumentTurn(doc: doc, question: question, maxTokens: room))
         return true
     }
 
+    /// A question about a document, and how much of the document goes with it. The size is an estimate: when the engine
+    /// finds it too long, the turn runs again with three quarters of it.
+    private struct DocumentTurn {
+        let doc: AttachedDocument
+        let question: String
+        let maxTokens: Int
+    }
+
+    private func runDocumentTurn(_ turn: DocumentTurn) {
+        let doc = turn.doc, fit = doc.fitted(maxTokens: turn.maxTokens)
+        let shown = "📄 " + Self.documentLabel(doc, fit) + "\n" + turn.question
+        EventLog.add("document turn, \(doc.pageCount) pages, \(fit.text.count) of \(doc.pages.reduce(0) { $0 + $1.count }) chars sent")
+        runTurn(prompt: Self.documentPrompt(doc, text: fit.text, truncated: fit.truncated, question: turn.question),
+                shownText: shown, hiddenUserTurn: false, depth: 0, document: turn)
+        status = "reading \(doc.name), about \(fit.approxTokens) tok..."
+    }
+
     private func runTurn(prompt question: String, shownText: String? = nil, image: UIImage? = nil, hiddenUserTurn: Bool,
-                         depth: Int, contextRetry: Bool = false, room: ((String?) -> Void)? = nil,
-                         faceToFace: Bool = false, faceLine: String? = nil, repairing: Bool = false) {
+                         depth: Int, contextRetry: Bool = false, room: ((String?) -> Void)? = nil, roomPlace: String? = nil,
+                         faceToFace: Bool = false, faceLine: String? = nil, repairing: Bool = false,
+                         document: DocumentTurn? = nil) {
         guard let eng = engine else { return }
+        // A question about a document or the surroundings, or Try again: the next line is not the text of a message any
+        // more. A reply in a room leaves the question open.
+        if !hiddenUserTurn, depth == 0, roomPlace == nil { messageTo = nil }
+        // Not for a turn that goes on with a question: after the app's own search, or the same words a second time.
+        if !hiddenUserTurn, depth == 0, !appRanTool, !contextRetry { Premium.shared.newQuestion() }
         // Notes from memory (the save_note tool's notes.json): the ones that match this question go in front of it,
-        // quoted, under notesCapTokens. Only for a question the user typed, with tools on; not with a document,
+        // quoted, under NotesMemory.capTokens. Only for a question the user typed, with tools on; not with a document,
         // whose room was measured without them.
         var notesBlock = ""
         var notesIDs: [Int] = []
@@ -1226,7 +1644,7 @@ final class ChatSession: ObservableObject {
             let saved = NotesStore.defaultStore().load()
             if !saved.isEmpty {
                 let notes = saved.enumerated().map { NotesMemory.Note(id: $0.offset + 1, text: $0.element.t, told: $0.element.at) }
-                let found = NotesMemory.lookup(question: question, notes: notes, cap: Self.notesCapTokens,
+                let found = NotesMemory.lookup(question: question, notes: notes, cap: NotesMemory.capTokens,
                                                exclude: notesGiven, cost: ChatArchive.tokens)
                 if !found.ids.isEmpty {
                     notesBlock = found.block + "\n\n"
@@ -1236,12 +1654,13 @@ final class ChatSession: ObservableObject {
             }
         }
         var wordsOnly = ""
+        let canvasChoice = canvasNext   // for Try again
         if depth == 0 {
             // A document question is answered in words; a starter or remix may ask for one page (or none) once.
             // The answer to the app's own Gmail search, or a request for Gmail, Calendar, Drive or Slack, is words, not a
-            // page: with Canvas on it came back as HTML (a tester and codexmb, 21 Dec 2026).
+            // page: with Canvas on it came back as HTML (two testers, 21 Dec 2026).
             let serviceTurn = appRanTool || (!hiddenUserTurn && agentToolsEnabled
-                && AgentToolsCore.serviceTool(question, gmail: gmailOn, calendar: calendarOn, drive: driveOn, slack: slackOn) != nil)
+                && AgentToolsCore.serviceTool(question, gmail: gmailOn, calendar: calendarOn, drive: driveOn, slack: slackOn, outlook: outlookOn) != nil)
             // A model told the page rules earlier in this chat can still write a page: say this one is words.
             if serviceTurn && canvasMode { wordsOnly = "\n(Answer this one in words, without a code block or a page.)" }
             turnCanvas = serviceTurn ? false
@@ -1263,12 +1682,76 @@ final class ChatSession: ObservableObject {
         #else
         let workBudget: Int? = nil
         #endif
-        let replyBudget = workBudget ?? (pageTurn ? CanvasCore.replyTokens : faceToFace ? faceTokens
+        // TF_REPLY_TOKENS: a measuring run's answer length (with TF_AUTOCHAT), so two runs can be compared.
+        let measured = autochatPrompt() == nil ? nil : ProcessInfo.processInfo.environment["TF_REPLY_TOKENS"].flatMap(Int.init)
+        let replyBudget = measured ?? workBudget ?? (pageTurn ? CanvasCore.replyTokens : faceToFace ? faceTokens
             : (room != nil ? Self.roomReplyTokens : (turnCanvas ? CanvasCore.replyTokens : Self.replyTokens)))
-        if !hiddenUserTurn, depth == 0, contextUsed > 0,
-           contextUsed + ChatArchive.tokens(notesBlock + question) + replyBudget + 64 > activeContextTokens {
+        // From the private chat to a room, or back: the model starts empty. The private chat is given back as text; a
+        // room gets only its own lines, also when its talk has filled the memory.
+        let roomFull = roomPlace != nil && contextUsed + ChatArchive.tokens(question) + replyBudget + 64 > activeContextTokens
+        // Group mode talks in the private chat's memory, but like a room it has no built-in search. Where that changes what
+        // the model has been told, it starts empty too and is given the chat back.
+        let others = roomPlace != nil || faceToFace
+        let otherSearch = !pageTurn && agentToolsEnabled && !selectedModel.isPlain && others != Qwen4Engine.roomSystemPrompt
+            && BuiltInSearchStore.source(privateChat: !others) != BuiltInSearchStore.source(privateChat: others)
+        let newPlace = roomPlace != contextRoom || roomFull || otherSearch
+        let cleanStart = !pageTurn && newPlace
+        if newPlace {
+            if roomPlace == nil {
+                pendingRecap = faceToFace && freshTalk ? nil : ChatArchive.recap(archivedMessages, maxTokens: 900)
+                CanvasCore.ruleGiven = false
+            }
+            contextRoom = roomPlace
+            contextUsed = 0
+            EventLog.add("context: clean start for the \(roomPlace == nil ? "chat" : "room")")
+        }
+        if faceToFace { freshTalk = false }
+        let told = roomPlace == nil ? pendingStatus.joined(separator: "; ") : ""   // a room gets none of it, see statusBlock
+        let tooLong = contextUsed > 0
+            && contextUsed + ChatArchive.tokens(notesBlock + told + question) + replyBudget + 64 > activeContextTokens
+        // A remix or Fix it when the model no longer has the whole page, or has no room left for the new one: the model
+        // starts clean with the page, its question and the change, and is given the chat back afterwards.
+        var pageChange: String? = nil
+        // The page is read once and written once: what the first leaves is the room for the second, up to the usual reply.
+        var pageRoom = replyBudget, pageTooLong = false
+        let roomFor = { (page: String, asked: String) -> Int in
+            let code = max(ChatArchive.tokens(page), page.count * 2 / 5)   // code splits finer: about two tokens for five characters
+            let words = max(0, ChatArchive.tokens(asked) - ChatArchive.tokens(page))
+            let left = min(replyBudget, self.activeContextTokens - 64 - 100 - words - code)   // 100: a page turn's short system message
+            return left >= code + 40 ? left : 0
+        }
+        if !hiddenUserTurn, depth == 0, turnCanvas, image == nil, !pageTurn, CanvasCore.isFollowUp(question),
+           tooLong || pendingRecap != nil, let page = pageToChange(question) {
+            let asked = canvasPage.flatMap { $0.html == page ? $0.prompt : nil } ?? pagePrompt(before: messages.count)
+            let whole = CanvasCore.changePrompt(page: page, asked: asked, change: question)
+            pageChange = whole
+            let left = roomFor(page, whole)
+            if left > 0 { pageRoom = left }   // else the engine says that it does not fit
+            contextUsed = 0
+            EventLog.add("canvas: clean start with the whole page, \(page.count) chars")
+        }
+        // The same for a typed change ("make it bigger"): the page goes with the request when what is left of the chat
+        // would not hold all of it. Not for a timer or a note, which need the tools.
+        if pageChange == nil, !hiddenUserTurn, depth == 0, turnCanvas, !canvasAsked, image == nil, document == nil, shownText == nil,
+           room == nil, roomPlace == nil, !faceToFace, !pageTurn, tooLong || pendingRecap != nil,
+           !agentToolsEnabled || !AgentToolsCore.mayAskTool(question), let page = canvasPage?.html, !page.isEmpty,
+           (tooLong ? ChatArchive.recap(archivedMessages, maxTokens: 900) : pendingRecap)?.contains(page) != true {
+            let asked = CanvasCore.typedPrompt(page: page, request: question)
+            let left = roomFor(page, asked)
+            if left > 0 {
+                pageChange = asked
+                pageRoom = left
+                contextUsed = 0
+                EventLog.add("canvas: the open page is sent again with the request, \(page.count) chars, room \(left)")
+            } else {
+                messages.append(ChatMessage(role: .note, text: "This page is too long for the model to change. Ask for a simpler version."))
+                pageTooLong = true
+                EventLog.add("canvas: the open page is too long to be sent again, \(page.count) chars")
+            }
+        }
+        if !hiddenUserTurn, depth == 0, tooLong, document == nil, pageChange == nil {   // a document was cut to the room left
             // This question would not fit after the chat so far: start the model again with the newest part of the chat.
-            keepNewestContext(eng)
+            keepNewestContext(eng, pages: !pageTooLong)
         }
         if !hiddenUserTurn {
             // Empty: the caller has put the line on the screen already (Group mode, text only).
@@ -1280,25 +1763,27 @@ final class ChatSession: ObservableObject {
         // document, whose room was measured without it; the next plain message carries it. A failed turn gives it
         // back (see the turn end).
         // A tool result sent again after the chat was trimmed carries the recap too: without it the model has the result
-        // but not the question (codexmb's review, 20 Dec 2026).
-        let recapGiven: String? = ((!hiddenUserTurn && depth == 0 && (shownText == nil || room != nil))
-            || (hiddenUserTurn && contextRetry)) ? pendingRecap : nil
+        // but not the question (a review, 20 Dec 2026).
+        let recapGiven: String? = roomPlace == nil && pageChange == nil && ((!hiddenUserTurn && depth == 0 && (shownText == nil || room != nil || afterTurn != nil))
+            || (hiddenUserTurn && (contextRetry || cleanStart))) ? pendingRecap : nil
         if let recapGiven, !pageTurn {
             pendingRecap = nil
             EventLog.add("chat recap given, \(recapGiven.count) chars")
         }
-        if !hiddenUserTurn, depth == 0, !canvasMode, CanvasCore.ruleGiven {
+        if !hiddenUserTurn, depth == 0, roomPlace == nil, !canvasMode, CanvasCore.ruleGiven {
             pendingStatus.append(CanvasCore.offStatus)
             CanvasCore.ruleGiven = false
         }
         var statusBlock = ""
-        if !hiddenUserTurn && depth == 0 && !pendingStatus.isEmpty {
+        // Not with the words for a phone call (the text of a message to someone else does not belong there), nor with a
+        // page turn, which leaves it out: it waits for the next question.
+        if !hiddenUserTurn && depth == 0 && roomPlace == nil && pageChange == nil && !pageTurn && afterTurn == nil && !pendingStatus.isEmpty {
             statusBlock = "[App: " + pendingStatus.joined(separator: "; ") + "]\n"
             pendingStatus = []
         }
         // Room lines heard since the model's last turn go in front of a typed question (a room turn carries its own).
         var roomBlock = ""
-        if !hiddenUserTurn && depth == 0 && shownText == nil && room == nil && !pendingRoomLines.isEmpty {
+        if !hiddenUserTurn && depth == 0 && shownText == nil && room == nil && pageChange == nil && !pendingRoomLines.isEmpty {
             roomBlock = RoomPrompt.block(pendingRoomLines)
             pendingRoomLines = []
         }
@@ -1312,24 +1797,36 @@ final class ChatSession: ObservableObject {
             }
         }
         let canvasTurn = turnCanvas   // a page is not read aloud, the words before it are
-        var canvasSpoken = 0
+        var handed = HandedOver()   // what the voice has of this reply
         // A request for a service names its tool to the model before the first reply.
         if depth == 0 {
             askedPrompt = hiddenUserTurn ? "" : (shownText ?? question)
             askedTool = (!appRanTool && !hiddenUserTurn && agentToolsEnabled && autochatPrompt() == nil && !pageTurn
                          && room == nil && !faceToFace && image == nil)
-                ? AgentToolsCore.serviceTool(question, gmail: gmailOn, calendar: calendarOn, drive: driveOn, slack: slackOn) : nil
+                ? AgentToolsCore.serviceTool(question, gmail: gmailOn, calendar: calendarOn, drive: driveOn, slack: slackOn, outlook: outlookOn) : nil
             if let askedTool { EventLog.add("the request needs \(askedTool): the model is told before its reply") }
         }
-        let toolHint = depth == 0 ? (askedTool.map { AgentToolsCore.toolHint($0) } ?? "") : ""
-        let text = pageTurn ? question : notesBlock + statusBlock + (recapGiven ?? "") + roomBlock + question + canvasAsk + wordsOnly + toolHint
+        var toolHint = depth == 0 ? (askedTool.map { AgentToolsCore.toolHint($0) } ?? "") : ""
+        // The phone's own tools (timer, alarm, note, event, message): the form of a call goes with the request.
+        if depth == 0, askedTool == nil, !appRanTool, !hiddenUserTurn, agentToolsEnabled, autochatPrompt() == nil, !pageTurn, pageChange == nil,
+           room == nil, !faceToFace, image == nil, AgentToolsCore.mayAskTool(question) {
+            toolHint = AgentToolsCore.hint(for: question)
+            EventLog.add("the request may need one of the phone's tools: the form of a call goes with it")
+        }
+        // The system message holds the day and time it was written; a chat goes on for days. Also with a document or the
+        // phone's own measurements in front of the question.
+        let nowLine = depth == 0 && !hiddenUserTurn && agentToolsEnabled && autochatPrompt() == nil && room == nil && !faceToFace
+            && selectedModel.isQwen4 ? AgentToolsCore.nowLine() : ""
+        let text = pageTurn ? question : pageChange ?? nowLine + notesBlock + statusBlock + (recapGiven ?? "") + roomBlock + question + canvasAsk + wordsOnly + toolHint
         messages.append(ChatMessage(role: .assistant, text: ""))
         let index = messages.count - 1
+        let replyID = messages[index].id
         phase = .generating
         turnStartedAt = Date()
         EventLog.add("turn start, prompt \(text.count) chars, photo \(image != nil), message \(index), depth \(depth)")
         if !hiddenUserTurn, room == nil, (autochatPrompt() == nil || Self.voiceTest) {
             if turnStartAnnounced { turnStartAnnounced = false } else { onTurnStart?() }
+            if afterTurn != nil { onQuietTurn?() }   // words for a call are not read out in the room
         }
 
         let flag = StopFlag()
@@ -1337,13 +1834,13 @@ final class ChatSession: ObservableObject {
         // Face to face always varies a little: the same words for the same kind of line stop a talk between phones.
         let temperature: Float = pageTurn ? 0 : repairing ? 0.9 : (sampling || faceToFace ? 0.7 : 0)
         let isAutochat = autochatPrompt() != nil
-        let toolsOn = agentToolsEnabled && !isAutochat
+        let toolsOn = agentToolsEnabled && !isAutochat && pageChange == nil
         if depth == 0 {
             turnNeedsTool = !appRanTool && !hiddenUserTurn && toolsOn && !pageTurn && room == nil && !faceToFace && image == nil
-                && AgentToolsCore.serviceTool(question, gmail: gmailOn, calendar: calendarOn, drive: driveOn, slack: slackOn) != nil
+                && AgentToolsCore.serviceTool(question, gmail: gmailOn, calendar: calendarOn, drive: driveOn, slack: slackOn, outlook: outlookOn) != nil
         }
         let appRan = depth == 0 && appRanTool   // this turn carries the result of the app's own search
-        if depth == 0 { appRanTool = false }
+        if depth == 0 { appRanTool = false; turnReadPrivate = appRan }
         let guarded = turnNeedsTool && toolsOn && depth < 2 && (depth == 0 || chainCalls.isEmpty)
         if guarded { EventLog.add("the request needs a tool: the reply is held until one is called") }
         if depth == 0 { slackTurn = UUID(); SlackConnection.shared.clearSearch() }
@@ -1366,26 +1863,33 @@ final class ChatSession: ObservableObject {
 
         let mayThink = selectedModel.isPlain   // see Thoughts
         var rawReply = ""
-        var spokenPrefixLen = 0
         var guardCut = false
         var loopCut = false
         var loopChecked = 0
 
         queue.async {
+            self.waitUntilBack()
+            flag.begun = true
             var vitSeconds: Double = 0
             let stats: TurnStats
             let tokenCallback: (String) -> Bool = { piece in
                 DispatchQueue.main.async {
+                    if loopCut { return }   // written before the model stopped: part of the loop
                     rawReply += piece
                     let seen = mayThink ? Thoughts.answer(rawReply, finished: false) : rawReply
-                    let shown = toolsOn ? AgentToolsCore.visible(seen) : seen
+                    let written = toolsOn ? AgentToolsCore.visible(seen) : seen
                     if guarded {
                         // Only a tool call is expected here. Prose is neither shown nor spoken, and a long one is cut.
-                        if shown.count > 240, !guardCut { guardCut = true; flag.isStopped = true }
+                        if written.count > 240, !guardCut { guardCut = true; flag.isStopped = true }
                         return
                     }
-                    // The model sometimes repeats the same lines until the reply limit: stop it there.
-                    if !loopCut, !pageTurn, rawReply.count - loopChecked >= 40 {
+                    // Thoughts written in front of the answer ("The user just said hello...") are neither shown nor spoken.
+                    // Before a tool call the words are complete: nothing of them is held back any more.
+                    let called = toolsOn && AgentToolsCore.callBegun(seen)
+                    let shown = toolsOn ? Musing.strip(written, finished: called) : seen
+                    // The model sometimes repeats the same lines until the reply limit: stop it there. Not in a page or a
+                    // 3D scene being written, which repeat lines for good reasons (LoopGuard leaves open code blocks alone).
+                    if !loopCut, !pageTurn, rawReply.count - loopChecked >= 40, !(canvasTurn && CanvasCore.isOpen(rawReply)) {
                         loopChecked = rawReply.count
                         if LoopGuard.repeatStart(rawReply) != nil { loopCut = true; flag.isStopped = true }
                     }
@@ -1396,28 +1900,17 @@ final class ChatSession: ObservableObject {
                         }
                         self.messages[index].text = shown
                     }
+                    // The voice waits while the end repeats: it may be a loop. It reads the rest when the reply goes on
+                    // differently, or below when it ends.
+                    if LoopGuard.repeating(rawReply) { return }
                     if canvasTurn {
-                        let words = CanvasCore.spoken(shown)
-                        if words.count > canvasSpoken {
-                            self.onAssistantPiece?(String(words.dropFirst(canvasSpoken)))
-                            canvasSpoken = words.count
-                        }
+                        if let more = handed.next(CanvasCore.spoken(shown)) { self.onAssistantPiece?(more) }
                     } else if mayThink {
                         let flow = Thoughts.flow(rawReply, finished: false)
-                        let told = toolsOn ? AgentToolsCore.visible(flow) : flow
-                        if told.count > spokenPrefixLen {
-                            self.onAssistantPiece?(String(told.dropFirst(spokenPrefixLen)))
-                            spokenPrefixLen = told.count
-                        }
-                    } else if toolsOn {
-                        if shown.count > spokenPrefixLen {
-                            let startIdx = shown.index(shown.startIndex, offsetBy: spokenPrefixLen)
-                            let delta = String(shown[startIdx...])
-                            spokenPrefixLen = shown.count
-                            self.onAssistantPiece?(delta)
-                        }
-                    } else {
-                        self.onAssistantPiece?(piece)
+                        let told = toolsOn ? Musing.strip(AgentToolsCore.visible(flow), finished: called) : flow
+                        if let more = handed.next(told) { self.onAssistantPiece?(more) }
+                    } else if let more = handed.next(shown) {
+                        self.onAssistantPiece?(more)
                     }
                 }
                 // The voice and the model share the graphics chip: while the voice is about to run out of sound, the model
@@ -1427,6 +1920,10 @@ final class ChatSession: ObservableObject {
                 return flag.isStopped
             }
 
+            if cleanStart {
+                Qwen4Engine.roomSystemPrompt = others
+                do { try eng.reset() } catch { EventLog.add("context: no clean start, \(error.localizedDescription)") }
+            }
             if let prep = preparedPhoto, let dir = modelDir {
                 do {
                     let encoded = try VisionEncoder.encode(modelDir: dir, prepared: prep)
@@ -1447,26 +1944,53 @@ final class ChatSession: ObservableObject {
                     stats = TurnStats(rc: -1, errorName: error.localizedDescription)
                 }
             } else {
-                if pageTurn {
+                if pageTurn || pageChange != nil {
                     Qwen4Engine.plainSystemPrompt = true
                     do { try eng.reset() } catch { EventLog.add("page: no clean start, \(error.localizedDescription)") }
                     Qwen4Engine.plainSystemPrompt = false
                 }
-                stats = eng.generate(prompt: text, maxTokens: replyBudget, temperature: temperature, onToken: tokenCallback)
+                stats = eng.generate(prompt: text, maxTokens: pageChange == nil ? replyBudget : pageRoom, temperature: temperature, onToken: tokenCallback)
             }
             // While the answer is still being read out: what the next turn starts with, whatever is said.
-            if !isAutochat || Self.voiceTest, !pageTurn { self.primeLater(eng) }
+            if !isAutochat || Self.voiceTest, !pageTurn, pageChange == nil { self.primeLater(eng) }
             DispatchQueue.main.async {
                 let stopped = flag.isStopped && !guardCut && !loopCut   // the app's own cuts are not the user's Stop
                 if loopCut {
                     EventLog.add("reply repeated itself: cut after \(stats.generatedTokens) tokens")
                     rawReply = LoopGuard.trimmed(rawReply)
-                }
-                if mayThink {
-                    rawReply = Thoughts.answer(rawReply, finished: true)
-                    if !rawReply.isEmpty, !guarded, index < self.messages.count {
-                        self.messages[index].text = toolsOn ? AgentToolsCore.visible(rawReply) : rawReply
+                } else if room != nil, !pageTurn, !stopped, replyBudget <= Self.roomReplyTokens, stats.generatedTokens >= replyBudget, !AgentToolsCore.callBegun(rawReply) {
+                    // A short reply reaches its limit before the guard above sees a loop: the copies are not posted or spoken.
+                    // One that ended by itself is left whole: three equal lines are an answer.
+                    let kept = LoopGuard.trimmed(rawReply, atLimit: true)
+                    if kept != rawReply {
+                        EventLog.add("room reply repeated itself: \(rawReply.count - kept.count) characters left out")
+                        rawReply = kept
                     }
+                }
+                // The finished reply without its thoughts, or as written when it was nothing else. A page in it stays whole.
+                let withoutThoughts = { (text: String) -> String in
+                    let answer = Musing.orWhole(text)
+                    return answer == text || CanvasCore.html(in: answer) == CanvasCore.html(in: text) ? answer : text
+                }
+                if !guarded, !stopped, stats.rc == 0 {
+                    // The voice gets what was held back while it might still have been thoughts ("The user is logged in.") or
+                    // a loop.
+                    let flow = !mayThink ? rawReply
+                        : canvasTurn ? Thoughts.answer(rawReply, finished: false) : Thoughts.flow(rawReply, finished: true)
+                    // A reply that was only thoughts is shown as written, so it is said as well; before a tool call neither.
+                    let whole = handed.count == 0 && AgentToolsCore.parse(mayThink ? Thoughts.answer(rawReply, finished: true) : rawReply).calls.isEmpty
+                    let told = !toolsOn ? flow
+                        : whole ? withoutThoughts(AgentToolsCore.visible(flow, finished: true)) : Musing.strip(AgentToolsCore.visible(flow, finished: true), finished: true)
+                    let words = canvasTurn ? CanvasCore.spoken(told) : told
+                    if let more = handed.next(words) {
+                        self.onAssistantPiece?(more)
+                    } else if loopCut, handed.gone(from: words) > 0 {
+                        self.onAssistantTakenBack?(handed.gone(from: words))
+                    }
+                }
+                if mayThink { rawReply = Thoughts.answer(rawReply, finished: true) }
+                if mayThink || toolsOn || loopCut, !rawReply.isEmpty, !guarded, index < self.messages.count {
+                    self.messages[index].text = toolsOn ? withoutThoughts(AgentToolsCore.visible(rawReply, finished: true)) : rawReply
                 }
                 self.stopFlag = nil
                 EventLog.add("turn end, rc \(stats.rc) \(stats.errorName), prefill \(stats.promptTokens) tok" + String(format: " %.2f s, decode ", stats.prefillSeconds) + "\(stats.generatedTokens) tok" + String(format: " %.1f tok/s, stopped ", stats.decodeTokPerSec) + "\(stopped)")
@@ -1497,7 +2021,7 @@ final class ChatSession: ObservableObject {
                     // A room turn: the words only. Tool calls are dropped, so nothing said in the room runs a tool;
                     // face to face, the reading tools and the notes run (faceToFaceTools) and the answer comes after.
                     let parsedRoom = toolsOn ? AgentToolsCore.parse(rawReply) : nil
-                    let words = parsedRoom?.text ?? rawReply
+                    let words = parsedRoom.map { $0.calls.isEmpty ? withoutThoughts($0.text) : Musing.strip($0.text, finished: true) } ?? rawReply
                     if faceToFace, !repairing, depth < 2, stats.rc == 0, !stopped {
                         faceToFaceCalls = (parsedRoom?.calls ?? []).filter { call in
                             Self.faceToFaceTools.contains(call.name)
@@ -1520,11 +2044,13 @@ final class ChatSession: ObservableObject {
                     if stats.rc == 0 && !stopped && !trimmed.isEmpty && faceToFaceCalls.isEmpty { roomReply = trimmed }
                 } else if stats.rc == 0 && !stopped && toolsOn {
                     let parsed = AgentToolsCore.parse(rawReply)
+                    // A thought before a call is not shown either.
+                    let words = parsed.calls.isEmpty ? withoutThoughts(parsed.text) : Musing.strip(parsed.text, finished: true)
                     if index < self.messages.count {
-                        if (parsed.text.isEmpty && !parsed.calls.isEmpty) || (guarded && parsed.calls.isEmpty) {
+                        if (words.isEmpty && !parsed.calls.isEmpty) || (guarded && parsed.calls.isEmpty) {
                             self.messages.remove(at: index)
                         } else {
-                            self.messages[index].text = parsed.text
+                            self.messages[index].text = words
                         }
                     }
                     if depth == 0 { self.chainCalls = [] }
@@ -1532,12 +2058,21 @@ final class ChatSession: ObservableObject {
                         // Names only, never what they were called with.
                         EventLog.add("tool calls at depth \(depth): " + parsed.calls.map(\.name).joined(separator: ", "))
                     }
+                    // It says it did what the user asked for, and nothing but look-ups ran.
+                    let claimed = depth < 2 && !AgentToolsCore.anyAction(self.chainCalls)
+                        && AgentToolsCore.claimsAction(request: self.askedPrompt, reply: parsed.text, lookedUp: appRan || !self.chainCalls.isEmpty)
                     var repeated = false
                     if !parsed.calls.isEmpty {
                         for call in parsed.calls {
                             let key = call.name + "|" + call.args.sorted { $0.key < $1.key }.map { "\($0.key)=\($0.value)" }.joined(separator: "&")
                             if depth > 0 && self.chainCalls.contains(key) { repeated = true; continue }
                             self.chainCalls.append(key)
+                            if self.turnReadPrivate, let outcome = AgentToolsCore.searchAfterPrivate(call.name) {
+                                self.messages.append(ChatMessage(role: .note, text: outcome.shown))
+                                modelFeedback.append("[\(call.name)] \(outcome.forModel)")
+                                needsAnswer = true
+                                continue
+                            }
                             // Web search goes over the network: it runs after this turn's bookkeeping, below.
                             if (call.name == "web_search" || call.name == "market_quote"
                                 || (room == nil && !faceToFace && SlackCore.handles(call.name) && call.name != "slack_send")
@@ -1553,24 +2088,34 @@ final class ChatSession: ObservableObject {
                                 outcome = self.changeSetting(call)
                             } else if call.name == "slack_send" {
                                 if room == nil && !faceToFace && self.slackOn {
-                                    var sendCall = call
-                                    if let named = SlackCore.channelNamed(in: self.askedPrompt),
-                                       named != SlackCore.channel(call.arg("channel")) {
+                                    let picked = call.arg("channel")
+                                    if let channel = SlackCore.sendChannel(picked: picked, in: self.askedPrompt) {
                                         var updated = call.args
-                                        updated["channel"] = named
-                                        sendCall = AgentToolsCore.Call(name: "slack_send", args: updated)
-                                        EventLog.add("slack_send: the model picked another channel than the one the user named: the user's is used")
+                                        updated["channel"] = channel
+                                        if channel != picked, channel != SlackCore.channel(picked) {
+                                            EventLog.add("slack_send: the model picked another channel than the one the user named: the user's is used")
+                                        }
+                                        outcome = self.agentRunner.slackSend(AgentToolsCore.Call(name: "slack_send", args: updated))
+                                    } else {
+                                        let named = SlackCore.channelChoices(in: self.askedPrompt)
+                                        EventLog.add("slack_send: the user named several channels and the model picked another: asked which one")
+                                        let choice = named.joined(separator: " or ")
+                                        outcome = AgentToolsCore.ToolOutcome(
+                                            forModel: "Not done: no message was sent. Ask the user which channel it goes to: \(choice).",
+                                            shown: "💬 Not sent. Which Slack channel: \(choice)?", needsAnswer: true)
                                     }
-                                    outcome = self.agentRunner.slackSend(sendCall)
                                 } else {
                                     outcome = .refused(SlackCore.Failure.disabled.rawValue)
                                 }
+                            } else if call.name == CallCore.tool, room == nil, !faceToFace {
+                                outcome = self.afterTurn != nil ? .refused("the app makes the call; write only the words to say")
+                                    : self.agentRunner.proposeCall(call, userText: self.askedPrompt)
                             } else if PendantHIDCore.handles(call.name) {
                                 outcome = (room == nil && !faceToFace && PendantHIDBridge.isAvailable)
                                     ? self.agentRunner.pendantControl(call)
                                     : .refused("Pendant is not connected in this chat.")
                             } else {
-                                outcome = self.agentRunner.execute(call)
+                                outcome = self.messageRefusal(call) ?? AgentToolsCore.addedBefore(call, request: self.askedPrompt, notes: self.messages.filter { $0.role == .note }.map(\.text)) ?? self.agentRunner.execute(call)
                             }
                             self.messages.append(ChatMessage(role: .note, text: outcome.shown))
                             modelFeedback.append("[\(call.name)] \(outcome.forModel)")
@@ -1593,13 +2138,13 @@ final class ChatSession: ObservableObject {
                             EventLog.add("the request needs a tool and the reply had none (\(guardCut ? "cut" : "ended")): told the model to call it")
                             followUpPrompt = AgentToolsCore.serviceNudge(tool: self.askedTool)
                         } else {
-                            // A calendar request the model would not write as a call: the app makes the card from
-                            // the chat's last answer that names a day and a time; the user confirms or cancels it.
+                            // A calendar request the model would not write as a call: the app adds the event from
+                            // the chat's last answer that names a day and a time, when the request means that one.
                             if self.askedTool == "add_event",
-                               let source = self.messages.last(where: { $0.role == .assistant && MailDates.eventArgs(from: $0.text, now: Date()) != nil }),
-                               let args = MailDates.eventArgs(from: source.text, now: Date()) {
-                                EventLog.add("the request needs add_event and the model wrote none twice: the app made the card from the chat")
-                                let outcome = self.agentRunner.execute(AgentToolsCore.Call(name: "add_event", args: args))
+                               let args = MailDates.chatEvent(for: self.askedPrompt, answers: self.messages.reversed().filter { $0.role == .assistant }.map(\.text), now: Date()) {
+                                EventLog.add("the request needs add_event and the model wrote none twice: the app took the event from the chat")
+                                let call = AgentToolsCore.Call(name: "add_event", args: args)
+                                let outcome = AgentToolsCore.addedBefore(call, request: self.askedPrompt, notes: self.messages.filter { $0.role == .note }.map(\.text)) ?? self.agentRunner.execute(call)
                                 self.messages.append(ChatMessage(role: .note, text: outcome.shown))
                             } else {
                                 EventLog.add("the request needs a tool and the second reply had none: said so")
@@ -1610,8 +2155,8 @@ final class ChatSession: ObservableObject {
                         }
                     } else if let shape = AgentToolsCore.callShape(rawReply) {
                         EventLog.add("reply shown as text though it looked like a tool call: " + shape)
-                        if depth < 2 && AgentToolsCore.claimsAction(parsed.text) { followUpPrompt = AgentToolsCore.nudge }
-                    } else if depth < 2 && !appRan && AgentToolsCore.claimsAction(parsed.text) {
+                        if claimed { followUpPrompt = AgentToolsCore.nudge }
+                    } else if claimed {
                         followUpPrompt = AgentToolsCore.nudge
                     } else if depth < 2, !appRan, self.chainCalls.isEmpty, self.gmailOn || self.calendarOn || self.driveOn || self.slackOn,
                               AgentToolsCore.claimsLookup(parsed.text) {
@@ -1624,13 +2169,17 @@ final class ChatSession: ObservableObject {
 
                 if canvasTurn, stats.rc == 0, index < self.messages.count,
                    let page = CanvasCore.html(in: self.messages[index].text) {
-                    self.onAssistantPiece?("\n" + Self.pageReadyLine)
-                    if CanvasCore.isCutOff(self.messages[index].text) {
-                        self.messages.append(ChatMessage(role: .note, text: "The page was cut off at the reply limit, "
-                            + "so it may not run. Ask for a simpler version."))
+                    let cutOff = CanvasCore.isCutOff(self.messages[index].text)
+                    // Stopped in the middle, the half stays in the chat and the page that was open stays open.
+                    if !(stopped && cutOff) {
+                        self.onAssistantPiece?("\n" + Self.pageReadyLine)
+                        if cutOff {
+                            self.messages.append(ChatMessage(role: .note, text: "The page was cut off at the reply limit, "
+                                + "so it may not run. Ask for a simpler version."))
+                        }
+                        self.canvasPage = CanvasPage(html: page, prompt: self.pagePrompt(before: index))
                     }
-                    self.canvasPage = CanvasPage(html: page, prompt: self.pagePrompt(before: index))
-                } else if canvasTurn, stats.rc == 0, index < self.messages.count {
+                } else if HologramCore.offered, canvasTurn, stats.rc == 0, index < self.messages.count {
                     // No page: a 3D scene opens in Canvas in 3D; one that cannot be read says so.
                     let reply = self.messages[index].text
                     if let scene = HologramCore.scene(in: reply) {
@@ -1642,24 +2191,38 @@ final class ChatSession: ObservableObject {
                     }
                 }
                 // A stopped answer says so: a turn that ends after a word or two must not look like a hang.
-                if stopped, stats.rc == 0 { self.messages.append(ChatMessage(role: .note, text: "Stopped.")) }
+                let retry = (hiddenUserTurn || image != nil) ? nil : (shownText == nil ? question : nil)
+                let leftNote = flag.leftApp ? ChatMessage(role: .note, text: "Stopped because you left the app.", retryPrompt: retry, retryCanvas: canvasChoice) : nil
+                if stopped, stats.rc == 0 { self.messages.append(leftNote ?? ChatMessage(role: .note, text: "Stopped.")) }
+                if loopCut, stats.rc == 0, room == nil, webCalls.isEmpty, followUpPrompt == nil {
+                    self.messages.append(ChatMessage(role: .note, text: "⚠️ The answer started to repeat itself, so it was stopped."))
+                }
                 if stats.rc != 0 {
                     if index < self.messages.count, self.messages[index].text.isEmpty {
                         self.messages.remove(at: index)
                     }
+                    if let turn = document, stats.errorName == "ContextFull", turn.maxTokens >= 256, index >= 1 {
+                        // More tokens than estimated: the same question with less of the document. The engine says so
+                        // before it reads anything, so another try costs no time.
+                        EventLog.add("document did not fit: sent again with three quarters of it")
+                        self.messages.remove(at: index - 1)
+                        self.turnStartAnnounced = true
+                        self.runDocumentTurn(DocumentTurn(doc: turn.doc, question: turn.question, maxTokens: turn.maxTokens * 3 / 4))
+                        return
+                    }
                     if restartEngine {
-                        let retry = (hiddenUserTurn || image != nil) ? nil : (shownText == nil ? question : nil)
-                        self.messages.append(ChatMessage(
+                        self.messages.append(leftNote ?? ChatMessage(
                             role: .note,
                             text: "error: \(stats.errorName). The model restarts by itself and is given the earlier messages of this chat again with your next one.",
-                            retryPrompt: retry))
-                    } else if stats.errorName == "ContextFull", !contextRetry, !hiddenUserTurn, depth == 0,
+                            retryPrompt: retry, retryCanvas: canvasChoice))
+                    } else if stats.errorName == "ContextFull", !contextRetry, !hiddenUserTurn, depth == 0, pageChange == nil,
                               shownText == nil || appRan, image == nil, index >= 1 {
                         // Full: keep the newest part of the chat and ask the same question again, once. After the
                         // app's own search the question is already on screen and the result goes along again.
                         if shownText == nil { self.messages.remove(at: index - 1) }
                         self.keepNewestContext(eng)
                         self.appRanTool = appRan
+                        self.canvasNext = canvasChoice
                         self.runTurn(prompt: question, shownText: shownText, hiddenUserTurn: false, depth: 0, contextRetry: true)
                         return
                     } else if stats.errorName == "ContextFull", !contextRetry, hiddenUserTurn, depth > 0, image == nil,
@@ -1673,11 +2236,15 @@ final class ChatSession: ObservableObject {
                         return
                     } else {
                         let why = stats.errorName == "ContextFull"
-                            ? "This question does not fit in the model's memory (\(self.activeContextTokens) tokens), even with "
+                            ? pageChange != nil ? "This page is too long for the model to change. Ask for a simpler version." : "This question does not fit in the model's memory (\(self.activeContextTokens) tokens), even with "
                               + "the earlier chat left out: shorten it, or start a new chat."
                             : "error: \(stats.errorName)"
                         self.messages.append(ChatMessage(role: .note, text: why))
                     }
+                }
+                // The document goes back to the message box, to be sent again.
+                if stats.rc != 0 || leftNote != nil, let turn = document, self.attachedDocument == nil, self.attachedImage == nil {
+                    self.attachedDocument = turn.doc
                 }
                 if stats.rc == 0 { self.contextUsed = stats.contextTokens }
                 self.lastDecodeTokPerSec = stats.rc == 0 && stats.generatedTokens > 0 ? stats.decodeTokPerSec : nil
@@ -1718,9 +2285,12 @@ final class ChatSession: ObservableObject {
                     let slackRequest = self.slackTurn
                     let usesSlack = webCalls.contains(where: { SlackCore.handles($0.name) })
                     self.status = usesSlack ? "Reading Slack…" : "searching the web..."
+                    let run = ToolsRun()
+                    self.toolsRun = run
                     Task { @MainActor in
                         var feedback = modelFeedback
                         for call in webCalls {
+                            if AgentToolsCore.readsPrivate(call.name) { self.turnReadPrivate = true }
                             let outcome: AgentToolsCore.ToolOutcome
                             if call.name == "where_am_i", let reading = self.environmentReading {
                                 outcome = AgentToolsCore.ToolOutcome(forModel: await reading(), shown: "📍 Sensors read", needsAnswer: true)
@@ -1741,18 +2311,22 @@ final class ChatSession: ObservableObject {
                             } else if call.name == "outlook_calendar" {
                                 outcome = await self.agentRunner.outlookCalendar(call)
                             } else {
-                                outcome = await self.agentRunner.webSearch(call)
+                                outcome = await self.agentRunner.webSearch(call, privateChat: room == nil && !faceToFace)
                             }
                             if usesSlack && self.slackTurn != slackRequest { return }
+                            guard self.toolsRun?.id == run.id else { return }   // Stop was tapped meanwhile
                             self.messages.append(ChatMessage(role: .note, text: outcome.shown))
                             feedback.append("[\(call.name)] \(outcome.forModel)")
                         }
+                        self.toolsRun = nil
                         self.runTurn(prompt: "[Tool result]\n" + feedback.joined(separator: "\n"),
                                      hiddenUserTurn: true, depth: depth + 1)
                     }
                     return
                 }
                 if !faceToFaceCalls.isEmpty, let room {
+                    let run = ToolsRun(room: room)
+                    self.toolsRun = run
                     Task { @MainActor in
                         var feedback: [String] = []
                         for call in faceToFaceCalls {
@@ -1770,10 +2344,12 @@ final class ChatSession: ObservableObject {
                             case "gmail_read": outcome = await self.agentRunner.gmailRead(call)
                             default: outcome = self.agentRunner.execute(call)
                             }
+                            guard self.toolsRun?.id == run.id else { return }   // Stop was tapped meanwhile
                             EventLog.add("face to face: tool \(call.name)")
                             self.messages.append(ChatMessage(role: .note, text: outcome.shown))
                             feedback.append("[\(call.name)] \(outcome.forModel)")
                         }
+                        self.toolsRun = nil
                         self.runTurn(prompt: "[Tool result]\n" + feedback.joined(separator: "\n")
                                         + "\n[Now say your answer out loud in 1 to 3 short spoken sentences.]",
                                      hiddenUserTurn: true, depth: depth + 1, room: room, faceToFace: true, faceLine: faceLine)
@@ -1785,8 +2361,17 @@ final class ChatSession: ObservableObject {
                     return
                 }
 
+                if pageChange != nil, !restartEngine { self.givePageBack(eng) }
                 self.phase = .ready
                 self.onAssistantDone?()
+                // By its id: a reply that was only a tool call is gone, and a tool's note stands in its place.
+                let answer = stats.rc == 0 && !stopped ? self.messages.last(where: { $0.id == replyID })?.text : nil
+                if let after = self.afterTurn {
+                    self.afterTurn = nil
+                    after(answer.flatMap { CallWords.clean($0).isEmpty ? nil : $0 })
+                } else if let answer, room == nil, !faceToFace {
+                    CallTalk.shared.offer(answer)   // only while a call from here is on; said on a tap
+                }
                 room?(roomReply)
                 if restartEngine {
                     EventLog.add("engine error \(stats.errorName): loading the model again")
@@ -1858,9 +2443,28 @@ final class ChatSession: ObservableObject {
             phase = .ready
             status = ""
             turnStartAnnounced = false
-            EventLog.add("stop tapped while the app searched Gmail")
-            onTurnCancelled?()
+            EventLog.add("stop tapped while the app looked something up")
             onLocalAPIStopped?()
+            // After the tap is done with, as at the end of a turn: the voice and Room talk wait for this.
+            DispatchQueue.main.async { self.onAssistantDone?() }
+            return true
+        }
+        if afterTurn != nil { callStopped = true }
+        if let run = toolsRun {
+            toolsRun = nil
+            messages.append(ChatMessage(role: .note, text: "Stopped."))
+            phase = .ready
+            status = ""
+            EventLog.add("stop tapped while the model's tools ran")
+            onLocalAPIStopped?()
+            // After the tap is done with, as at the end of a turn: the voice and Room talk wait for these.
+            DispatchQueue.main.async {
+                self.onAssistantDone?()
+                let after = self.afterTurn
+                self.afterTurn = nil
+                after?(nil)
+                run.room?(nil)
+            }
             return true
         }
         guard let flag = stopFlag else { return false }
@@ -1950,10 +2554,10 @@ extension ChatSession {
     /// One local-API request as one turn on a fresh model context (the engine keeps one chat's history, and a caller's
     /// conversation is not the one on screen). The chat on screen stays as it is and is given back to the model, as with
     /// a long chat, with the next chat message. `onPiece` returns true to stop (the caller went away); Stop in the app
-    /// also stops it. `done` runs on the main thread, once the next request can start.
+    /// also stops it. `done` gets the answer and whether it was stopped on this phone, and runs on the main thread, once the next request can start.
     func serveAPI(prompt: String, maxTokens: Int, temperature: Float,
                   onPiece: @escaping (String) -> Bool,
-                  done: @escaping (TurnStats, Bool) -> Void) -> APIRefusal? {
+                  done: @escaping (TurnStats, String, Bool) -> Void) -> APIRefusal? {
         guard let eng = engine, phase == .ready else { return phase == .generating ? .busy : .notReady }
         servingLocalAPI = true
         phase = .generating
@@ -1962,23 +2566,29 @@ extension ChatSession {
         let flag = StopFlag()
         stopFlag = flag
         EventLog.add("local API request, \(prompt.count) chars, max \(maxTokens) tok")
+        let mayThink = selectedModel.isPlain   // see Thoughts
         queue.async {
+            self.waitUntilBack()
+            flag.begun = true
+            var raw = "", growth = Thoughts.Growth()
             var stats: TurnStats
             do {
                 Qwen4Engine.plainSystemPrompt = true   // no phone tools for a caller on the network
                 try eng.reset()
                 Qwen4Engine.plainSystemPrompt = false
                 stats = eng.generate(prompt: prompt, maxTokens: maxTokens, temperature: temperature) { piece in
-                    onPiece(piece) || flag.isStopped
+                    raw += piece
+                    return onPiece(mayThink ? growth.add(piece) : piece) || flag.isStopped
                 }
+                if mayThink { _ = onPiece(growth.end()) }
             } catch {
                 Qwen4Engine.plainSystemPrompt = false
                 stats = TurnStats(rc: -1, errorName: error.localizedDescription)
             }
+            let stopped = flag.isStopped
             let resetOK = (try? eng.reset()) != nil
             if resetOK { self.primeNow(eng) }
-            let result = stats
-            let endedCleanly = (result.rc == 0 && !flag.isStopped)
+            let result = stats, text = mayThink ? Thoughts.answer(raw, finished: true) : raw
             DispatchQueue.main.async {
                 if !self.messages.isEmpty { self.pendingRecap = ChatArchive.recap(self.archivedMessages, maxTokens: 900) }
                 self.contextUsed = 0
@@ -1988,7 +2598,7 @@ extension ChatSession {
                 self.status = shownBefore
                 EventLog.add("local API reply, rc \(result.rc) \(result.errorName), \(result.generatedTokens) tok"
                     + String(format: " %.1f tok/s", result.decodeTokPerSec))
-                done(result, endedCleanly)
+                done(result, text, stopped)
                 self.onLocalAPIReady?()
             }
         }

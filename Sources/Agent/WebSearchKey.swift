@@ -2,7 +2,7 @@ import Foundation
 import Security
 
 /// The user's own search keys, one for Brave and one for Tavily, in the iPhone's keychain, readable only on this
-/// device while it is unlocked. Web search is offered to the model only while a key is stored.
+/// device while it is unlocked. While one is stored it does every web search; without one see BuiltInSearchStore.
 enum WebSearchKey {
     private static let chosenKey = "web_search_service"
 
@@ -35,6 +35,12 @@ enum WebSearchKey {
     static func load() -> String? { service.flatMap { load($0) } }
 
     static var isSet: Bool { service != nil }
+
+    /// There is no key at all. `load` also returns nil while the phone is locked. An unsigned copy in the Simulator has no
+    /// keychain, so no key either.
+    static var isMissing: Bool {
+        WebSearchService.allCases.allSatisfy { [errSecItemNotFound, errSecMissingEntitlement].contains(SecItemCopyMatching(query($0) as CFDictionary, nil)) }
+    }
 
     /// Stores the key with the service it belongs to and picks that service. Returns false when the keychain refused.
     @discardableResult

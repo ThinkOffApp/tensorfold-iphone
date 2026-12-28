@@ -15,7 +15,9 @@ struct LocalAPIView: View {
                     Text("Lets other devices on your Wi-Fi ask the model on this \(ThisDevice.name), with the OpenAI chat API. "
                          + "Off by default. Works only while LocalFrontier is open, answers only callers on your local "
                          + "network who send the key, and never uses mobile data. Questions sent this way are not saved "
-                         + "in your chats, and the phone tools (calendar, timers, notes) are not available to them.")
+                         + "in your chats, and the phone tools (calendar, timers, notes) are not available to them."
+                         + (api.chat?.callerToolsBlocked == true
+                            ? "\n\nAn app that sends its own tools with a question, as many chat and agent apps always do, gets an error while Phone tools is on. Turn Phone tools off in Settings for such an app." : ""))
                 }
                 if api.enabled {
                     Section {
@@ -60,7 +62,7 @@ struct LocalAPIView: View {
                         Button(showKey ? "Hide key" : "Show key") { showKey.toggle() }
                         Button("Copy key") { UIPasteboard.general.string = api.key }
                         Button("New key", role: .destructive) { api.newKey() }
-                        copyRow("Model", LocalAPICore.modelID)
+                        copyRow("Model", api.modelID)
                     }
                     Section {
                         Text(example)
@@ -86,7 +88,7 @@ struct LocalAPIView: View {
         return "curl \(base)/chat/completions \\\n"
             + "  -H \"Authorization: Bearer $KEY\" \\\n"
             + "  -H \"Content-Type: application/json\" \\\n"
-            + "  -d '{\"model\":\"\(LocalAPICore.modelID)\",\"messages\":[{\"role\":\"user\",\"content\":\"Hello\"}]}'"
+            + "  -d '{\"model\":\"\(api.modelID)\",\"messages\":[{\"role\":\"user\",\"content\":\"Hello\"}]}'"
     }
 
     private func copyRow(_ title: String, _ value: String) -> some View {

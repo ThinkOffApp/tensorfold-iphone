@@ -2,7 +2,7 @@ import Foundation
 
 /// "scroll up" said or typed in the chat itself: the chat scrolls, with no model turn and no new line in it. Sent
 /// through the pendant it scrolled up and was pulled straight back to the end by the app's own "🖱 Scroll up" line
-/// (iPhone Duo, 22 Dec 2026); without a pendant it became a question to the model.
+/// (a tester, Duo, 22 Dec 2026); without a pendant it became a question to the model.
 public enum ChatScroll: Equatable {
     case up, down, top, bottom
 

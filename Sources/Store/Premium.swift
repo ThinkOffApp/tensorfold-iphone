@@ -13,7 +13,7 @@ import SwiftUI
 final class Premium: ObservableObject {
     static let shared = Premium()
 
-    static let monthlyID = "app.localfrontier.ios.premium.monthly"
+    nonisolated static let monthlyID = "app.localfrontier.ios.premium.monthly"
     static let productIDs = [monthlyID]
 
     nonisolated private static let cacheKey = "premium.entitledUntil"
@@ -70,8 +70,24 @@ final class Premium: ObservableObject {
         guard let until = UserDefaults.standard.object(forKey: cacheKey) as? Date else { return false }
         return until.addingTimeInterval(offlineGraceDays * 86_400) > Date()
     }
-    /// The account bridges (Gmail, Google Calendar, Google Drive, Slack, Outlook): one free day from the first
-    /// connected account, then Premium (22 Dec 2026). Testers keep them open without the day and are never
+    /// The end of the paid period as the App Store last said, nil without one.
+    nonisolated static var paidUntil: Date? { UserDefaults.standard.object(forKey: cacheKey) as? Date }
+    /// The App Store has shown the subscription for sale on this phone, at least once. Before that nothing is locked, no
+    /// free day starts and no built-in search is offered.
+    nonisolated static var storeShown: Bool {
+        get {
+            #if PREMIUM_DEV_SERVER
+            return true   // a Simulator started without the StoreKit file has no product
+            #else
+            return UserDefaults.standard.bool(forKey: shownKey)
+            #endif
+        }
+        set { UserDefaults.standard.set(newValue, forKey: shownKey) }
+    }
+    nonisolated private static let shownKey = "premium.storeShown"
+
+    /// The account bridges (Gmail, Google Calendar, Google Drive, Slack, Outlook) and the built-in web search: one free day
+    /// from the first connected account or search, then Premium (22 and 26 Dec 2026). Testers keep them open without the day and are never
     /// asked to subscribe: one build serves TestFlight and the App Store, so the app looks at where it came from.
     /// The BRIDGES_DAY flag gives a test copy the App Store behaviour, to try the day and the Premium screen.
     nonisolated static var bridgesFree: Bool {
@@ -96,34 +112,59 @@ final class Premium: ObservableObject {
         #endif
     }
     /// Whether the bridges may be used, off the main actor (engine, tool runner).
-    nonisolated static var bridgesOpen: Bool { bridgesFree || cachedActive || BridgeDayStore.state() != .over }
+    nonisolated static var bridgesOpen: Bool { open(premium: cachedActive) }
     /// Whether the bridges may be used, for the views (follows isPremium).
-    var bridgesOpen: Bool { Self.bridgesFree || isPremium || BridgeDayStore.state() != .over }
-    /// "Free day: 5 hours left…", "Your free day is over…", or nil with Premium.
-    var bridgeLine: String? { Self.bridgesFree || isPremium ? nil : BridgeDayStore.line() }
+    var bridgesOpen: Bool { Self.open(premium: isPremium) }
+    nonisolated private static func open(premium: Bool) -> Bool {
+        BridgeDay.open(tester: bridgesFree, storeShown: storeShown, premium: premium, day: BridgeDayStore.state())
+    }
+    /// "Free day: 5 hours left…", "Your free day is over…", or nil with Premium and before Premium is for sale here.
+    var bridgeLine: String? { Self.bridgesFree || !Self.storeShown || isPremium ? nil : BridgeDayStore.line() }
+
+    /// Google or Outlook set up with the user's own client ID (`builtIn` false: this build has none) is not part of what
+    /// Premium sells, so it is not locked and starts no free day. The Premium screen does not name it either.
+    nonisolated static func open(builtIn: Bool) -> Bool { !builtIn || bridgesOpen }
+    func open(builtIn: Bool) -> Bool { !builtIn || bridgesOpen }
 
     /// The app shows the Premium screen when this turns true (a bridge was asked for after the free day, or it ended).
     @Published var asking = false
+    private var asks = PremiumAsk()
+
+    /// The user asked something new: it may open the Premium screen again.
+    func newQuestion() { asks.newQuestion() }
+
+    /// Opens the Premium screen, once for a question. After that the screen that comes once after the day is not needed.
+    func ask(dayEnded: Bool = false) {
+        guard asks.take(dayEnded: dayEnded) else { return }
+        if BridgeDayStore.state() == .over { _ = BridgeDayStore.askOnce() }
+        asking = true
+    }
 
     /// For a tool about to use a bridge: true when it may. After the free day it opens the Premium screen instead.
-    nonisolated static func openOrAsk() -> Bool {
-        if bridgesOpen { return true }
-        Task { @MainActor in shared.asking = true }
+    nonisolated static func openOrAsk(builtIn: Bool = true) -> Bool {
+        if open(builtIn: builtIn) { return true }
+        Task { @MainActor in shared.ask() }
         return false
     }
 
-    /// An account was connected: the first one starts the free day.
+    /// An account was connected or a built-in search ran: the first one starts the free day.
     func bridgeConnected() {
-        guard !Self.bridgesFree, !isPremium else { return }
+        guard !Self.bridgesFree, Self.storeShown, !isPremium else { return }
         BridgeDayStore.start()
         objectWillChange.send()
     }
 
+    /// The search server says that the free day of this Apple Account is over: it is over here too, for everything.
+    func dayUsed() {
+        BridgeDayStore.end()
+        objectWillChange.send()
+    }
+
     /// When the app comes to the front: the day starts for accounts connected before there was one, and the Premium
-    /// screen opens once when it is over.
+    /// screen opens once when it is over, at a time when the App Store gives the price.
     func bridgeDay(connected: Bool) {
         if connected { bridgeConnected() }
-        if !bridgesOpen, BridgeDayStore.askOnce() { asking = true }
+        if !bridgesOpen, isAvailable, BridgeDayStore.askOnce() { ask(dayEnded: true) }
     }
 
     /// True once the App Store has returned the product: the menu row and the paywall show only then.
@@ -136,6 +177,7 @@ final class Premium: ObservableObject {
         } catch {
             products = []
         }
+        if isAvailable { Self.storeShown = true }
         await updateTrialEligibility()
     }
 
@@ -196,6 +238,28 @@ final class Premium: ObservableObject {
             }
         }
         await updateTrialEligibility()
+    }
+
+    /// What the search server is shown instead of a name: the App Store's own signed word on the running subscription, or on
+    /// this install during the free day. Nil when StoreKit has none that checks out.
+    nonisolated static func searchProof(_ plan: BuiltInSearch.Plan) async -> String? {
+        #if PREMIUM_DEV_SERVER
+        return plan == .premium ? "dev-premium" : "dev-day-1"
+        #else
+        switch plan {
+        case .premium:
+            var best: (proof: String, end: Date)?
+            for await result in Transaction.currentEntitlements {
+                guard case .verified(let t) = result, t.productID == monthlyID, t.revocationDate == nil else { continue }
+                let end = t.expirationDate ?? .distantFuture
+                if best == nil || end > best!.end { best = (result.jwsRepresentation, end) }
+            }
+            return best?.proof
+        case .day:
+            guard let result = try? await AppTransaction.shared, case .verified = result else { return nil }
+            return result.jwsRepresentation
+        }
+        #endif
     }
 
     private func updateTrialEligibility() async {
@@ -268,7 +332,7 @@ final class Premium: ObservableObject {
     }
 }
 
-/// When the free day of the bridges began and the latest time seen since. In the Keychain, so that deleting the app
+/// When the free day of the bridges and the built-in search began and the latest time seen since. In the Keychain, so that deleting the app
 /// and installing it again does not give another day; a copy in UserDefaults keeps the frequent reads cheap.
 enum BridgeDayStore {
     private static let startKey = "bridge.day.start", latestKey = "bridge.day.latest", askedKey = "bridge.day.asked"
@@ -300,13 +364,23 @@ enum BridgeDayStore {
         return BridgeDay.line(state(now: now), hours: BridgeDay.hoursLeft(start: t.start, latest: t.latest, now: now))
     }
 
-    /// Starts the day, once. Connecting again, or another account, does not restart it.
+    /// Starts the day, once. Connecting again, another account or another search does not restart it.
     static func start(now: Date = Date()) {
         guard times.start == nil else { return }
         UserDefaults.standard.set(now, forKey: startKey)
         UserDefaults.standard.set(now, forKey: latestKey)
         write(now)
         EventLog.add("bridges: the free day has started")
+    }
+
+    /// The day is over from now on, whether it had begun here or not.
+    static func end(now: Date = Date()) {
+        guard state(now: now) != .over else { return }
+        let start = BridgeDay.usedUpStart(now: now)
+        UserDefaults.standard.set(start, forKey: startKey)
+        UserDefaults.standard.set(now, forKey: latestKey)
+        write(start)
+        EventLog.add("bridges: the free day has been used, the search server says")
     }
 
     /// True the first time only.
@@ -357,14 +431,22 @@ struct PremiumView: View {
     static let termsURL = URL(string: "https://www.apple.com/legal/internet-services/itunes/dev/stdeula/")!
     static let privacyURL = URL(string: "https://localfrontier.app/privacy/")!
 
-    /// Only what Premium really adds: the bridges. Phone tools and notes work without it.
-    static let features: [(icon: String, title: String, detail: String)] = [
+    /// Only what Premium really adds in this build: the built-in search and the bridges it carries a client ID for. Phone
+    /// tools and notes work without it. A testing version never has the built-in search, so it is not named there.
+    static var features: [(icon: String, title: String, detail: String)] { features(tester: Premium.bridgesFree) }
+    static func features(tester: Bool) -> [(icon: String, title: String, detail: String)] { (tester ? [] : [
+        ("globe", "Web search", "The model looks things up online without a key of your own, \(BuiltInSearch.monthLimit) searches a month. The search words go through our server to Brave."),
+    ]) + (SlackVault.client.isEmpty ? [] : [
         ("number", "Slack", "Find Slack messages, and send one after you tap Send."),
+    ]) + (!GmailKeychain.builtInClientId ? [] : [
         ("envelope", "Gmail (read-only)", "The model searches and reads your mail when you ask, straight from Google to this iPhone."),
         ("calendar", "Google Calendar (read-only)", "The model looks up your events when you ask, straight from Google to this iPhone."),
         ("doc.text", "Google Drive (read-only)", "The model finds and reads your documents when you ask, straight from Google to this iPhone."),
+    ]) + (!OutlookKeychain.builtInClientId ? [] : [
         ("envelope.badge", "Outlook (read-only)", "The model searches your Outlook mail and reads upcoming calendar events when you ask, straight from Microsoft to this iPhone."),
-    ]
+    ]) }
+    static var row: String { row(tester: Premium.bridgesFree) }
+    static func row(tester: Bool) -> String { PremiumText.row(search: !tester, google: GmailKeychain.builtInClientId, slack: !SlackVault.client.isEmpty, outlook: OutlookKeychain.builtInClientId) }
 
     var body: some View {
         NavigationStack {
@@ -380,7 +462,7 @@ struct PremiumView: View {
                         }
                         .padding(.top, 8)
 
-                        Text("The model still runs on this phone. Chat, voice, Canvas, phone tools and notes stay free. Premium is for Bridges, your own accounts:")
+                        Text("The model still runs on this phone. Chat, voice, Canvas, phone tools, notes and web search with your own key stay free. Premium adds:")
                             .font(.subheadline)
                             .foregroundStyle(TFTheme.textSoft)
                             .fixedSize(horizontal: false, vertical: true)

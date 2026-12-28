@@ -47,6 +47,15 @@ final class NotesMemoryTests: XCTestCase {
         XCTAssertGreaterThanOrEqual(g.cases.filter { !$0.exclude.isEmpty }.count, 6)
     }
 
+    /// Each digit counts as a token: a note of a dozen phone numbers still goes with the question.
+    func testANoteOfPhoneNumbersIsGiven() {
+        let names = ["Margit", "Anna", "Jussi", "Olli", "Tiina", "Pekka", "Sari", "Mikko", "Laura", "Ville", "Hanna", "Eero"]
+        let text = "Numbers: " + names.enumerated().map { "\($1) +358 40 123 45\(10 + $0)" }.joined(separator: ", ")
+        let r = NotesMemory.lookup(question: "What is the phone number of Margit?", notes: [.init(id: 1, text: text, told: 1)],
+                                   cap: NotesMemory.capTokens, cost: ChatArchive.tokens)
+        XCTAssertEqual(r.ids, [1])
+    }
+
     func testNoNotesNoBlock() {
         let r = NotesMemory.lookup(question: "anything", notes: [], cap: 512, cost: Self.pieces)
         XCTAssertEqual(r.block, "")

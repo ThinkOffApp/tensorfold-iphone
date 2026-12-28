@@ -58,6 +58,7 @@ public enum WebSearchCore {
         case busy
         case service(Int)
         case offline
+        case noAnswer
         case unreadable
 
         public var description: String {
@@ -68,6 +69,7 @@ public enum WebSearchCore {
             case .busy: return "the search service is busy; the user can try again in a moment"
             case .service(let status): return "the search service answered with error \(status)"
             case .offline: return "the phone could not reach the search service (no connection)"
+            case .noAnswer: return "the search service did not answer; the user can try again in a moment"
             case .unreadable: return "the search service's answer could not be read"
             }
         }
@@ -218,7 +220,7 @@ public enum WebSearchCore {
         return "Searched the web for \"\(query)\"\(from)\(by)"
     }
 
-    /// Runs one search. Network errors become `Failure.offline`.
+    /// Runs one search. Network errors become `Failure.offline` or `.noAnswer`.
     public static func search(query: String, key: String, session: URLSession = .shared) async throws -> WebAnswer {
         if WebSearchService(key: key) == .brave {
             let news = matches(newsWords, query)
@@ -242,7 +244,7 @@ public enum WebSearchCore {
         do {
             (data, response) = try await session.data(for: request)
         } catch {
-            throw Failure.offline
+            throw NetCore.noConnection(error) ? Failure.offline : Failure.noAnswer
         }
         let status = (response as? HTTPURLResponse)?.statusCode ?? 0
         return try reading(status, data)

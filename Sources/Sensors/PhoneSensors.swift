@@ -144,13 +144,17 @@ final class PhoneSensors: NSObject, ObservableObject, @preconcurrency CLLocation
             case .authorizedAlways, .authorizedWhenInUse: places.requestLocation()
             default: resolveFix(nil); return
             }
-            Task { @MainActor [weak self] in
+            fixLimit = Task { @MainActor [weak self] in
                 try? await Task.sleep(for: .seconds(12))
-                self?.resolveFix(nil)
+                if !Task.isCancelled { self?.resolveFix(nil) }
             }
         }
     }
+    /// Ends the wait of the request it was started for, not of a later one.
+    private var fixLimit: Task<Void, Never>?
     private func resolveFix(_ point: CLLocation?) {
+        fixLimit?.cancel()
+        fixLimit = nil
         let waiting = fixWaiters
         fixWaiters = []
         for waiter in waiting { waiter.resume(returning: point) }

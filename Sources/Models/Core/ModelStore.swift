@@ -45,6 +45,9 @@ public struct DownloadState: Codable, Equatable, Sendable {
 ///         .tf-download.json                       DownloadState
 ///     Documents/<folder>/                         the finished model, after one rename
 ///
+/// When the finished folder is there already (a draft-head update, or a model with files missing), it stays in place
+/// and in use: only the files it lacks go through `.partial`, and they move into it once all of them are checked.
+///
 /// The state is the directory itself: nothing has to be remembered about a file that the file's own name and
 /// size do not already say. All methods are synchronous; the downloader calls them from its one queue.
 public struct ModelStore: Sendable {
@@ -85,14 +88,18 @@ public struct ModelStore: Sendable {
     /// Files with their own source (see ModelManifest.File.repo) are as long as the files they replace, so a size
     /// cannot tell an old copy from the new one. They count only when the folder's receipt, written when a download
     /// finished with every file's sha256 checked, names their sha256. A folder without that (an older download, a
-    /// copy by cable) is not complete: Download then hashes them once in reopenIncompleteFinal and fetches the old ones.
+    /// copy by cable) is not complete: Download then hashes them once (see vouchForGoodFiles) and fetches the old ones.
     public static func sourcedFilesConfirmed(dir: URL, manifest: ModelManifest) -> Bool {
         let sourced = manifest.files.filter { $0.repo != nil }
         guard !sourced.isEmpty else { return true }
-        guard let data = try? Data(contentsOf: dir.appendingPathComponent(receiptName)),
-              let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-              let hashes = obj["sha256"] as? [String: String] else { return false }
+        let hashes = receiptHashes(dir)
         return sourced.allSatisfy { hashes[$0.path] == $0.sha256 }
+    }
+
+    private static func receiptHashes(_ dir: URL) -> [String: String] {
+        guard let data = try? Data(contentsOf: dir.appendingPathComponent(receiptName)),
+              let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { return [:] }
+        return obj["sha256"] as? [String: String] ?? [:]
     }
 
     /// The installed folder split in two: the main model (every file but the draft head's own, at its size: it runs
@@ -106,11 +113,7 @@ public struct ModelStore: Sendable {
     }
 
     public static func draftHead(dir: URL, manifest: ModelManifest) -> DraftHead {
-        var hashes: [String: String] = [:]
-        if let data = try? Data(contentsOf: dir.appendingPathComponent(receiptName)),
-           let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
-            hashes = obj["sha256"] as? [String: String] ?? [:]
-        }
+        let hashes = receiptHashes(dir)
         let pending = manifest.files.filter {
             $0.repo != nil && (hashes[$0.path] != $0.sha256 || size(of: dir.appendingPathComponent($0.path)) != $0.size)
         }
@@ -147,7 +150,8 @@ public struct ModelStore: Sendable {
             }
         }
         var out: [Int: URL] = [:]
-        for (index, file) in manifest.files.enumerated() where !isVerified(index) && partSize(index) < file.size {
+        let here = filesHere()
+        for (index, file) in manifest.files.enumerated() where !here.contains(index) && partSize(index) < file.size {
             out[index] = found[file.sha256]
         }
         return out
@@ -196,6 +200,8 @@ public struct ModelStore: Sendable {
 
     // MARK: State
 
+    var stateExists: Bool { fm.fileExists(atPath: stateURL.path) }
+
     public func readState() -> DownloadState? {
         guard let data = try? Data(contentsOf: stateURL) else { return nil }
         return try? JSONDecoder().decode(DownloadState.self, from: data)
@@ -226,6 +232,19 @@ public struct ModelStore: Sendable {
     public func isVerified(_ index: Int) -> Bool {
         Self.size(of: verifiedURL(index)) == manifest.files[index].size
     }
+
+    /// The files that need no download: checked ones in the download's folder, and the installed folder's own.
+    public func filesHere() -> Set<Int> {
+        // While the swap runs, every file that is not in .partial any more has moved into the model folder.
+        let hashes = merging ? nil : Self.receiptHashes(finalDir)
+        return Set(manifest.files.indices.filter { index in
+            let file = manifest.files[index]
+            return isVerified(index) || (Self.size(of: finalURL(index)) == file.size
+                                         && (file.repo == nil || hashes == nil || hashes?[file.path] == file.sha256))
+        })
+    }
+
+    func finalURL(_ index: Int) -> URL { finalDir.appendingPathComponent(manifest.files[index].path) }
 
     public func partSize(_ index: Int) -> Int64 { Self.size(of: partURL(index)) ?? 0 }
 
@@ -340,12 +359,13 @@ public struct ModelStore: Sendable {
         for piece in segmentsOnDisk()[index] ?? [] { try? fm.removeItem(at: segmentURL(index, piece)) }
     }
 
-    /// Bytes of the model that are on disk in any form: checked files, joined parts and loose pieces.
+    /// Bytes of the model that are on disk in any form: checked files, the installed folder's good ones, joined parts
+    /// and loose pieces.
     public func bytesPresent() -> (total: Int64, perFile: [Int64]) {
-        let loose = segmentsOnDisk()
+        let loose = segmentsOnDisk(), here = filesHere()
         var perFile = [Int64](repeating: 0, count: manifest.files.count)
         for index in manifest.files.indices {
-            if isVerified(index) {
+            if here.contains(index) {
                 perFile[index] = manifest.files[index].size
             } else {
                 let have = partSize(index)
@@ -377,43 +397,106 @@ public struct ModelStore: Sendable {
             throw PromotionError.notComplete(manifest.files[index].path)
         }
         guard !fm.fileExists(atPath: finalDir.path) else { throw PromotionError.folderInTheWay }
+        try makeCopies(in: partialDir)
+        try? fm.removeItem(at: segmentsDir)
+        try writeReceipt()
+        Self.excludeFromBackup(partialDir)
+        try fm.moveItem(at: partialDir, to: finalDir)
+        // Last: without it a launch after a kill here would not know what the folder holds.
+        try? fm.removeItem(at: finalDir.appendingPathComponent(stateURL.lastPathComponent))
+        Self.excludeFromBackup(finalDir)
+    }
+
+    private func makeCopies(in dir: URL) throws {
         for copy in manifest.copyList {
-            let to = partialDir.appendingPathComponent(copy.path)
+            let from = dir.appendingPathComponent(copy.from), to = dir.appendingPathComponent(copy.path)
+            if fm.contentsEqual(atPath: from.path, andPath: to.path) { continue }
             try fm.createDirectory(at: to.deletingLastPathComponent(), withIntermediateDirectories: true)
             try? fm.removeItem(at: to)
-            try fm.copyItem(at: partialDir.appendingPathComponent(copy.from), to: to)
+            try fm.copyItem(at: from, to: to)
         }
-        try? fm.removeItem(at: segmentsDir)
-        try? fm.removeItem(at: stateURL)
+    }
+
+    private func writeReceipt() throws {
         let receipt: [String: Any] = ["repo": manifest.repo, "revision": manifest.revision, "family": manifest.family,
                                       "files": manifest.files.count, "bytes": manifest.totalBytes,
                                       "sha256": Dictionary(uniqueKeysWithValues: manifest.files.filter { $0.repo != nil }
                                                             .map { ($0.path, $0.sha256) })]
-        if let data = try? JSONSerialization.data(withJSONObject: receipt, options: [.sortedKeys]) {
-            try? data.write(to: partialDir.appendingPathComponent(Self.receiptName))
-        }
-        Self.excludeFromBackup(partialDir)
-        try fm.moveItem(at: partialDir, to: finalDir)
-        Self.excludeFromBackup(finalDir)
+        try JSONSerialization.data(withJSONObject: receipt, options: [.sortedKeys])
+            .write(to: partialDir.appendingPathComponent(Self.receiptName), options: .atomic)
     }
 
-    /// Download pressed while the model folder is incomplete: its files of the right size move into the download's
-    /// folder (kept, not fetched again), and the rest of the folder goes, so the finished download can take its name.
-    public func reopenIncompleteFinal() throws {
-        guard isDirectory(finalDir) else { return }
-        try preparePartial()
-        for (index, file) in manifest.files.enumerated() where !isVerified(index) {
-            let from = finalDir.appendingPathComponent(file.path)
-            guard Self.size(of: from) == file.size else { continue }
-            // A file with its own source replaced one of the same name and size (Qwen4's two MTP shards with Qwen's
-            // 8 Dec 2026 head patched in are exactly as long as RadixArk's), so for those the size is not enough:
-            // an older copy is downloaded again.
-            if file.repo != nil, (try? FileHasher.sha256Hex(of: from)) != file.sha256 { continue }
-            try fm.createDirectory(at: verifiedURL(index).deletingLastPathComponent(), withIntermediateDirectories: true)
-            try? fm.removeItem(at: partURL(index))
-            try fm.moveItem(at: from, to: verifiedURL(index))
+    // MARK: Into an installed folder
+
+    /// The new files are being moved into the model folder: the receipt waits in .partial until the last one is there.
+    var merging: Bool { fm.fileExists(atPath: partialDir.appendingPathComponent(Self.receiptName).path) }
+
+    /// Every file is here and the model folder exists: the new files take the place of the old ones, one rename each.
+    /// The model runs before, during and after it (the old receipt stays until the end, so the draft head waits), and
+    /// after a kill at any point the same call goes on where it stopped.
+    public func merge() throws {
+        try beginMerge()
+        for index in manifest.files.indices where isVerified(index) { try moveIn(index) }
+        try finishMerge()
+    }
+
+    func beginMerge() throws {
+        let here = filesHere()
+        for index in manifest.files.indices where !here.contains(index) {
+            throw PromotionError.notComplete(manifest.files[index].path)
         }
-        try fm.removeItem(at: finalDir)
+        if !merging { try writeReceipt() }
+    }
+
+    func moveIn(_ index: Int) throws { try replace(finalURL(index), with: verifiedURL(index)) }
+
+    func finishMerge(removePartial: Bool = true) throws {
+        try makeCopies(in: finalDir)
+        // Weights of another version. Whatever else is in the folder stays, the engine's own files among it.
+        let known = Set(manifest.files.map(\.path) + manifest.copyList.map(\.path))
+        for name in try fm.contentsOfDirectory(atPath: finalDir.path) where name.hasSuffix(".safetensors") && !known.contains(name) {
+            try? fm.removeItem(at: finalDir.appendingPathComponent(name))
+        }
+        try replace(finalDir.appendingPathComponent(Self.receiptName), with: partialDir.appendingPathComponent(Self.receiptName))
+        Self.excludeFromBackup(finalDir)
+        if removePartial { deletePartial() }
+    }
+
+    /// A rename in one step: there is no moment without the file.
+    private func replace(_ to: URL, with from: URL) throws {
+        try fm.createDirectory(at: to.deletingLastPathComponent(), withIntermediateDirectories: true)
+        if rename(from.path, to.path) != 0 { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
+    }
+
+    /// Files with their own source in the model folder that the receipt does not name are hashed once; the ones that are
+    /// this manifest's are written into it. Reads only, but for the receipt. For 5 GB shards it takes seconds each.
+    public func vouchForGoodFiles() throws {
+        let hashes = Self.receiptHashes(finalDir)
+        let good = manifest.files.indices.filter { index in
+            let file = manifest.files[index]
+            return file.repo != nil && hashes[file.path] != file.sha256 && Self.size(of: finalURL(index)) == file.size
+                && (try? FileHasher.sha256Hex(of: finalURL(index))) == file.sha256
+        }
+        if !good.isEmpty { try vouch(for: good) }
+        if finalComplete { try makeCopies(in: finalDir) }
+    }
+
+    func vouch(for files: [Int]) throws {
+        let url = finalDir.appendingPathComponent(Self.receiptName)
+        var receipt = (try? Data(contentsOf: url)).flatMap { try? JSONSerialization.jsonObject(with: $0) as? [String: Any] } ?? [:]
+        receipt["sha256"] = Self.receiptHashes(finalDir).merging(files.map { (manifest.files[$0].path, manifest.files[$0].sha256) }) { $1 }
+        try JSONSerialization.data(withJSONObject: receipt, options: [.sortedKeys]).write(to: url, options: .atomic)
+    }
+
+    /// Up to 0.8 a start moved the installed files into .partial before it looked at the space, and could end (or be
+    /// killed) without writing a state: the files go back into the model folder.
+    public func putBackFiles() throws {
+        for index in manifest.files.indices where isVerified(index) && Self.size(of: finalURL(index)) != manifest.files[index].size {
+            try replace(finalURL(index), with: verifiedURL(index))
+        }
+        guard finalExists else { return }
+        if manifest.files.indices.allSatisfy({ Self.size(of: finalURL($0)) == manifest.files[$0].size }) { try makeCopies(in: finalDir) }
+        Self.excludeFromBackup(finalDir)
     }
 
     public func deletePartial() {

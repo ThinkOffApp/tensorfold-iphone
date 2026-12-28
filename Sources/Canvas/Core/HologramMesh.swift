@@ -4,6 +4,18 @@ import simd
 /// Triangle meshes for the scene's shapes, each fitting the box -0.5...0.5 on every axis, so an object's size scales
 /// it straight. Eight floats a vertex: position, normal, texture u and v. Pure Swift, so `swift test` checks them.
 public struct HologramMesh: Sendable {
+    /// The most triangles one mesh of an opened 3D file may have: the memory is shared with the chat model.
+    public static let maxTriangles = 600_000
+
+    /// The triangles a binary STL file says it has, from its first 84 bytes and its size; nil when it is not one. The
+    /// count of a text STL would be letters, which name far more triangles than the file can hold.
+    public static func stlTriangles(head: Data, size: Int) -> Int? {
+        let bytes = [UInt8](head.prefix(84))
+        guard bytes.count == 84 else { return nil }
+        let count = (0..<4).reduce(0) { $0 | Int(bytes[80 + $1]) << (8 * $1) }
+        return 84 + 50 * count <= size ? count : nil
+    }
+
     public static let floatsPerVertex = 8
     public var vertices: [Float] = []
     public var indices: [UInt32] = []
@@ -30,6 +42,7 @@ public struct HologramMesh: Sendable {
         case .pyramid: return pyramid()
         case .torus: return torus(tube: tube, arc: arc)
         case .text: return quad()
+        case .tree: return HologramFigure.tree.mesh
         }
     }
 

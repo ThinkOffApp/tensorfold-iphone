@@ -152,6 +152,12 @@ public enum LocalAPICore {
         return h.hasPrefix("fd7a:115c:a1e0:")
     }
 
+    /// Whether a caller is answered. A Tailscale IPv6 address also looks like one of a home network, so it is asked
+    /// first: such a caller needs `tailnet` (Allow Tailscale is on and Tailscale runs), any other a local address.
+    public static func mayCall(_ host: String, tailnet: Bool) -> Bool {
+        isTailscale(host) ? tailnet : isLocal(host)
+    }
+
     // MARK: OpenAI-style chat types
 
     public enum JSONValue: Equatable, Sendable {
@@ -545,11 +551,33 @@ public enum LocalAPICore {
 
     // MARK: Responses & SSE chunks
 
-    public static let modelID = "qwen4-35b-a3b"
+    /// Why the caller's tools cannot be used now, or nil. `blocked`: the model still sees the phone's own tools and would mix
+    /// the two up. Said before anything is generated, so no wrong call is ever sent.
+    public static func toolsProblem(_ request: ChatRequest, blocked: Bool) -> String? {
+        guard blocked else { return nil }
+        let offered = !request.tools.isEmpty && request.toolChoice != .none
+        let used = request.messages.contains { !$0.toolCalls.isEmpty || $0.toolCallID != nil || $0.role == "tool" }
+        guard offered || used else { return nil }
+        return "Tools from a caller do not work while Phone tools is on: this version of the model engine would mix them up. "
+            + "In LocalFrontier, turn off Settings > Phone tools and send the request again. Requests without tools work."
+    }
 
-    public static func models(created: Int, contextWindow: Int? = nil) -> [String: Any] {
-        var limits: [String: Any] = ["tools": true]
-        var entry: [String: Any] = ["id": modelID, "object": "model", "created": created, "owned_by": "localfrontier"]
+    /// How a turn ended, for the caller: `finished` with its finish_reason, `cut` (stopped on the phone with words still to
+    /// come) or `failed`. Half an answer is not called finished.
+    public enum Ending: Equatable, Sendable { case finished(String), cut, failed }
+
+    public static func ending(rc: Int32, stopped: Bool, tokens: Int, maxTokens: Int,
+                              contextTokens: Int = 0, contextWindow: Int = .max) -> Ending {
+        if rc != 0 { return .failed }
+        if tokens >= maxTokens || contextTokens >= contextWindow { return .finished("length") }
+        return stopped ? .cut : .finished("stop")
+    }
+
+    public static let modelID = "qwen4-35b-a3b"   // the name when the caller of these gives none
+
+    public static func models(created: Int, model: String = modelID, contextWindow: Int? = nil, tools: Bool = true) -> [String: Any] {
+        var limits: [String: Any] = ["tools": tools]
+        var entry: [String: Any] = ["id": model, "object": "model", "created": created, "owned_by": "localfrontier"]
         if let contextWindow {
             entry["context_length"] = contextWindow
             entry["max_model_len"] = contextWindow
@@ -559,18 +587,18 @@ public enum LocalAPICore {
         return ["object": "list", "data": [entry]]
     }
 
-    public static func completion(id: String, created: Int, text: String, finish: String,
+    public static func completion(id: String, created: Int, model: String = modelID, text: String, finish: String,
                                   promptTokens: Int, completionTokens: Int) -> [String: Any] {
-        ["id": id, "object": "chat.completion", "created": created, "model": modelID,
+        ["id": id, "object": "chat.completion", "created": created, "model": model,
          "choices": [["index": 0, "message": ["role": "assistant", "content": text], "finish_reason": finish]],
          "usage": ["prompt_tokens": promptTokens, "completion_tokens": completionTokens,
                    "total_tokens": promptTokens + completionTokens]]
     }
 
-    public static func completion(id: String, created: Int, text: String?, toolCalls: [ToolCall], finish: String,
+    public static func completion(id: String, created: Int, model: String = modelID, text: String?, toolCalls: [ToolCall], finish: String,
                                   promptTokens: Int, completionTokens: Int) -> [String: Any] {
         guard !toolCalls.isEmpty else {
-            return completion(id: id, created: created, text: text ?? "", finish: finish,
+            return completion(id: id, created: created, model: model, text: text ?? "", finish: finish,
                               promptTokens: promptTokens, completionTokens: completionTokens)
         }
         let contentValue: Any = (text?.isEmpty == false) ? text! : NSNull()
@@ -579,31 +607,31 @@ public enum LocalAPICore {
         }
         let message: [String: Any] = ["role": "assistant", "content": contentValue, "tool_calls": wireCalls]
         let finishReason = (finish == "length") ? "length" : "tool_calls"
-        return ["id": id, "object": "chat.completion", "created": created, "model": modelID,
+        return ["id": id, "object": "chat.completion", "created": created, "model": model,
                 "choices": [["index": 0, "message": message, "finish_reason": finishReason]],
                 "usage": ["prompt_tokens": promptTokens, "completion_tokens": completionTokens,
                           "total_tokens": promptTokens + completionTokens]]
     }
 
-    public static func chunk(id: String, created: Int, delta: String?, finish: String?) -> [String: Any] {
+    public static func chunk(id: String, created: Int, model: String = modelID, delta: String?, finish: String?) -> [String: Any] {
         var d: [String: Any] = [:]
         if let delta { d["content"] = delta }
-        return ["id": id, "object": "chat.completion.chunk", "created": created, "model": modelID,
+        return ["id": id, "object": "chat.completion.chunk", "created": created, "model": model,
                 "choices": [["index": 0, "delta": d, "finish_reason": (finish as Any?) ?? NSNull()]]]
     }
 
-    public static func roleChunk(id: String, created: Int) -> [String: Any] {
-        ["id": id, "object": "chat.completion.chunk", "created": created, "model": modelID,
+    public static func roleChunk(id: String, created: Int, model: String = modelID) -> [String: Any] {
+        ["id": id, "object": "chat.completion.chunk", "created": created, "model": model,
          "choices": [["index": 0, "delta": ["role": "assistant"], "finish_reason": NSNull()]]]
     }
 
-    public static func toolCallChunk(id: String, created: Int, index: Int,
+    public static func toolCallChunk(id: String, created: Int, model: String = modelID, index: Int,
                                      callID: String?, name: String?, arguments: String) -> [String: Any] {
         var fn: [String: Any] = ["arguments": arguments]
         if let name { fn["name"] = name }
         var tc: [String: Any] = ["index": index, "function": fn]
         if let callID { tc["id"] = callID; tc["type"] = "function" }
-        return ["id": id, "object": "chat.completion.chunk", "created": created, "model": modelID,
+        return ["id": id, "object": "chat.completion.chunk", "created": created, "model": model,
                 "choices": [["index": 0, "delta": ["tool_calls": [tc]], "finish_reason": NSNull()]]]
     }
 }

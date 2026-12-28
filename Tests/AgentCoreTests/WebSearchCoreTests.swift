@@ -112,6 +112,10 @@ final class WebSearchCoreTests: XCTestCase {
         XCTAssertEqual(MarketQuoteCore.symbol(for: "AAPL"), "AAPL")
         XCTAssertEqual(MarketQuoteCore.symbol(for: "bitcoin"), "BTC-USD")
         XCTAssertNil(MarketQuoteCore.symbol(for: "apple"))
+        for name in ["Apple", "Tesla", "Nokia", "Microsoft"] { XCTAssertNil(MarketQuoteCore.symbol(for: name), name) }
+        for symbol in ["NVDA", "BRK-B", "NOKIA.HE", "^NDX", "ibm"] { XCTAssertEqual(MarketQuoteCore.symbol(for: symbol), symbol.uppercased()) }
+        XCTAssertTrue(NetCore.noConnection(URLError(.notConnectedToInternet)))
+        XCTAssertFalse(NetCore.noConnection(URLError(.timedOut)))
         let json = #"{"chart":{"result":[{"meta":{"symbol":"^IXIC","shortName":"NASDAQ Composite","currency":"USD","regularMarketPrice":23430.04,"previousClose":23587.96,"regularMarketTime":1797280716}}]}}"#
         let q = try MarketQuoteCore.readChart(Data(json.utf8))
         let utc = TimeZone(secondsFromGMT: 0)!

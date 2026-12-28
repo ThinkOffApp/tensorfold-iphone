@@ -1,22 +1,32 @@
 {
-  "version": "0.7.2",
-  "title": "What's new in LocalFrontier 0.7.2",
+  "version": "0.8",
+  "title": "What's new in LocalFrontier 0.8",
   "items": [
     {
-      "title": "Merry Christmas!",
-      "text": "The lobster wears an elf hat, with snow, until 30 December. You can switch it off in Settings."
+      "needs": "remote",
+      "title": "Remote: use your iPhone by voice",
+      "text": "Say \"open Chrome\", \"scroll down\" or \"go home\", in any app. It needs the pendant (a small Bluetooth board). Set it up in Settings, Hardware, Remote: the app takes you through each step and checks that it works."
     },
     {
-      "title": "Faster answers with Qwen4",
-      "text": "Fast Mode writes ordinary text about a third faster on our iPhone Duo. The answers stay the same."
+      "needs": "rooms",
+      "title": "Rooms",
+      "text": "Reply to a message, react to it and open links with a tap. Replies and reactions need the newest Rooms on your computer."
     },
     {
-      "title": "Coding with Canvas",
-      "text": "While the model writes a page, the chat says how far it is. The code no longer fills the chat."
+      "title": "Longer chats",
+      "text": "On an iPhone with 12 GB of memory, Qwen4 can remember about four times more of a chat. Turn on Extended context in Settings."
     },
     {
-      "title": "Small models",
-      "text": "The model's own thinking no longer slips into the answer, on the screen or aloud."
+      "title": "Connect",
+      "text": "When the model is busy, up to 8 questions from your other devices wait in line. Your own message goes next. Apps can now use their own tools too, but only with Phone tools off in Settings. With it on, an app that sends its own tools gets an error."
+    },
+    {
+      "title": "Easier to read",
+      "text": "Answers show bold words, headings, points and code as they should look. Settings are in short pages."
+    },
+    {
+      "title": "Small fixes",
+      "text": "The app says when it could not read an email. In Slack, it does not ask which channel when only one fits."
     }
   ]
 }

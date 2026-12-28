@@ -10,6 +10,9 @@ public struct CaramelStats: Sendable {
     public var speed: Double { total > 0 ? audio / total : 0 }
 }
 
+/// The load was stopped: see CaramelEngine.halted.
+public struct CaramelHalted: Error {}
+
 /// Not thread safe: use it from one queue.
 public final class CaramelEngine {
     public static let voices = ["caramel-2-female", "caramel-2-male"]
@@ -27,6 +30,9 @@ public final class CaramelEngine {
     private var schedules: [Int: (MLXArray, MLXArray, MLXArray, Int)] = [:]
     private var arSteps: [Int: ([MLXArray]) -> [MLXArray]] = [:]
     private var flowStep: (([MLXArray]) -> [MLXArray])!
+    /// Asked before each piece of work for the graphics chip and before its result is read. True: the chip is refused to
+    /// this app now, or has reported an error, and nothing more may be given to it or read from it.
+    private let halted: () -> Bool
 
     static let ropeFactor: [Float] = {
         let u = Bundle.main.url(forResource: "caramel-rope", withExtension: "json")
@@ -41,11 +47,15 @@ public final class CaramelEngine {
         return q.filter { $0.value.count == 256 }.mapValues { MLXArray($0.map(\.floatValue)).reshaped([1, 4, 64]).asType(.bfloat16) }
     }()
 
-    public init(_ dir: URL, vocoderType: DType = .float32) throws {
+    public init(_ dir: URL, vocoderType: DType = .float32, halted: @escaping () -> Bool = { false }) throws {
+        self.halted = halted
+        func go() throws { if halted() { throw CaramelHalted() } }
+        try go()
         Memory.cacheLimit = 64 << 20
         tokenizer = try CaramelTokenizer(dir.appendingPathComponent("tokenizer.json"))
         voices = try loadArrays(url: dir.appendingPathComponent("voices.safetensors"))
         w = try CaramelWeights(dir.appendingPathComponent("model.safetensors"))
+        try go()
         let long = CaramelRope(headDim: 128, theta: 10000, factor: Self.ropeFactor, length: 2048)
         let local = CaramelRope(headDim: 128, theta: 10000, factor: Self.ropeFactor, length: 64)
         base = CaramelStack(w, "base_lm", layers: 14, eps: 1e-5, rope: long)
@@ -57,7 +67,9 @@ public final class CaramelEngine {
         fusion = w.lin("fusion_concat_proj"); stopProj = w.lin("stop_proj"); stopHead = w.lin("stop_head")
         fsqIn = w.lin("fsq_layer.in_proj"); fsqOut = w.lin("fsq_layer.out_proj"); fIn = w.lin("feat_encoder.in_proj")
         eIn = w.lin("estimator.in_proj"); eCond = w.lin("estimator.cond_proj"); eOut = w.lin("estimator.out_proj")
+        try go()
         vocoder = try CaramelVocoder(dir.appendingPathComponent("vocoder.safetensors"), type: vocoderType)
+        try go()
         flowStep = compile(inputs: [], outputs: [], shapeless: false) { [unowned self] (a: [MLXArray]) -> [MLXArray] in
             [self.flow(a[0], a[1], a[2], a[3], a[4], a[5])]
         }
@@ -130,12 +142,15 @@ public final class CaramelEngine {
     @discardableResult
     public func speak(_ text: String, voice: String = voices[0], tone: String = "normal", steps: Int = 7, seed: UInt64 = 12,
                       chunk: Int = 2, firstChunk: Int = 1, patch: ((MLXArray) -> Void)? = nil, _ sound: ([Float]) -> Bool) -> CaramelStats {
+        if halted() { return CaramelStats() }
         let t0 = DispatchTime.now().uptimeNanoseconds
         func now() -> Double { Double(DispatchTime.now().uptimeNanoseconds - t0) / 1e9 }
         var st = CaramelStats()
         Memory.peakMemory = 0
         let style = Self.tones.first { $0.0 == tone }?.1 ?? ""
-        let ids = tokenizer.encode(style.isEmpty ? text : "(\(style))\(text)") + [101]
+        // The model has 2048 places for the voice sample, the words and the sound together, and past them the app ended.
+        // The sentences come cut to size (SentenceChunker); this is only the last guard.
+        let ids = Array(tokenizer.encode(style.isEmpty ? text : "(\(style))\(text)").prefix(600)) + [101]
         let bk = voices[voice + ".bk"]!, bv = voices[voice + ".bv"]!, rk = voices[voice + ".rk"]!, rv = voices[voice + ".rv"]!
         let ref = bk.dim(3), prefix = ref + ids.count
         var cap = min(4096, 6 * (ids.count - 1) + 10), len = 512
@@ -162,7 +177,10 @@ public final class CaramelEngine {
         var pending = [MLXArray]()
         func flush() -> Bool {
             if pending.isEmpty { return true }
-            let v0 = now(), wav = vocoder.decode(concatenated(pending, axis: 1))
+            if halted() { return false }
+            let v0 = now(), made = vocoder.decode(concatenated(pending, axis: 1))
+            if halted() { return false }
+            let wav = made.asArray(Float.self)
             pending = []
             let t = now()
             st.vocoder += t - v0
@@ -172,6 +190,7 @@ public final class CaramelEngine {
             return sound(wav)
         }
         for i in 0..<cap {
+            if halted() { break }
             let m0 = now()
             let mu = concatenated([lmToDit(lm), resToDit(rs)], axis: -1).reshaped([1, 2, -1])
             let both = concatenated([mu, MLXArray.zeros(like: mu)], axis: 0), cp = eCond(cond), bc = concatenated([cp, cp], axis: 0)
@@ -183,6 +202,7 @@ public final class CaramelEngine {
             let out = ar([lm, x, MLXArray(Int32(prefix + i))] + caches)
             lm = out[1]; rs = out[2]; caches = Array(out[3...]); cond = x
             eval([x] + out)
+            if halted() { break }
             st.model += now() - m0
             patch?(x)
             if silent != nil { continue }

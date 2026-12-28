@@ -47,7 +47,7 @@ final class OutlookCoreTests: XCTestCase {
           ]
         }
         """
-        let list = try OutlookCore.parseMessageSummaries(Data(searchJSON.utf8))
+        let list = try OutlookCore.parseMessageSummaries(Data(searchJSON.utf8), timeZone: TimeZone(identifier: "UTC")!)
         XCTAssertEqual(list.count, 1)
         XCTAssertEqual(list[0].id, "AAMk123")
         XCTAssertEqual(list[0].from, "Alice <alice@example.com>")
@@ -91,6 +91,41 @@ final class OutlookCoreTests: XCTestCase {
         let formatted = OutlookCore.formatCalendarForModel(days: 7, events: events)
         XCTAssertTrue(formatted.contains("Design Review"))
         XCTAssertTrue(formatted.contains("Room 4B"))
+        func day(_ title: String, _ start: String, _ end: String) -> OutlookCore.CalendarEvent {
+            .init(subject: title, start: start, end: end, location: "", organizer: "", isAllDay: true)
+        }
+        let days = OutlookCore.formatCalendarForModel(days: 7, events: [
+            day("Holiday", "2026-12-22 00:00", "2027-01-02 00:00"), day("Birthday", "2026-12-26 00:00", "2026-12-27 00:00"), day("No end", "2026-12-28 00:00", "")])
+        XCTAssertTrue(days.contains("2026-12-22 to 2027-01-01 (all day) | Holiday"), days)
+        XCTAssertTrue(days.contains(". 2026-12-26 (all day) | Birthday") && days.contains(". 2026-12-28 (all day) | No end"), days)
+        let untitled = #"{"value":[{"subject":null,"isAllDay":true,"start":{"dateTime":"2026-12-26T00:00:00"}},{"subject":" ","isAllDay":true}]}"#
+        XCTAssertEqual(try OutlookCore.parseCalendarEvents(Data(untitled.utf8)).map(\.subject), ["(no title)", "(no title)"])
+    }
+
+    /// Microsoft's UTC times in the phone's time zone, summer and winter (a 10:00 meeting was told as 09:00 in Berlin).
+    func testTimesInThePhonesTimeZone() throws {
+        let berlin = TimeZone(identifier: "Europe/Berlin")!, helsinki = TimeZone(identifier: "Europe/Helsinki")!
+        XCTAssertEqual(OutlookCore.localTime("2026-12-25T09:00:00.0000000", berlin), "2026-12-25 10:00")
+        XCTAssertEqual(OutlookCore.localTime("2026-07-01T08:00:00.0000000", berlin), "2026-07-01 10:00")
+        XCTAssertEqual(OutlookCore.localTime("2026-12-25T08:00:00Z", helsinki), "2026-12-25 10:00")
+        XCTAssertEqual(OutlookCore.localTime("2026-12-25T23:30:00Z", helsinki), "2026-12-26 01:30")
+        XCTAssertEqual(OutlookCore.localTime("", berlin), "")
+        XCTAssertEqual(OutlookCore.localTime("2026-12-25T09:00", berlin), "2026-12-25 09:00")
+        let json = """
+        {"value": [
+          {"subject": "Review", "start": {"dateTime": "2026-12-25T08:00:00.0000000"}, "end": {"dateTime": "2026-12-25T09:00:00.0000000"}, "isAllDay": false},
+          {"subject": "Holiday", "start": {"dateTime": "2026-12-26T00:00:00.0000000"}, "end": {"dateTime": "2026-12-27T00:00:00.0000000"}, "isAllDay": true}
+        ]}
+        """
+        let events = try OutlookCore.parseCalendarEvents(Data(json.utf8), timeZone: helsinki)
+        XCTAssertEqual(events.map(\.start), ["2026-12-25 10:00", "2026-12-26 00:00"])
+        XCTAssertEqual(events[0].end, "2026-12-25 11:00")
+        // An all-day event is a date, the same in every time zone.
+        let west = try OutlookCore.parseCalendarEvents(Data(json.utf8), timeZone: TimeZone(identifier: "America/New_York")!)
+        XCTAssertEqual(west[1].start, "2026-12-26 00:00")
+        let list = OutlookCore.formatCalendarForModel(days: 7, events: events)
+        XCTAssertFalse(list.contains("s, UTC;"))
+        XCTAssertTrue(list.contains("times in \(TimeZone.current.identifier);"))
     }
 
     func testAgentToolsCoreValidatesOutlookTools() {
@@ -110,5 +145,13 @@ final class OutlookCoreTests: XCTestCase {
 
         let cDefault = AgentToolsCore.validate(.init(name: "outlook_calendar", args: [:]))
         XCTAssertEqual(cDefault, .success(.outlookCalendar(days: 7)))
+    }
+
+    func testAnEndedSignInIsToldFromOtherErrors() {
+        XCTAssertTrue(OutlookCore.signInEnded(400, Data(#"{"error":"invalid_grant","error_description":"x"}"#.utf8)))
+        XCTAssertTrue(OutlookCore.signInEnded(400, Data(#"{"error":"interaction_required"}"#.utf8)))
+        XCTAssertFalse(OutlookCore.signInEnded(400, Data(#"{"error":"invalid_client"}"#.utf8)))
+        XCTAssertFalse(OutlookCore.signInEnded(500, Data(#"{"error":"invalid_grant"}"#.utf8)))
+        XCTAssertFalse(OutlookCore.signInEnded(400, Data()))
     }
 }

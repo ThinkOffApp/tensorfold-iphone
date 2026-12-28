@@ -2,11 +2,25 @@
 import SwiftUI
 
 struct PendantHIDView: View {
-    @ObservedObject var chat: ChatSession
     @ObservedObject private var bridge = PendantHIDBridge.shared
     @Environment(\.dismiss) private var dismiss
     @State private var busy = false
     @State private var feedback: String?
+    #if VOICE_REMOTE
+    @ObservedObject private var remote = VoiceRemote.shared
+    private static let phrases: [(about: String, say: String)] = [
+        ("Apps", "“Open Notes”, “app switcher”, “go home”"),
+        ("Pages", "“Scroll down”, “scroll to the top”, “swipe left”, “go back”"),
+        ("Pointer", "“Move right”, “click”, “double click”, “long press”"),
+        ("Text", "“Type hello”, “press enter”, “next field”, “delete that”, “clear the text”"),
+        ("Browser", "“Search for pizza”, “go to thinkoff.io”, “new tab”, “close tab”, “reload”"),
+        ("iPhone", "“Open notifications”, “open Control Center”"),
+        ("Sound", "“Volume up”, “volume down”, “mute”, “pause”, “next song”"),
+        ("Light and Wi-Fi", "“Turn on the flashlight”, “brightness up”, “turn off Wi-Fi”"),
+        ("Answers", "“What time is it”, “what’s the date”, “battery level”"),
+        ("Finish", "“Stop listening”"),
+    ]
+    #endif
 
     var body: some View {
         NavigationStack {
@@ -41,6 +55,36 @@ struct PendantHIDView: View {
                     }
                 }
 
+                #if VOICE_REMOTE
+                if bridge.state.isConnected || remote.on {
+                    Section("Voice Remote") {
+                        Toggle("Listen in other apps", isOn: Binding(get: { remote.on }, set: { on in
+                            if on { Task { await remote.start() } } else { remote.stop("switched off") }
+                        }))
+                        VStack(alignment: .leading, spacing: 6) {
+                            Text("What you can say").font(.footnote.bold())
+                            ForEach(Self.phrases, id: \.about) { row in
+                                VStack(alignment: .leading, spacing: 0) {
+                                    Text(row.about).font(.caption).foregroundStyle(.secondary)
+                                    Text(row.say).font(.footnote)
+                                }
+                            }
+                        }
+                        Text("Tabs and “reload” work in a browser that you opened by voice. “Delete that” and “clear the text” work right after “type” and delete only what was typed by voice. The volume and music need the board’s newest software.")
+                            .font(.footnote)
+                            .foregroundStyle(.secondary)
+                        Text("The chat’s microphone button does the same after the first command. The microphone stays on in other apps until you say “stop listening”, or after 10 minutes without a command. Speech becomes text on this iPhone. Only commands are carried out; everything else is dropped.")
+                            .font(.footnote)
+                            .foregroundStyle(.secondary)
+                        Text("AssistiveTouch has to be on for “go home” and “scroll”: iPhone Settings, Accessibility, Touch, AssistiveTouch.")
+                            .font(.footnote)
+                            .foregroundStyle(.secondary)
+                        RemoteTapSwitch()
+                        if let note = remote.note { Text(note).font(.footnote) }
+                    }
+                }
+                #endif
+
                 if bridge.state.isConnected {
                     Section("Live HID Tests") {
                         Button("Test Cursor Square") { runTest { await bridge.testWiggle() } }
@@ -57,12 +101,9 @@ struct PendantHIDView: View {
                     }
                 }
             }
-            .navigationTitle("Pendant Remote")
+            .navigationTitle("More for testing")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar { Button("Done") { dismiss() } }
-            .onChange(of: bridge.state.isConnected) { _, _ in
-                chat.updatePendant()
-            }
         }
     }
 

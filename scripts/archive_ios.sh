@@ -3,6 +3,8 @@
 # Uploads nothing and installs nothing: the .ipa stays in OUT_DIR until you upload it yourself.
 #   QWEN_REPO  a TensorFold checkout in which `zig build qwen4-app-lib` has produced zig-out/ios/libtfqwen4.a
 #   BUNDLE_ID  the bundle identifier of your App Store Connect app record
+#   SLACK_CLIENT_ID, GMAIL_OAUTH_CLIENT_ID  the public client IDs, as in build_ios.sh; without them the store app would
+#              sell a Premium whose Slack and Google cannot connect, so only UNSIGNED=1 goes on without
 #   TEAM_ID    your Apple Developer team id (Xcode must be signed in to an account on that team)
 #   BUILD      build number, must be higher than the last upload (default: UTC date and time, yymmddHHMM)
 #   CARAMEL=1  with the Caramel voice (project-caramel.yml; needs vendor/mlx-swift and vendor/mlx.metallib)
@@ -13,6 +15,10 @@ repo=${0:A:h:h}
 out=${1:?OUT_DIR}
 qwen_repo=${QWEN_REPO:?set QWEN_REPO to a TensorFold checkout that has zig-out/ios/libtfqwen4.a}
 build=${BUILD:-$(date -u +%y%m%d%H%M)}
+if [ "${UNSIGNED:-0}" != 1 ]; then
+  : ${SLACK_CLIENT_ID:?a store archive needs SLACK_CLIENT_ID, the public Slack client ID (docs/slack/README.md)}
+  : ${GMAIL_OAUTH_CLIENT_ID:?a store archive needs GMAIL_OAUTH_CLIENT_ID, the public Google iOS client ID for the store bundle ID}
+fi
 mkdir -p "$out" "$repo/vendor/ios"
 
 # The engine must be the pinned one (ENGINE_PINS.json), as in build_ios_sensors.sh.
@@ -29,7 +35,7 @@ archive=$out/TensorFold.xcarchive
 rm -rf "$archive"
 common=(-quiet -project "$repo/TensorFold.xcodeproj" -scheme TensorFold -configuration Release
   -destination 'generic/platform=iOS' -derivedDataPath "$out/dd" -archivePath "$archive"
-  CURRENT_PROJECT_VERSION="$build")
+  CURRENT_PROJECT_VERSION="$build" SLACK_CLIENT_ID="${SLACK_CLIENT_ID:-}" GMAIL_OAUTH_CLIENT_ID="${GMAIL_OAUTH_CLIENT_ID:-}")
 
 if [ "${UNSIGNED:-0}" = 1 ]; then
   nice xcodebuild "${common[@]}" CODE_SIGNING_ALLOWED=NO archive

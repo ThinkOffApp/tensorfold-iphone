@@ -1,11 +1,11 @@
 {
   "qwen4": {
     "repo": "ThinkOffApp/TensorFold",
-    "branch": "phone-0.6",
-    "commit": "015447abb6b42da6673aaf75f6d85aed617039b6",
+    "branch": "phone-0.8",
+    "commit": "5babf0f20b8ced5f4dad3f8ada8db8e624788ee4",
     "library": "zig-out/ios/libtfqwen4.a from `zig build qwen4-app-lib`",
-    "sha256": "e887aed27428f714eb12f9a49e7e23af5c333c97780fb2a1b1858e85a7bde082",
-    "status": "public since 17 Dec 2026: Qwen4, LFM3-1.7B, MiniCPM5-2B and MiniCPM5-15B. A build elsewhere has another sha256, because the file names the folders it was built in; its machine code is the same (checked with a fresh clone)."
+    "sha256": "e3bc90e5a971e7428483d86c27872368b8313ef8f50a6444c8dc745c7ea1e787",
+    "status": "LocalFrontier 0.8: Qwen4, LFM3-1.7B, MiniCPM5-2B and MiniCPM5-15B. A build elsewhere has another sha256, because the file names the folders it was built in."
   },
   "inkling2Exl3": {
     "repo": "ThinkOffApp/TensorFold",

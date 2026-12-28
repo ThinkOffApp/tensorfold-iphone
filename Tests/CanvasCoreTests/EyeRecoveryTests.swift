@@ -35,21 +35,4 @@ final class EyeRecoveryTests: XCTestCase {
             XCTAssertFalse(fallback.needsVision(at: Double(i) / 60, hasUsablePoint: i % 6 == 0))
         }
     }
-
-    func testSearchReusesLastGoodOrientationAndCanSwitch() {
-        var probes = EyeProbes()
-        for i in 0..<5 {
-            XCTAssertEqual(probes.index, i)
-            probes.record(usable: i == 4, count: 5)
-        }
-        for i in [4,4,4,4,0,4,1,4,2,4,3,4,0] {
-            XCTAssertEqual(probes.index, i)
-            probes.record(usable: false, count: 5)
-        }
-        XCTAssertEqual(probes.index, 4)
-        probes.record(usable: false, count: 5)
-        XCTAssertEqual(probes.index, 1)
-        probes.record(usable: true, count: 5)
-        XCTAssertEqual(probes.index, 1)
-    }
 }

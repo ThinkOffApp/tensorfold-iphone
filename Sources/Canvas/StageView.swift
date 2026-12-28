@@ -124,7 +124,7 @@ struct StageView: View {
     /// them scroll over the face (17 Dec 2026).
     private var code: String {
         guard let last = chat.messages.last(where: { $0.role == .assistant }) else { return "" }
-        return CanvasCore.codeShown(last.text)
+        return CanvasCore.codeShown(last.text, writing: chat.phase == .generating)
     }
 
     /// How far the page being written is, for under the face.

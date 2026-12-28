@@ -1,7 +1,7 @@
 import SwiftUI
 
-/// Settings for web search: the user's own Brave or Tavily key, or both with a choice between them. Only the search
-/// words leave the phone; the chat itself never does.
+/// Settings for web search: the user's own Brave or Tavily key, or both with a choice between them, and the built-in
+/// search where it is offered (BuiltInSearchStore). Only the search words leave the phone; the chat itself never does.
 struct WebSearchView: View {
     @ObservedObject var chat: ChatSession
     @Environment(\.dismiss) private var dismiss
@@ -9,13 +9,20 @@ struct WebSearchView: View {
     @State private var problem: String?
     @State private var saved: [WebSearchService] = WebSearchService.allCases.filter { WebSearchKey.load($0) != nil }
     @State private var service = WebSearchKey.service
+    @ObservedObject private var premium = Premium.shared
+    @State private var showPremium = false
 
     var body: some View {
         NavigationStack {
             Form {
                 Section {
                     Text("With web search on, the model can look up news, prices and other facts it may not know. "
-                         + "It uses your own key from Brave or Tavily.")
+                         + (BuiltInSearchStore.offered ? "Use the built-in search, or your own key from Brave or Tavily."
+                            : "It uses your own key from Brave or Tavily."))
+                    if Premium.bridgesFree { Text("The built-in search, which needs no key, comes with the App Store version.") }
+                }
+                if BuiltInSearchStore.offered { builtIn }
+                Section {
                     Link(destination: WebSearchService.brave.signupURL) {
                         Label("Brave: about 1,000 free searches a month, needs a card", systemImage: "arrow.up.right.square")
                     }
@@ -59,11 +66,34 @@ struct WebSearchView: View {
             }
             .scrollContentBackground(.hidden)
             .background(TFTheme.bg)
+            .sheet(isPresented: $showPremium) { PremiumView(premium: premium) }
             .navigationTitle("Web search")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .confirmationAction) { Button("Done") { dismiss() } }
             }
+        }
+    }
+
+    /// Off until the user turns it on here, under the line that says where the words go.
+    private var builtIn: some View {
+        Section {
+            Toggle("Built-in web search", isOn: Binding(get: { BuiltInSearchStore.switchedOn }, set: { changed(chat.setBuiltInSearch($0)) }))
+                .tint(TFTheme.hotpink)
+                .disabled(!premium.bridgesOpen && !BuiltInSearchStore.switchedOn)
+            if premium.bridgesOpen {
+                Text(BuiltInSearch.countLine(plan: premium.isPremium ? .premium : .day, dayStarted: BridgeDayStore.state() == .running,
+                                             count: BuiltInSearchStore.count, paidUntil: Premium.paidUntil))
+            }
+            if let line = premium.bridgeLine { Text(line) }
+            if !premium.isPremium { Button("See Premium") { showPremium = true } }
+        } header: {
+            Text("Without a key")
+        } footer: {
+            Text("The search words go through our server to Brave, with the App Store's proof of this app or your subscription. "
+                 + "We keep neither the words nor the results. Prices come from Yahoo Finance, which gets only the name you ask about. "
+                 + "Only for the chat on this \(ThisDevice.name): not for Connect or rooms. "
+                 + (service == nil ? "" : "Your own key is used first."))
         }
     }
 
@@ -74,7 +104,11 @@ struct WebSearchView: View {
 
     private func done(_ ok: Bool) {
         if ok { key = "" }
-        problem = ok ? nil : "Could not change the key now. Try again when the model is not answering."
+        changed(ok)
+    }
+
+    private func changed(_ ok: Bool) {
+        problem = ok ? nil : "Could not change this now. Try again when the model is not answering."
         refresh()
     }
 }

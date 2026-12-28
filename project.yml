@@ -24,6 +24,10 @@ targets:
         buildPhase: resources
       - path: Resources/PrivacyInfo.xcprivacy
         buildPhase: resources
+      - path: Resources/RemoteShortcut/com.thinkoff.lfmodels06.shortcut
+        buildPhase: resources
+      - path: Resources/RemoteShortcut/app.localfrontier.ios.shortcut
+        buildPhase: resources
       - path: Resources/Models
         buildPhase: resources
       - path: Resources/Acknowledgements
@@ -59,9 +63,14 @@ targets:
         SENSORS_ENABLED: NO
         SENSORS_SWIFT_FLAG_YES: SENSORS_ENABLED
         SENSORS_SWIFT_FLAG_NO: ""
+        # Voice control of other apps through the ESP32 board (Sources/Voice/VoiceRemote.swift), in every edition since 0.8.
+        # It listens in the background only while Remote is on (Info.plist: UIBackgroundModes audio).
+        VOICE_REMOTE: YES
+        VOICE_REMOTE_SWIFT_FLAG_YES: VOICE_REMOTE
+        VOICE_REMOTE_SWIFT_FLAG_NO: ""
         # Xcode 27.0 predates GeometryProxy.reservedRegions. Keep the manual control there.
         DUO_SDK_270000: PRE_DUO_SDK
-        SWIFT_ACTIVE_COMPILATION_CONDITIONS: $(inherited) $(SENSORS_SWIFT_FLAG_$(SENSORS_ENABLED)) $(DUO_SDK_$(SDK_VERSION_ACTUAL))
+        SWIFT_ACTIVE_COMPILATION_CONDITIONS: $(inherited) $(SENSORS_SWIFT_FLAG_$(SENSORS_ENABLED)) $(VOICE_REMOTE_SWIFT_FLAG_$(VOICE_REMOTE)) $(DUO_SDK_$(SDK_VERSION_ACTUAL))
     scheme: {}
     dependencies:
       - sdk: Accelerate.framework

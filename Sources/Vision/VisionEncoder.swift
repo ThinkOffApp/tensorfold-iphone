@@ -17,11 +17,11 @@ enum VisionResolutionPreset: String, CaseIterable, Identifiable, Sendable {
         }
     }
 
-    /// Target `(longSide, shortSide)` — both multiples of 32 for Qwen4 ViT (`32x32 px = 1 visual token`).
-    var dimensions: (long: Int, short: Int) {
+    /// Visual tokens at most (`32x32 px = 1 visual token`): 384×288 and 512×384 for a 4:3 photo.
+    var tokens: Int {
         switch self {
-        case .fast: return (384, 288)
-        case .detail: return (512, 384)
+        case .fast: return 108
+        case .detail: return 192
         }
     }
 }
@@ -90,13 +90,10 @@ enum VisionError: Error, LocalizedError {
 }
 
 enum VisionEncoder {
-    /// Scales and center-crops `image` (respecting EXIF orientation) to exact multiples of 32,
+    /// Scales the whole of `image` (respecting EXIF orientation) to exact multiples of 32, close to its own shape,
     /// returning tightly packed 8-bit RGB pixels.
     static func prepareRGB(image: UIImage, preset: VisionResolutionPreset) throws -> PreparedPhoto {
-        let dims = preset.dimensions
-        let isPortrait = image.size.height > image.size.width
-        let targetW = isPortrait ? dims.short : dims.long
-        let targetH = isPortrait ? dims.long : dims.short
+        let (targetW, targetH) = PhotoGrid.size(width: image.size.width, height: image.size.height, tokens: preset.tokens)
 
         let format = UIGraphicsImageRendererFormat()
         format.scale = 1.0
@@ -104,15 +101,7 @@ enum VisionEncoder {
         let renderer = UIGraphicsImageRenderer(size: CGSize(width: targetW, height: targetH), format: format)
 
         let rendered = renderer.image { _ in
-            // Aspect-fill center crop so text/subjects fill the visual token budget cleanly
-            let srcW = max(1, image.size.width)
-            let srcH = max(1, image.size.height)
-            let scale = max(CGFloat(targetW) / srcW, CGFloat(targetH) / srcH)
-            let drawW = srcW * scale
-            let drawH = srcH * scale
-            let dx = (CGFloat(targetW) - drawW) * 0.5
-            let dy = (CGFloat(targetH) - drawH) * 0.5
-            image.draw(in: CGRect(x: dx, y: dy, width: drawW, height: drawH))
+            image.draw(in: CGRect(x: 0, y: 0, width: targetW, height: targetH))
         }
 
         guard let cg = rendered.cgImage else { throw VisionError.imageRenderFailed }

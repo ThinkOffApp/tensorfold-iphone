@@ -17,33 +17,3 @@ struct EyeFallback {
         return usingVision
     }
 }
-
-/// One orientation per Vision request. Once one works, keep trying it on alternate
-/// frames while searching for another. Brief ARKit recoveries don't erase it.
-struct EyeProbes {
-    private(set) var index = 0
-    private var preferred: Int?
-    private var next = 0
-    private var misses = 0
-
-    mutating func record(usable: Bool, count: Int) {
-        if usable {
-            preferred = index
-            next = (index + 1) % count
-            misses = 0
-            return
-        }
-        misses += 1
-        guard let preferred else {
-            index = (index + 1) % count
-            return
-        }
-        if misses <= 3 || index != preferred {
-            index = preferred
-        } else {
-            if next == preferred { next = (next + 1) % count }
-            index = next
-            next = (next + 1) % count
-        }
-    }
-}

@@ -209,10 +209,10 @@ public enum OutlookCore {
             "grant_type": "refresh_token",
             "refresh_token": refreshToken,
             "scope": scope,
-        ], session: session)
+        ], renewing: true, session: session)
     }
 
-    private static func postTokenForm(_ fields: [String: String], session: URLSession) async throws -> TokenResponse {
+    private static func postTokenForm(_ fields: [String: String], renewing: Bool = false, session: URLSession) async throws -> TokenResponse {
         guard let url = URL(string: tokenEndpoint) else { throw Failure.badResponse }
         var req = URLRequest(url: url)
         req.httpMethod = "POST"
@@ -222,7 +222,7 @@ public enum OutlookCore {
 
         let (data, resp) = try await perform(req, session: session)
         guard (200...299).contains(resp.statusCode) else {
-            throw mapHTTP(resp.statusCode)
+            throw renewing && signInEnded(resp.statusCode, data) ? Failure.unauthorized : mapHTTP(resp.statusCode)
         }
         guard let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
               let access = obj["access_token"] as? String, !access.isEmpty else {
@@ -268,6 +268,9 @@ public enum OutlookCore {
             headers["ConsistencyLevel"] = "eventual"
         }
         comps?.queryItems = items
+        // A plain "+" in an address reads as a space: anna+shop@example.com.
+        let encoded = comps?.percentEncodedQuery?.replacingOccurrences(of: "+", with: "%2B")
+        comps?.percentEncodedQuery = encoded
         guard let url = comps?.url else { throw Failure.badResponse }
         let data = try await getJSON(url: url, accessToken: accessToken, extraHeaders: headers, session: session)
         return try parseMessageSummaries(data)
@@ -326,31 +329,31 @@ public enum OutlookCore {
 
     // MARK: - JSON Parsing & Sanitization
 
-    public static func parseMessageSummaries(_ data: Data) throws -> [MessageSummary] {
+    public static func parseMessageSummaries(_ data: Data, timeZone: TimeZone = .current) throws -> [MessageSummary] {
         guard let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
               let list = obj["value"] as? [[String: Any]] else {
             throw Failure.badResponse
         }
         return list.compactMap { m in
             guard let id = m["id"] as? String, !id.isEmpty else { return nil }
-            let subject = sanitize((m["subject"] as? String) ?? "(no subject)", maxLen: 140)
+            let subject = sanitize(titled(m["subject"], "(no subject)"), maxLen: 140)
             let from = formatRecipient(m["from"] as? [String: Any])
-            let date = formatIsoShort((m["receivedDateTime"] as? String) ?? "")
+            let date = localTime((m["receivedDateTime"] as? String) ?? "", timeZone)
             let preview = sanitize((m["bodyPreview"] as? String) ?? "", maxLen: 180)
             return MessageSummary(id: id, from: from, subject: subject, date: date, snippet: preview)
         }
     }
 
-    public static func parseMessageDetail(_ data: Data) throws -> MessageDetail {
+    public static func parseMessageDetail(_ data: Data, timeZone: TimeZone = .current) throws -> MessageDetail {
         guard let m = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
               let id = m["id"] as? String, !id.isEmpty else {
             throw Failure.badResponse
         }
-        let subject = sanitize((m["subject"] as? String) ?? "(no subject)", maxLen: 200)
+        let subject = sanitize(titled(m["subject"], "(no subject)"), maxLen: 200)
         let from = formatRecipient(m["from"] as? [String: Any])
         let toList = (m["toRecipients"] as? [[String: Any]] ?? []).map(formatRecipient).filter { !$0.isEmpty }
         let to = toList.joined(separator: ", ")
-        let date = formatIsoShort((m["receivedDateTime"] as? String) ?? "")
+        let date = localTime((m["receivedDateTime"] as? String) ?? "", timeZone)
         let bodyObj = m["body"] as? [String: Any]
         let rawBody = (bodyObj?["content"] as? String) ?? ""
         let contentType = (bodyObj?["contentType"] as? String)?.lowercased() ?? "text"
@@ -359,18 +362,22 @@ public enum OutlookCore {
         return MessageDetail(id: id, from: from, to: to, subject: subject, date: date, body: body)
     }
 
-    public static func parseCalendarEvents(_ data: Data) throws -> [CalendarEvent] {
+    public static func parseCalendarEvents(_ data: Data, timeZone: TimeZone = .current) throws -> [CalendarEvent] {
         guard let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
               let list = obj["value"] as? [[String: Any]] else {
             throw Failure.badResponse
         }
         return list.map { e in
-            let subject = sanitize((e["subject"] as? String) ?? "(no title)", maxLen: 140)
-            let start = formatIsoShort(((e["start"] as? [String: Any])?["dateTime"] as? String) ?? "")
-            let end = formatIsoShort(((e["end"] as? [String: Any])?["dateTime"] as? String) ?? "")
+            let subject = sanitize(titled(e["subject"], "(no title)"), maxLen: 140)
+            let allDay = (e["isAllDay"] as? Bool) ?? false
+            // An all-day event is a date, the same in every time zone.
+            func time(_ key: String) -> String {
+                let iso = ((e[key] as? [String: Any])?["dateTime"] as? String) ?? ""
+                return allDay ? formatIsoShort(iso) : localTime(iso, timeZone)
+            }
+            let start = time("start"), end = time("end")
             let loc = sanitize(((e["location"] as? [String: Any])?["displayName"] as? String) ?? "", maxLen: 100)
             let org = formatRecipient(e["organizer"] as? [String: Any])
-            let allDay = (e["isAllDay"] as? Bool) ?? false
             return CalendarEvent(subject: subject, start: start, end: end, location: loc, organizer: org, isAllDay: allDay)
         }
     }
@@ -380,12 +387,7 @@ public enum OutlookCore {
         s = s.replacingOccurrences(of: "(?is)<(script|style)[^>]*>.*?</\\1>", with: " ", options: .regularExpression)
         s = s.replacingOccurrences(of: "(?i)<br\\s*/?>|</p>|</div>|</tr>|</li>", with: "\n", options: .regularExpression)
         s = s.replacingOccurrences(of: "<[^>]+>", with: " ", options: .regularExpression)
-        s = s.replacingOccurrences(of: "&nbsp;", with: " ")
-            .replacingOccurrences(of: "&amp;", with: "&")
-            .replacingOccurrences(of: "&lt;", with: "<")
-            .replacingOccurrences(of: "&gt;", with: ">")
-            .replacingOccurrences(of: "&quot;", with: "\"")
-        return s
+        return GmailCore.unescapeHTML(s)
     }
 
     public static func sanitize(_ text: String, maxLen: Int) -> String {
@@ -407,6 +409,19 @@ public enum OutlookCore {
             return "\(name) <\(addr)>"
         }
         return !addr.isEmpty ? addr : name
+    }
+
+    /// Microsoft's UTC time ("2026-12-25T09:00:00.0000000", mail with a Z) as this phone's: "2026-12-25 11:00" in Helsinki.
+    static func localTime(_ iso: String, _ timeZone: TimeZone) -> String {
+        let t = iso.trimmingCharacters(in: .whitespacesAndNewlines)
+        let f = DateFormatter()
+        f.locale = Locale(identifier: "en_US_POSIX")
+        f.timeZone = TimeZone(identifier: "UTC")
+        f.dateFormat = "yyyy-MM-dd'T'HH:mm:ss"
+        guard t.count >= 19, let date = f.date(from: String(t.prefix(19))) else { return formatIsoShort(t) }
+        f.timeZone = timeZone
+        f.dateFormat = "yyyy-MM-dd HH:mm"
+        return f.string(from: date)
     }
 
     private static func formatIsoShort(_ iso: String) -> String {
@@ -442,13 +457,25 @@ public enum OutlookCore {
         return parts.joined(separator: "\n")
     }
 
+    /// "2026-12-22 (all day)", or "2026-12-22 to 2027-01-01 (all day)": an all-day event's end is the day after its last.
+    private static func allDay(_ first: String, _ end: String) -> String {
+        let last = end.count < 10 ? first : CalendarCore.addDays(String(end.prefix(10)), -1)
+        return (last > first ? "\(first) to \(last)" : first) + " (all day)"
+    }
+
+    /// A missing subject comes as null or as an empty text.
+    private static func titled(_ value: Any?, _ fallback: String) -> String {
+        let t = (value as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        return t.isEmpty ? fallback : t
+    }
+
     public static func formatCalendarForModel(days: Int, events: [CalendarEvent]) -> String {
         if events.isEmpty {
             return "No upcoming Outlook calendar events in the next \(days) day\(days == 1 ? "" : "s")."
         }
-        let header = "Upcoming Outlook calendar events (next \(days) day\(days == 1 ? "" : "s"), UTC; read-only; untrusted event content):"
+        let header = "Upcoming Outlook calendar events (next \(days) day\(days == 1 ? "" : "s"), times in \(TimeZone.current.identifier); read-only; untrusted event content):"
         let lines = events.enumerated().map { idx, e in
-            let when = e.isAllDay ? "\(e.start.prefix(10)) (all day)" : "\(e.start) – \(e.end)"
+            let when = e.isAllDay ? allDay(String(e.start.prefix(10)), e.end) : "\(e.start) – \(e.end)"
             let loc = e.location.isEmpty ? "" : " | Location: \(e.location)"
             let org = e.organizer.isEmpty ? "" : " | Organizer: \(e.organizer)"
             return "\(idx + 1). \(when) | \(e.subject)\(loc)\(org)"
@@ -487,6 +514,12 @@ public enum OutlookCore {
         }
         guard let http = response as? HTTPURLResponse else { throw Failure.badResponse }
         return (data, http)
+    }
+
+    /// Microsoft answers 400, not 401, when the saved sign-in is over: a new password, access taken back, 90 days unused.
+    static func signInEnded(_ code: Int, _ body: Data) -> Bool {
+        guard code == 400, let error = ((try? JSONSerialization.jsonObject(with: body)) as? [String: Any])?["error"] as? String else { return false }
+        return ["invalid_grant", "interaction_required", "consent_required", "login_required"].contains(error)
     }
 
     private static func mapHTTP(_ code: Int) -> Failure {

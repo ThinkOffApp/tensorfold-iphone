@@ -28,16 +28,34 @@ private struct PacedText: View {
 
     var body: some View {
         if reduceMotion || !(streaming || flowing) {
-            Text(text)
+            Text(styled(text, writing: false))
         } else {
             TimelineView(.periodic(from: .now, by: TextPacer.interval(length: text.utf8.count))) { context in
-                Text(flow.cut(text, at: context.date, done: !streaming))
+                Text(styled(flow.cut(text, at: context.date, done: !streaming), writing: true))
                     .onChange(of: context.date) { _, _ in
                         if !streaming, flow.caughtUp(text) { flowing = false }
                     }
             }
             .onAppear { flowing = true }
         }
+    }
+
+    /// The model's **bold**, `code`, headings and points drawn as such (ReplyText).
+    private func styled(_ text: String, writing: Bool) -> AttributedString {
+        var out = AttributedString()
+        for piece in ReplyText.pieces(text, writing: writing) {
+            var a = AttributedString(piece.text)
+            switch piece.kind {
+            case .plain: break
+            case .bold: a.inlinePresentationIntent = .stronglyEmphasized; a.foregroundColor = .white
+            case .italic: a.inlinePresentationIntent = .emphasized
+            case .code: a.inlinePresentationIntent = .code; a.foregroundColor = TFTheme.lavender
+            case .block: a.font = .callout.monospaced()
+            case .label: a.font = .caption.monospaced(); a.foregroundColor = TFTheme.textMuted
+            }
+            out += a
+        }
+        return out
     }
 }
 
@@ -70,6 +88,7 @@ struct Bubble: View {
                     Button("Try again", action: onRetry)
                         .font(.caption.weight(.semibold))
                         .buttonStyle(.bordered)
+                        .tint(TFTheme.lavender)
                         .disabled(!canRetry)
                 }
             }
@@ -122,13 +141,13 @@ struct Bubble: View {
                         // While it is written a page is told by how far it is, never by its code.
                         let told = page != nil || (isStreaming && onOpenCanvas != nil && scene == nil)
                             ? CanvasCore.shownText(message.text, writing: isStreaming)
-                            : (scene != nil ? HologramCore.shownText(message.text) : message.text)
+                            : (scene != nil ? HologramCore.shownText(message.text) : isStreaming ? message.text : CanvasCore.unfenced(message.text))
                         PacedText(text: told.isEmpty ? "…" : told, streaming: isStreaming)
                             .font(.body)
                             .lineSpacing(3)
                             .foregroundStyle(TFTheme.textSoft)
                             .textSelection(.enabled)
-                        if !isStreaming, let open = onOpenScene, let scene {
+                        if !isStreaming, HologramCore.offered, let open = onOpenScene, let scene {
                             Button { open(scene) } label: {
                                 Label("Open in 3D", systemImage: "cube")
                             }
@@ -267,6 +286,8 @@ private struct FollowEndByGeometry: ViewModifier {
 
     private struct Extent: Equatable {
         var height: CGFloat
+        /// What is left of the screen for the chat: less with the keyboard up.
+        var room: CGFloat
         var overflows: Bool
         var atEnd: Bool
     }
@@ -276,6 +297,7 @@ private struct FollowEndByGeometry: ViewModifier {
             let end = g.contentSize.height + g.contentInsets.bottom
             return Extent(
                 height: g.contentSize.height,
+                room: g.containerSize.height - g.contentInsets.top - g.contentInsets.bottom,
                 overflows: end + g.contentInsets.top > g.containerSize.height,
                 atEnd: g.contentOffset.y + g.containerSize.height >= end - 40
             )
@@ -284,7 +306,8 @@ private struct FollowEndByGeometry: ViewModifier {
             atEnd = now.atEnd
             // While the reader drags, their position decides; when they let go, follow again only at the end.
             if dragging { following = now.atEnd || !now.overflows; return }
-            if following, now.overflows, now.height > before.height {
+            // The keyboard coming up hides the end just as a longer reply does (Try again was behind it, 24 Dec 2026).
+            if following, now.overflows, now.height > before.height || now.room < before.room {
                 proxy.scrollTo("end", anchor: .bottom)
             }
         }
@@ -310,6 +333,14 @@ private struct FollowEndByGeometry: ViewModifier {
             following = true
             if overflows { proxy.scrollTo("end", anchor: .bottom) }
         }
+    }
+}
+
+/// The chat may be drawn past its list on every side (the bars float), but `above` says how far past its top.
+private struct ChatClip: Shape {
+    var above: CGFloat
+    func path(in rect: CGRect) -> Path {
+        Path(CGRect(x: rect.minX - 100, y: rect.minY - above, width: rect.width + 200, height: rect.height + above + 400))
     }
 }
 
@@ -356,6 +387,9 @@ struct ContentView: View {
     @ObservedObject var downloads = ModelDownloadCenter.shared
     @State var downloadFamily: ModelFamily?
     @State var showModels = false
+    /// The question after a finished download: the text while it is up, and the model that is ready.
+    @State var oldModels: String?
+    @State var readyModel: ModelFamily?
     @State var showPicker = false
     @State var showSettings = false
     @State var showAcknowledgements = false
@@ -365,6 +399,9 @@ struct ContentView: View {
     #if targetEnvironment(simulator)
     @State private var simGame = ProcessInfo.processInfo.environment["TF_SIM_GAME"] == "1"
     #endif
+    #if DEBUG
+    @State private var pendantCamDemo = PendantCamera.demo
+    #endif
     @State var readingDocument = false
     @StateObject var tipJar = TipJar()
     @ObservedObject var premium = Premium.shared
@@ -373,7 +410,8 @@ struct ContentView: View {
     #if SENSORS_ENABLED
     @StateObject var room = RoomTalk()
     @StateObject var faceToFace = FaceToFace()
-    @State private var showRoomFeed = false
+    @State private var openRooms: RoomsStart?
+    @State private var roomCode: RoomCode?
     @State private var showFaceToFace = false
     #endif
     @State private var showRoomTalk = false
@@ -383,12 +421,24 @@ struct ContentView: View {
     @State private var thermal = ProcessInfo.processInfo.thermalState
     /// Whether the stats line shows the technical numbers under the plain-words line; a tap on the line toggles it.
     @AppStorage("tf.stats.technical") private var showTechnicalStats = true
+    /// What the update bar says instead of its offer, after Update was tapped.
+    @State private var updateNotice: String?
     @State private var showPersonalStart = false
     @State private var whatsNew: WhatsNewNotes?
     @State private var avatar = PersonalStore.loadAvatar()
     @Environment(\.horizontalSizeClass) private var widthClass
     /// On a phone's width the five buttons leave no room for the model's name: its logo opens the same menu, and with
     /// Canvas' full-screen button there the menu is in Settings > Models only.
+    /// No place for the model's name between the buttons: the small logo opens the model list.
+    private var tightBar: Bool { narrowBar || crowdedBar }
+    /// Rooms takes a place in the top bar of a phone's width: with all buttons, Settings went into a "…" menu.
+    private var crowdedBar: Bool {
+        #if SENSORS_ENABLED
+        widthClass == .compact
+        #else
+        false
+        #endif
+    }
     private var narrowBar: Bool {
         #if SENSORS_ENABLED
         return FaceToFace.offered && widthClass == .compact
@@ -430,6 +480,17 @@ struct ContentView: View {
         return false
         #endif
     }
+    #if SENSORS_ENABLED
+    /// Before a sheet that something outside the app asks for: SwiftUI shows one at a time.
+    private func closeSheets() {
+        showPhotoLibrary = false; showExperiments = false; showPlaces = false; showSettings = false; showCheck = false
+        showPicker = false; showModels = false; showAcknowledgements = false; showTipJar = false; showPremium = false
+        showChats = false; showLocalAPI = false; showWebSearch = false; showSlack = false; showPendant = false
+        showOutlook = false; showModelList = false; showRoomTalk = false; openRooms = nil; showFaceToFace = false
+        showPersonalStart = false; showCamera = false
+        downloadFamily = nil; showGoogle = nil; whatsNew = nil; roomCode = nil
+    }
+    #endif
     /// Group mode on Text only: what is typed goes to both phones, also while they write.
     private var writingToGroup: Bool {
         #if SENSORS_ENABLED
@@ -527,7 +588,8 @@ struct ContentView: View {
                 CanvasSplit(page: chat.canvasPage,
                             stage: chat.canvasMode ? stage : nil,
                             stageFull: $stageFull,
-                            onClose: { chat.canvasPage = nil }, onStageClose: { chat.setCanvasMode(false) }, onFix: { _ = chat.send($0) }) {
+                            onClose: { chat.canvasPage = nil }, onStageClose: { chat.setCanvasMode(false) },
+                            onOpen3D: crowdedBar && HologramCore.offered ? { chat.canvasPage = $0 } : nil, onFix: { _ = chat.send($0, canvas: true) }) {
                 VStack(spacing: 0) {
                     ScrollViewReader { proxy in
                         ScrollView {
@@ -565,6 +627,8 @@ struct ContentView: View {
                         // The bars float: the chat is drawn past the list's own frame, so it shows around them while
                         // scrolling. The frame itself stays below the navigation bar (FollowEnd says why it must).
                         .scrollClipDisabled()
+                        // Not over the page, the face or a 3D object above it: a longer chat covered them.
+                        .clipShape(ChatClip(above: chat.canvasMode || chat.canvasPage != nil ? 0 : 400))
                         // Keeps the list below the navigation bar instead of under it: FollowEnd says why.
                         .padding(.top, 0.5)
                         .modifier(FollowEnd(proxy: proxy, lastText: chat.messages.last?.text, count: chat.messages.count,
@@ -577,12 +641,13 @@ struct ContentView: View {
                     updateBar
                     draftHeadBar
                     #if SENSORS_ENABLED
-                    RoomStrip(room: room) { showRoomFeed = true }
+                    RoomStrip(room: room) { openRooms = RoomsStart(room: .init(slug: room.slug, name: room.slug)) }
                     if FaceToFace.offered { FaceToFacePill(faceToFace: faceToFace) { showFaceToFace = true } }
                     #endif
                     telemetryBar
                     attachedPhotoStrip
                     attachedDocumentChip
+                    CallTalkBar()
                     composerBar
                 }
                 // On an iPad or a wide window the chat keeps a readable width, centred (iPhone: the full width).
@@ -609,7 +674,7 @@ struct ContentView: View {
                     } label: {
                         VStack(spacing: 1) {
                             HStack(spacing: 4) {
-                                if narrowBar {
+                                if tightBar {
                                     TensorFoldLogoIcon(size: 18)
                                 } else {
                                     Text(chat.selectedModel.displayName)
@@ -620,7 +685,7 @@ struct ContentView: View {
                                     .font(.system(size: 9, weight: .bold))
                                     .foregroundStyle(TFTheme.lavender.opacity(0.8))
                             }
-                            if !narrowBar {
+                            if !tightBar {
                                 HStack(spacing: 4) {
                                     TensorFoldLogoIcon(size: 13)
                                     Text(widthClass == .compact ? "Powered by TensorFold" : "Powered by TensorFold · \(ThisDevice.name)")
@@ -635,8 +700,8 @@ struct ContentView: View {
                         .overlay(Capsule().stroke(TFTheme.border, lineWidth: 0.5))
                     }
                     .accessibilityLabel("Model: \(chat.selectedModel.displayName)")
-                    .opacity(narrowBar && chat.canvasMode ? 0 : 1)
-                    .allowsHitTesting(!(narrowBar && chat.canvasMode))
+                    .opacity(tightBar && chat.canvasMode ? 0 : 1)
+                    .allowsHitTesting(!(tightBar && chat.canvasMode))
                     .disabled(chat.phase == .generating || chat.phase == .loading)
                 }
                 ToolbarItem(placement: .topBarLeading) {
@@ -661,6 +726,16 @@ struct ContentView: View {
                     .disabled(chat.phase == .generating)
                     .accessibilityLabel("Chats")
                 }
+                #if SENSORS_ENABLED
+                ToolbarItem(placement: .topBarLeading) {
+                    Button { openRooms = RoomsStart() } label: {
+                        Image(systemName: "bubble.left.and.bubble.right")
+                            .font(.system(size: 14, weight: .medium))
+                    }
+                    .tint(TFTheme.lavender)
+                    .accessibilityLabel("Rooms")
+                }
+                #endif
                 ToolbarItem(placement: .topBarTrailing) {
                     // Canvas, in the top row too (16 Dec 2026): pages and the chat animation.
                     Button {
@@ -690,20 +765,23 @@ struct ContentView: View {
                 }
                 #endif
                 if chat.canvasMode {
-                    ToolbarItem(placement: .topBarTrailing) {
-                        // 3D samples and opening a 3D file, shown in Canvas (in the fold when half folded).
-                        Hologram3DMenu { chat.canvasPage = $0 }
+                    // 3D samples and opening a 3D file, shown in Canvas (in the fold when half folded). With Rooms in the
+                    // bar, a phone's width has room for one of the two: 3D is on the face, and here while a page is open.
+                    if HologramCore.offered, !crowdedBar || chat.canvasPage != nil {
+                        ToolbarItem(placement: .topBarTrailing) { Hologram3DMenu(onOpen: { chat.canvasPage = $0 }) }
                     }
-                    ToolbarItem(placement: .topBarTrailing) {
-                        // Beside Canvas, as on Android: the one on the face was not found (16 Dec 2026).
-                        Button {
-                            stageFull = true
-                        } label: {
-                            Image(systemName: "arrow.up.left.and.arrow.down.right")
-                                .font(.system(size: 14, weight: .medium))
-                                .foregroundStyle(TFTheme.lavender)
+                    if !HologramCore.offered || !crowdedBar || chat.canvasPage == nil {
+                        ToolbarItem(placement: .topBarTrailing) {
+                            // Beside Canvas, as on Android: the one on the face was not found (16 Dec 2026).
+                            Button {
+                                stageFull = true
+                            } label: {
+                                Image(systemName: "arrow.up.left.and.arrow.down.right")
+                                    .font(.system(size: 14, weight: .medium))
+                                    .foregroundStyle(TFTheme.lavender)
+                            }
+                            .accessibilityLabel("Full screen")
                         }
-                        .accessibilityLabel("Full screen")
                     }
                 }
                 ToolbarItem(placement: .topBarTrailing) {
@@ -764,7 +842,17 @@ struct ContentView: View {
                     onOpenAcknowledgements: { DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) { showAcknowledgements = true } },
                     onOpenPremium: { DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) { showPremium = true } },
                     onOpenTipJar: { DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) { showTipJar = true } },
+                    onOpenRooms: {
+                        #if SENSORS_ENABLED
+                        DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) { openRooms = RoomsStart() }
+                        #endif
+                    },
                     onOpenRoomTalk: { DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) { showRoomTalk = true } },
+                    onScanRoomCode: {
+                        #if SENSORS_ENABLED
+                        DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) { roomCode = RoomCode(text: nil) }
+                        #endif
+                    },
                     onOpenFaceToFace: {
                         #if SENSORS_ENABLED
                         DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) { showFaceToFace = true }
@@ -825,16 +913,18 @@ struct ContentView: View {
                 .preferredColorScheme(.dark)
             }
             .sheet(isPresented: $showPicker) {
-                ModelPickerView(chat: chat, downloads: downloads) { family in
+                ModelPickerView(chat: chat, downloads: downloads, choose: { family in
                     chat.switchModel(to: family)
                     if offersDownload(family) {
                         // After the selector has gone: two sheets can't be up at once.
                         DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { downloadFamily = family }
                     }
-                }
+                }, manage: { DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { showModels = true } })
             }
             .sheet(item: $downloadFamily) { family in
-                ModelDownloadSheet(family: family, chat: chat, downloads: downloads)
+                ModelDownloadSheet(family: family, chat: chat, downloads: downloads) {
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { showSettings = true }
+                }
             }
             .sheet(isPresented: $showModels) { ModelsSheet(chat: chat, downloads: downloads) }
             .sheet(isPresented: $showAcknowledgements) { AcknowledgementsView(downloads: downloads) }
@@ -844,24 +934,23 @@ struct ContentView: View {
             .sheet(isPresented: $showLocalAPI) { LocalAPIView(api: localAPI) }
             .sheet(isPresented: $showWebSearch) { WebSearchView(chat: chat) }
             .sheet(isPresented: $showSlack) { SlackView(chat: chat) }
-            .sheet(isPresented: $showPendant) { PendantHIDView(chat: chat) }
+            .sheet(isPresented: $showPendant) { HardwareView(chat: chat, api: localAPI) }
             .sheet(item: $showGoogle) { GoogleServiceView(chat: chat, service: $0) }
             .sheet(isPresented: $showOutlook) { OutlookView(chat: chat) }
             .sheet(isPresented: $showModelList) { ModelListView(chat: chat, downloads: downloads) }
             #if SENSORS_ENABLED
             .sheet(isPresented: $showRoomTalk) { RoomTalkSettingsView(room: room) }
-            .sheet(isPresented: $showRoomFeed) { RoomFeedSheet(room: room) }
+            .sheet(item: $roomCode) { RoomConnectView(room: room, scanned: $0.text) }
+            // The chat's own keyboard came back over a room, and what was typed there went to the private chat.
+            .onChange(of: openRooms?.id) { _, id in if id != nil { focused = false; chat.dropMessageQuestion() } }
+            .fullScreenCover(item: $openRooms) { RoomsView(room: room, modelName: chat.selectedModel.displayName, start: $0) }
             .sheet(isPresented: $showFaceToFace) { FaceToFaceSettingsView(faceToFace: faceToFace, room: room) }
             #endif
             .sheet(isPresented: $showPersonalStart, onDismiss: {
                 // Swiped away counts as skipped: it is not shown again by itself.
                 UserDefaults.standard.set(true, forKey: PersonalStore.shownKey)
             }) {
-                PersonalStartSheet {
-                    showPersonalStart = false
-                    avatar = PersonalStore.loadAvatar()
-                    chat.personalChanged()
-                }
+                PersonalStartSheet { showPersonalStart = false }
             }
             // Release notes on the first three opens of a new version (16 Dec 2026).
             .sheet(item: $whatsNew) { notes in
@@ -873,10 +962,25 @@ struct ContentView: View {
                 DownloadGameView(family: chat.selectedModel, downloads: downloads) { simGame = false }
             }
             #endif
+            #if DEBUG
+            // TF_PENDANT_CAM_DEMO=1 opens the pendant's live view at launch with drawn pictures.
+            .fullScreenCover(isPresented: $pendantCamDemo) { PendantCameraView(api: localAPI) }
+            #endif
             .fileImporter(isPresented: $showFileImporter, allowedContentTypes: [.pdf, .plainText], allowsMultipleSelection: false) { result in
                 attachDocument(result)
             }
             .onChange(of: downloads.changes) { _, _ in modelsChanged() }
+            .onChange(of: downloads.justReady) { _, ready in
+                useIfNoneLoads(ready)
+                askAboutOldModels(ready)
+            }
+            .alert("\(readyModel?.displayName ?? "The model") is ready", isPresented: Binding(
+                get: { oldModels != nil }, set: { if !$0 { oldModels = nil } })) {
+                Button("Keep all", role: .cancel) {}
+                Button("Choose what to delete") {
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) { showModels = true }
+                }
+            } message: { Text(oldModels ?? "") }
         }
         .preferredColorScheme(.dark)
         .onAppear {
@@ -903,7 +1007,14 @@ struct ContentView: View {
             #endif
             chat.load()
             localAPI.chat = chat
-            localAPI.ownerBusy = { [voice] in voice.inConversation }
+            localAPI.ownerBusy = { [voice] in voice.inConversation || voice.aboutToListen }
+            #if VOICE_REMOTE
+            #if SENSORS_ENABLED
+            chat.othersNeedModel = { [localAPI, faceToFace] in (localAPI.enabled, faceToFace.isOn || faceToFace.running) }
+            #else
+            chat.othersNeedModel = { [localAPI] in (localAPI.enabled, false) }
+            #endif
+            #endif
             #if SENSORS_ENABLED
             room.sceneActive(scenePhase == .active)
             room.attach(chat: chat, voice: voice)
@@ -914,7 +1025,10 @@ struct ContentView: View {
             #endif
             // The first-run sheet, once; never in a headless run.
             let env = ProcessInfo.processInfo.environment
-            if !UserDefaults.standard.bool(forKey: PersonalStore.shownKey), env["TF_AUTOCHAT"] == nil,
+            if RemoteSetupGuide.wasInterrupted() {
+                // Remote's guide was open when iOS closed the app for a changed permission: it goes on, before other sheets.
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.6) { showPendant = true }
+            } else if !UserDefaults.standard.bool(forKey: PersonalStore.shownKey), env["TF_AUTOCHAT"] == nil,
                env["TF_QWEN4_AUTOCHAT"] == nil, env["TF_SIM_GAME"] == nil, env["TF_SIM_SETTINGS"] == nil {
                 showPersonalStart = true
             } else if env["TF_AUTOCHAT"] == nil, env["TF_QWEN4_AUTOCHAT"] == nil, env["TF_SIM_GAME"] == nil,
@@ -928,6 +1042,9 @@ struct ContentView: View {
             if env["TF_SIM_SETTINGS"] == "1" {
                 DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) { showSettings = true }
             }
+            if env["TF_SIM_SETTINGS"] == "hardware" {
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) { showPendant = true }
+            }
             #endif
             localAPI.sceneActive(scenePhase == .active)
             #if SENSORS_ENABLED
@@ -937,17 +1054,24 @@ struct ContentView: View {
             }
             #endif
         }
-        // The personal sheet can also be opened from the download screen: its selfie shows here too.
+        // The personal sheet saved, here or on the download screen: its selfie shows and the model gets the answers.
         .onReceive(NotificationCenter.default.publisher(for: PersonalStore.changed)) { _ in
             avatar = PersonalStore.loadAvatar()
+            chat.personalChanged()
         }
         .onReceive(NotificationCenter.default.publisher(for: ProcessInfo.thermalStateDidChangeNotification)
             .receive(on: DispatchQueue.main)) { _ in thermal = ProcessInfo.processInfo.thermalState }
         // Room listening keeps its words out of the composer (they go to the room).
         .onChange(of: voice.transcript) { _, heard in if !voice.listeningForRoom { input = heard } }
-        .onChange(of: input) { _, text in localAPI.noteOwnerTyping(!text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty) }
+        .onChange(of: input) { _, _ in localAPI.noteOwnerTyping(hasDraft) }
         #if SENSORS_ENABLED
         .onChange(of: voice.mode) { _, mode in if mode != .idle { sensors.stopSounds(); sensors.sonar.stop() } }
+        // The iPhone's own camera read a Rooms code: other sheets close first, one sheet at a time.
+        .onOpenURL { url in
+            guard url.scheme?.lowercased() == RoomPhoneLink.scheme else { return }
+            closeSheets()
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.6) { roomCode = RoomCode(text: url.absoluteString) }
+        }
         // Face to face and the sensors' own microphone users never run together.
         .onChange(of: faceToFace.running) { _, on in if on { sensors.stopSounds(); sensors.sonar.stop() } }
         #endif
@@ -968,7 +1092,8 @@ struct ContentView: View {
     }
 
     private func bridgeDay() {
-        premium.bridgeDay(connected: chat.slackOn || chat.outlookOn || GoogleService.allCases.contains(where: chat.googleOn))
+        premium.bridgeDay(connected: chat.slackOn || (chat.outlookOn && OutlookKeychain.builtInClientId)
+                          || (GmailKeychain.builtInClientId && GoogleService.allCases.contains(where: chat.googleOn)))
     }
 
     private func attachDocument(_ result: Result<[URL], Error>) {
@@ -1076,16 +1201,16 @@ struct ContentView: View {
             HStack(spacing: 10) {
                 Text(snap.isBusy
                      ? "Updating: \(PlainFormat.bytes(max(0, snap.doneBytes - (snap.totalBytes - bytes)))) of \(PlainFormat.bytes(bytes))"
-                     : "Update available: \(PlainFormat.bytes(bytes)) download, makes replies faster")
+                     : updateNotice ?? "Update available: \(PlainFormat.bytes(bytes)) download, makes replies faster")
                     .font(.system(size: 13, weight: .semibold))
                     .foregroundStyle(TFTheme.lavender)
                     .lineLimit(2)
                     .frame(maxWidth: .infinity, alignment: .leading)
-                if !snap.isBusy {
+                if !snap.isBusy, updateNotice != Self.checkingModel {
                     Button("Not now") { chat.dismissDraftHeadUpdate() }
                         .font(.system(size: 13))
                         .foregroundStyle(TFTheme.textMuted)
-                    Button("Update") { Task { _ = await downloads.start(family, allowCellular: snap.allowCellular) } }
+                    Button("Update") { startUpdate(family, allowCellular: snap.allowCellular) }
                         .font(.system(size: 13, weight: .semibold))
                         .foregroundStyle(TFTheme.hotpink)
                 }
@@ -1095,6 +1220,22 @@ struct ContentView: View {
             .overlay(RoundedRectangle(cornerRadius: 14, style: .continuous).stroke(TFTheme.border, lineWidth: 0.5))
             .padding(.horizontal, 12).padding(.top, 6)
             .accessibilityElement(children: .contain)
+        }
+    }
+
+    private static let checkingModel = "Checking the model files..."
+
+    /// The files are hashed first (seconds); then the update runs, or the bar says why it does not.
+    private func startUpdate(_ family: ModelFamily, allowCellular: Bool) {
+        updateNotice = Self.checkingModel
+        Task { @MainActor in
+            switch await downloads.start(family, allowCellular: allowCellular) {
+            case .started, .alreadyRunning, .alreadyInstalled: updateNotice = nil
+            case .notPinned: updateNotice = "This update can not be downloaded yet."
+            case .notEnoughSpace(let needed, let free):
+                updateNotice = "Not enough free space for the update. Free up about \(PlainFormat.bytes(needed - free)) and try again."
+            case .failed(let why): updateNotice = why
+            }
         }
     }
 
@@ -1109,7 +1250,8 @@ struct ContentView: View {
                 VStack(alignment: .leading, spacing: 2) {
                     if let words { friendlyLine(words) }
                     if words == nil || showTechnicalStats {
-                        Text(chat.status)
+                        Text(localAPI.ownerIsNext ? "your message goes next, after this answer for your other device"
+                             : voice.listensNext ? "the microphone opens next, after this answer for your other device" : chat.status)
                             .font(.system(size: 10.5, design: .monospaced))
                             .foregroundStyle(TFTheme.textMuted)
                             .lineLimit(3)
@@ -1346,17 +1488,20 @@ struct ContentView: View {
                 .foregroundStyle(.white)
                 .tint(TFTheme.hotpink)
                 .focused($focused)
-                .disabled(chat.phase != .ready && !(writingToGroup && chat.phase == .generating))
+                // Also while another device is answered: the owner's message goes before the ones that wait.
+                .disabled(chat.phase != .ready && !((writingToGroup || chat.servingLocalAPI) && chat.phase == .generating))
                 .onSubmit(send)
                 .padding(.vertical, 8)
                 .padding(.leading, 4)
 
-            VoiceMicButton(voice: voice, canListen: chat.phase == .ready)
+            VoiceMicButton(voice: voice, canListen: chat.phase == .ready || chat.servingLocalAPI && !localAPI.ownerIsNext)
                 .padding(.vertical, -1)
                 .padding(.trailing, -6)
 
             let typedToGroup = writingToGroup && !input.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-            if writingToGroup ? phonesBusy && !typedToGroup : chat.phase == .generating {
+            // Typed while another device is answered: Send, which waits for that answer, and then Stop again.
+            let typedToGoNext = !writingToGroup && hasDraft && !localAPI.ownerIsNext && chat.servingLocalAPI && chat.phase == .generating
+            if writingToGroup ? phonesBusy && !typedToGroup : chat.phase == .generating && !typedToGoNext {
                 Button { if writingToGroup { stopGroup() } else if chat.stop() { voice.stopSpeaking() } } label: {
                     Image(systemName: "stop.fill")
                         .font(.system(size: 13, weight: .bold))
@@ -1368,7 +1513,7 @@ struct ContentView: View {
                 .padding(4)
                 .accessibilityLabel("Stop generating")
             } else {
-                let canSend = typedToGroup && chat.phase == .generating || chat.phase == .ready && (!input.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || chat.attachedImage != nil || chat.attachedDocument != nil)
+                let canSend = typedToGroup && chat.phase == .generating || typedToGoNext || chat.phase == .ready && hasDraft
                 Button(action: send) {
                     Image(systemName: "arrow.up")
                         .font(.system(size: 15, weight: .bold))
@@ -1385,6 +1530,7 @@ struct ContentView: View {
                 .disabled(!canSend)
                 .padding(4)
                 .accessibilityLabel("Send message")
+                .accessibilityInputLabels(["Send message", "Send"])   // Voice Remote's "tap Send" wants a full name
             }
         }
         .background(TFTheme.surface, in: RoundedRectangle(cornerRadius: 22, style: .continuous))
@@ -1396,6 +1542,16 @@ struct ContentView: View {
         .padding(.horizontal, 12)
         .padding(.top, 8)
         .padding(.bottom, 10)
+        .onChange(of: chat.attachedImage != nil || chat.attachedDocument != nil) { _, _ in localAPI.noteOwnerTyping(hasDraft) }
+        .onChange(of: chat.phase) { _, phase in
+            guard localAPI.ownerIsNext, phase != .generating else { return }
+            if phase == .ready { send() }
+            localAPI.ownerSent()   // not taken: it stays in the field, and the other devices go on
+        }
+    }
+
+    private var hasDraft: Bool {
+        !input.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || chat.attachedImage != nil || chat.attachedDocument != nil
     }
 
     /// Opens the model selector from an empty chat.
@@ -1483,20 +1639,14 @@ struct ContentView: View {
 
             case .failed(let why):
                 VStack(spacing: 12) {
-                    Text(why)
+                    // Without the model, Download is the button to press; Retry is for a folder copied with a cable.
+                    let missing = offersDownload(chat.selectedModel)
+                    let coming = missing && downloads.snapshot(chat.selectedModel).phase != .idle
+                    Text(coming ? "Tap for the download's details, and for what to set up meanwhile." : why)
                         .font(.footnote)
                         .foregroundStyle(TFTheme.textSoft)
                         .multilineTextAlignment(.center)
-                    Button {
-                        chat.load()
-                    } label: {
-                        Text("Retry")
-                            .font(.subheadline.weight(.semibold))
-                            .foregroundStyle(.white)
-                            .padding(.horizontal, 22).padding(.vertical, 9)
-                            .background(TFTheme.userBubbleGradient, in: Capsule())
-                    }
-                    if offersDownload(chat.selectedModel) {
+                    if missing {
                         Button {
                             downloadFamily = chat.selectedModel
                         } label: {
@@ -1504,7 +1654,26 @@ struct ContentView: View {
                                  ? "Download \(chat.selectedModel.shortName)"
                                  : "\(chat.selectedModel.shortName): \(downloads.pickerNote(chat.selectedModel))")
                                 .font(.subheadline.weight(.semibold))
-                                .foregroundStyle(TFTheme.lavender)
+                                .foregroundStyle(.white)
+                                .padding(.horizontal, 22).padding(.vertical, 9)
+                                .background(TFTheme.userBubbleGradient, in: Capsule())
+                        }
+                    }
+                    if !coming {
+                        Button {
+                            chat.load()
+                        } label: {
+                            if missing {
+                                Text("I copied it here myself: look again")
+                                    .font(.footnote)
+                                    .foregroundStyle(TFTheme.lavender)
+                            } else {
+                                Text("Retry")
+                                    .font(.subheadline.weight(.semibold))
+                                    .foregroundStyle(.white)
+                                    .padding(.horizontal, 22).padding(.vertical, 9)
+                                    .background(TFTheme.userBubbleGradient, in: Capsule())
+                            }
                         }
                     }
                 }
@@ -1567,6 +1736,11 @@ struct ContentView: View {
             return
         }
         #endif
+        if chat.phase == .generating, chat.servingLocalAPI, hasDraft {
+            voice.dropListensNext()
+            localAPI.ownerSendsNext()
+            return
+        }
         guard chat.phase == .ready else { return }
         // Sending while the mic is still listening is a spoken question: let the voice layer send it,
         // so the microphone is released and the answer is read aloud like any other voice turn.
@@ -1574,7 +1748,7 @@ struct ContentView: View {
             voice.micTapped()
             return
         }
-        if chat.send(input) { input = "" }
+        if chat.send(input, byUser: true) { input = "" }
     }
 }
 
@@ -1610,7 +1784,7 @@ struct ChatsSheet: View {
                                         .foregroundStyle(TFTheme.textMuted)
                                 }
                             }
-                            .disabled(chat.phase != .ready)
+                            .disabled(chat.phase == .generating)
                             .listRowBackground(TFTheme.surface)
                         }
                         .onDelete { rows in

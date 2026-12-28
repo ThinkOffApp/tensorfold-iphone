@@ -20,6 +20,7 @@ private struct LocalFrontierAlarmMetadata: AlarmMetadata {}
 /// Nothing external runs silently:
 /// - `add_event` saves directly to the default calendar via `requestWriteOnlyAccessToEvents` (falling back to Apple's `EKEventEditViewController` if access is denied).
 /// - `send_message` opens Apple's `MFMessageComposeViewController` pre-filled for the user to tap Send.
+///   Where the user asked for an email, it opens a draft in the mail app instead.
 /// - `set_timer`, `set_alarm`, and `run_shortcut` present a confirmation prompt before scheduling or launching.
 /// - `save_note` and `search_notes` stay inside the app's own `notes.json`.
 @MainActor
@@ -40,6 +41,10 @@ final class iOSAgentRunner: ObservableObject {
         let confirmLabel: String
         /// What the voice asks in a hands-free conversation; nil: the title. No word that itself means yes.
         var spoken: String? = nil
+        /// "Call Matti" with two Mattis: one button each instead of the confirm button.
+        var callChoices: [CallCore.Entry] = []
+        /// "…and tell her I'm late": what to do in the call.
+        var callWords: String? = nil
         let onConfirm: () -> Void
     }
 
@@ -89,6 +94,92 @@ final class iOSAgentRunner: ObservableObject {
         req.onConfirm()
     }
 
+    /// A phone call starts: the microphone is the call's now.
+    var onCallStart: (() -> Void)?
+    /// "Call Margit and tell her…": the words are written first, then `placeCall` is called with them.
+    var onCallWords: ((CallCore.Entry, String) -> Void)?
+
+    /// Asks which person, or whether this one is meant.
+    func askCall(_ choices: [CallCore.Entry], words: String? = nil) {
+        guard let first = choices.first else { return }
+        enqueue(.confirm(ConfirmRequest(
+            title: choices.count == 1 ? "Call \(first.label)?" : "Who should I call?",
+            message: choices.count == 1 ? first.number : choices.map { "\($0.label): \($0.number)" }.joined(separator: "\n"),
+            confirmLabel: "Call", spoken: CallCore.spoken(choices), callChoices: choices, callWords: words
+        ) { [weak self] in
+            if choices.count == 1 { self?.startCall(first, words: words) }
+        }))
+    }
+
+    /// The person picked on the card, by tap or by voice.
+    func callCurrent(_ e: CallCore.Entry) {
+        guard let req = pendingConfirm else { return }
+        if CallCore.url(e.number) != nil { onCallStart?() }
+        finishCurrent(id: req.id)
+        startCall(e, words: req.callWords)
+    }
+
+    func startCall(_ e: CallCore.Entry, words: String?) {
+        if let words, CallWords.mayTalk(e.number), let write = onCallWords { write(e, words) } else { placeCall(e) }
+    }
+
+    /// Hands the number to iOS, which shows its own Call button; an app cannot skip that. `say`: what Qwen can say then.
+    func placeCall(_ e: CallCore.Entry, say: String = "") {
+        guard let url = CallCore.url(e.number) else {
+            onStatusNote?("⚠️ iPhone lets no app call this kind of number. Dial it in the Phone app.")
+            return
+        }
+        onCallStart?()
+        EventLog.add("call: handed to iOS")
+        onStatusNote?("📞 \(e.label): tap Call")
+        if !CallWords.mayTalk(e.number) { CallTalk.shared.close() }
+        else if !CallTalk.shared.open(e.name, words: say) { onStatusNote?("⚠️ Another call is on: Qwen can't speak in a second one.") }
+        UIApplication.shared.open(url, options: [:]) { [weak self] ok in
+            EventLog.add("call: iOS \(ok ? "took it" : "did not take it")")
+            #if targetEnvironment(simulator)
+            let ok = ok || ProcessInfo.processInfo.environment["TF_SIM_CALL"] == "1"
+            #endif
+            if !ok { CallTalk.shared.closeIfNoCall(); self?.onStatusNote?("⚠️ No call was made.") }
+        }
+    }
+
+    /// True while iOS asks for the contacts: its question takes the front, and a spoken conversation waits for it.
+    var onSystemQuestion: ((Bool) -> Void)?
+
+    func contactsAccess() async -> PhoneBook.Access {
+        guard PhoneBook.access == .notAsked else { return PhoneBook.access }
+        onSystemQuestion?(true)
+        let access = await PhoneBook.ask()
+        for _ in 0..<30 where UIApplication.shared.applicationState != .active { try? await Task.sleep(for: .milliseconds(100)) }
+        onSystemQuestion?(false)
+        return access
+    }
+
+    /// The model asked for a call. Always a card: a mail or web page it read must never phone anyone.
+    func proposeCall(_ call: AgentToolsCore.Call, userText: String) -> AgentToolsCore.ToolOutcome {
+        guard PhoneBook.canCall else { return .refused("this device cannot make phone calls") }
+        let who = call.arg("name")
+        guard let ask = CallCore.asked("call " + who) else { return .refused("give the name of one person in the user's contacts") }
+        if let number = ask.number {
+            guard CallCore.userSaid(number, userText) else { return .refused("only a number the user gave can be called; use the person's name") }
+            askCall([CallCore.Entry(id: "", name: number, number: number)])
+        } else {
+            Task { @MainActor in
+                let access = await self.contactsAccess()
+                let found = access == .open || access == .some ? CallCore.find(ask, in: await PhoneBook.entries()) : .nobody
+                EventLog.add("call: the model asked, \(found.count) found")
+                switch found {
+                case .call(let e): self.askCall([e])
+                case .ask(let l): self.askCall(l)
+                case .nobody: self.onStatusNote?("📞 " + PhoneBook.nobody(who, access))
+                }
+            }
+        }
+        return AgentToolsCore.ToolOutcome(
+            forModel: "NOT called yet: the app looks in the contacts and asks the user first. Do not say that the call was made.",
+            shown: "📞 Looking for \(who) in your contacts", needsAnswer: false)
+    }
+
     /// The user said no to the card on screen, or asked for something else instead.
     func cancelCurrent() {
         guard let req = pendingConfirm else { return }
@@ -120,8 +211,22 @@ final class iOSAgentRunner: ObservableObject {
         case .confirm(let c):
             pendingConfirm = c
             onAsk?(c.spoken ?? c.title)
-        case .sheet(let s): pendingSheet = s
+        case .sheet(let s):
+            pendingSheet = s
+            openSheet = s.id
         }
+    }
+
+    /// The message or event on screen, until it is known how it ended.
+    private var openSheet: UUID?
+
+    /// Apple's sheet was closed: with its buttons, or by a swipe, which tells Apple's delegate nothing.
+    func sheetClosed(_ id: UUID, note: String) {
+        guard openSheet == id else { return }
+        openSheet = nil
+        // A swipe has already emptied `pendingSheet`: the next request and the voice wait for this all the same.
+        if pendingSheet?.id == id || pendingSheet == nil && pendingConfirm == nil { finishCurrent() }
+        onStatusNote?(note)
     }
 
     func finishCurrent(id: UUID? = nil) {
@@ -150,6 +255,23 @@ final class iOSAgentRunner: ObservableObject {
         case .success(let action):
             return executeValidated(action)
         }
+    }
+
+    /// The user asked for an email: a draft in the mail app; the user picks the person and taps Send.
+    func email(_ call: AgentToolsCore.Call) -> AgentToolsCore.ToolOutcome {
+        let to = call.arg("to"), text = call.arg("text")
+        guard !text.isEmpty else { return .refused("the email is empty") }
+        guard let url = MessageCore.mailURL(to: to, text: text) else { return .refused("the email could not be written") }
+        UIApplication.shared.open(url, options: [:]) { [weak self] ok in
+            EventLog.add("email: iOS \(ok ? "opened the mail app" : "found no mail app")")
+            if !ok { self?.onStatusNote?("⚠️ No mail app was found. No email was written.") }
+        }
+        let known = MessageCore.isAddress(to)
+        return AgentToolsCore.ToolOutcome(
+            forModel: "Opened a mail draft with the text\(known ? " to \(to); the user" : "; the user picks \(to.isEmpty ? "the person" : to) and") taps Send.",
+            shown: "✉️ Email\(to.isEmpty ? "" : " to \(to)"): opened your mail app\(known ? "" : ", pick the person there")",
+            needsAnswer: false
+        )
     }
 
     /// Confirmation-gated executor for `phone_control`: untrusted web/mail/Slack text can never
@@ -291,7 +413,7 @@ final class iOSAgentRunner: ObservableObject {
         }
     }
 
-    /// Saves a confirmed event with add-only calendar access (iOS asks once). Without it Apple's editor opens instead.
+    /// Saves the event at once, without a card, with add-only calendar access (iOS asks once). Without it Apple's editor opens instead.
     private func saveEvent(_ draft: EventDraft) async {
         let store = EKEventStore()
         do {
@@ -351,17 +473,22 @@ final class iOSAgentRunner: ObservableObject {
         } catch MarketQuoteCore.Failure.offline {
             return AgentToolsCore.ToolOutcome(forModel: "Not done: the phone could not reach the market data (no connection). Tell the user.",
                                               shown: "📈 Quote failed: no connection", needsAnswer: true)
+        } catch MarketQuoteCore.Failure.noAnswer {
+            return AgentToolsCore.ToolOutcome(forModel: "Not done: the market data service did not answer. Tell the user to try again in a moment.",
+                                              shown: "📈 Quote failed: the market data service did not answer", needsAnswer: true)
         } catch {
             return AgentToolsCore.ToolOutcome(forModel: "Not done: no live quote for \"\(asked)\". Tell the user, or try web_search.",
                                               shown: "📈 No quote for \"\(asked)\"", needsAnswer: true)
         }
     }
 
-    /// Runs one `web_search` call with the user's key. Only the search words leave the phone.
-    func webSearch(_ call: AgentToolsCore.Call) async -> AgentToolsCore.ToolOutcome {
+    /// Runs one `web_search` call with the user's key. Only the search words leave the phone. Without a key the private chat
+    /// (`privateChat`, never a room or another phone) may use the built-in search.
+    func webSearch(_ call: AgentToolsCore.Call, privateChat: Bool = false) async -> AgentToolsCore.ToolOutcome {
         guard case .success(.webSearch(let query)) = AgentToolsCore.validate(call) else {
             return .refused("the search words are empty")
         }
+        if BuiltInSearchStore.source(privateChat: privateChat) == .builtIn { return await builtInSearch(query) }
         guard let key = WebSearchKey.load() else {
             return .refused(WebSearchCore.Failure.noKey.description)
         }
@@ -382,19 +509,51 @@ final class iOSAgentRunner: ObservableObject {
         }
     }
 
+    /// One search through our server to Brave: the words and the App Store's proof leave the phone. The first one that finds
+    /// its way starts the free day; one that fails costs nothing.
+    private func builtInSearch(_ query: String) async -> AgentToolsCore.ToolOutcome {
+        let plan: BuiltInSearch.Plan = Premium.cachedActive ? .premium : .day
+        let failure: BuiltInSearch.Failure
+        do {
+            guard Premium.bridgesOpen else { throw BuiltInSearch.Failure.ended }
+            if let spent = BuiltInSearch.spent(BuiltInSearchStore.count, plan: plan, paidUntil: Premium.paidUntil) { throw spent }
+            guard let proof = await Premium.searchProof(plan) else { throw BuiltInSearch.Failure.proof }
+            let began = Date()
+            let (answer, count) = try await BuiltInSearch.search(query: query, plan: plan, proof: proof, base: BuiltInSearchStore.base)
+            let seconds = Date().timeIntervalSince(began)
+            if plan == .day { Premium.shared.bridgeConnected() }
+            if let count { BuiltInSearchStore.count = count }
+            EventLog.add(String(format: "web search built in %.2f s", seconds) + (count.map { ", \($0.used) of \($0.limit) used" } ?? ""))
+            return AgentToolsCore.ToolOutcome(forModel: WebSearchCore.forModel(query: query, answer: answer, today: Self.searchDay()),
+                                              shown: "🌐 " + BuiltInSearch.shown(query: query, answer: answer, count: count, seconds: seconds),
+                                              needsAnswer: true)
+        } catch {
+            failure = error as? BuiltInSearch.Failure ?? .noAnswer
+        }
+        EventLog.add("web search built in: no answer, \(failure)")
+        // Both are remembered, so the next search does not send the words for the same no.
+        if case .usedUp(let count) = failure, let known = count ?? (plan == .day ? .init(plan: .day, used: BuiltInSearch.dayLimit, limit: BuiltInSearch.dayLimit) : nil) {
+            BuiltInSearchStore.count = known
+        }
+        if failure == .ended, plan == .day { Premium.shared.dayUsed() }
+        if plan == .premium, failure == .ended || failure == .proof { await Premium.shared.refresh() }
+        if BuiltInSearch.asksForPremium(failure, plan: plan) { Premium.shared.ask() }
+        return BuiltInSearch.outcome(failure, plan: plan)
+    }
+
     /// Runs one `gmail_search` call (read-only). Only the search query leaves the phone.
     func gmailSearch(_ call: AgentToolsCore.Call) async -> AgentToolsCore.ToolOutcome {
         guard case .success(.gmailSearch(let query)) = AgentToolsCore.validate(call) else {
             return .refused("invalid Gmail search query")
         }
-        guard Premium.openOrAsk() else { return .refused("Gmail is part of Premium. It works again once Premium is active") }
+        guard Premium.openOrAsk(builtIn: GmailKeychain.builtInClientId) else { return .refused("Gmail is part of Premium. It works again once Premium is active") }
         do {
             let token = try await GmailAuthSession.validAccessToken()
-            let results = try await GmailCore.searchMessages(accessToken: token, query: query)
-            EventLog.add("gmail search: \(results.count) results")
+            let (results, missed) = try await GmailCore.searchMessages(accessToken: token, query: query)
+            EventLog.add("gmail search: \(results.count) results, \(missed) not read")
             return AgentToolsCore.ToolOutcome(
-                forModel: GmailCore.formatSearchForModel(query: query, results: results),
-                shown: "✉️ Gmail search \"\(query)\" (\(results.count) \(results.count == 1 ? "email" : "emails"))",
+                forModel: GmailCore.formatSearchForModel(query: query, results: results, missed: missed),
+                shown: GmailCore.searchShown(query: query, count: results.count, missed: missed),
                 needsAnswer: true
             )
         } catch let failure as GmailCore.Failure {
@@ -416,27 +575,36 @@ final class iOSAgentRunner: ObservableObject {
     /// day still ahead (read-only; only the query and the ids leave the phone). Without any day ahead in them: the
     /// plain result list. The log gets counts only.
     func gmailNext(query: String) async -> AgentToolsCore.ToolOutcome {
-        guard Premium.openOrAsk() else { return .refused("Gmail is part of Premium. It works again once Premium is active") }
+        guard Premium.openOrAsk(builtIn: GmailKeychain.builtInClientId) else { return .refused("Gmail is part of Premium. It works again once Premium is active") }
         do {
             let token = try await GmailAuthSession.validAccessToken()
-            let results = try await GmailCore.searchMessages(accessToken: token, query: query)
-            EventLog.add("gmail search: \(results.count) results")
-            let bodies: [String] = await withTaskGroup(of: (Int, String).self) { group in
+            let (results, missed) = try await GmailCore.searchMessages(accessToken: token, query: query)
+            EventLog.add("gmail search: \(results.count) results, \(missed) not read")
+            // nil: the email could not be read, also not the second time.
+            let read: [String?] = await withTaskGroup(of: (Int, String?).self) { group in
                 for (i, m) in results.enumerated() {
-                    group.addTask { (i, (try? await GmailCore.readMessage(accessToken: token, id: m.id, bodyLimit: 60_000))?.body ?? "") }
+                    group.addTask {
+                        for _ in 0..<2 {
+                            if let d = try? await GmailCore.readMessage(accessToken: token, id: m.id, bodyLimit: 60_000) { return (i, d.body) }
+                        }
+                        return (i, nil)
+                    }
                 }
-                var out = [String](repeating: "", count: results.count)
+                var out = [String?](repeating: nil, count: results.count)
                 for await (i, body) in group { out[i] = body }
                 return out
             }
-            let shown = "✉️ Gmail search \"\(query)\" (\(results.count) \(results.count == 1 ? "email" : "emails"))"
-            if let next = GmailCore.formatNextForModel(query: query, results: results, bodies: bodies) {
+            let bodies = read.map { $0 ?? "" }
+            let shown = GmailCore.searchShown(query: query, count: results.count, missed: missed)
+            if let next = GmailCore.formatNextForModel(query: query, results: results, bodies: bodies, missed: missed + read.filter { $0 == nil }.count) {
                 EventLog.add("gmail next: a day ahead in \(next.withDates) of \(results.count) emails, \(bodies.filter { !$0.isEmpty }.count) read, one picked")
                 return AgentToolsCore.ToolOutcome(forModel: next.text, shown: shown + ", nearest date picked", needsAnswer: true)
             }
             EventLog.add("gmail next: no day ahead in \(results.count) emails, \(bodies.filter { !$0.isEmpty }.count) read")
-            return AgentToolsCore.ToolOutcome(forModel: GmailCore.formatSearchForModel(query: query, results: results),
-                                              shown: shown, needsAnswer: true)
+            var list = GmailCore.formatSearchForModel(query: query, results: results, missed: missed)
+            let unread = read.filter { $0 == nil }.count
+            if unread > 0 { list += "\nThe app looked for a day ahead in these emails but could not read \(unread) of them. Say so in a few words." }
+            return AgentToolsCore.ToolOutcome(forModel: list, shown: shown, needsAnswer: true)
         } catch let failure as GmailCore.Failure {
             return AgentToolsCore.ToolOutcome(forModel: "Not done: \(failure.description). Tell the user.",
                                               shown: "✉️ Gmail failed: \(failure.description)", needsAnswer: true)
@@ -451,7 +619,7 @@ final class iOSAgentRunner: ObservableObject {
         guard case .success(.gmailRead(let id)) = AgentToolsCore.validate(call) else {
             return .refused("the email id is empty")
         }
-        guard Premium.openOrAsk() else { return .refused("Gmail is part of Premium. It works again once Premium is active") }
+        guard Premium.openOrAsk(builtIn: GmailKeychain.builtInClientId) else { return .refused("Gmail is part of Premium. It works again once Premium is active") }
         do {
             let token = try await GmailAuthSession.validAccessToken()
             let detail = try await GmailCore.readMessage(accessToken: token, id: id)
@@ -487,7 +655,7 @@ final class iOSAgentRunner: ObservableObject {
         case .failure(let err): return .refused(err.message)
         case .success(let a): action = a
         }
-        guard Premium.openOrAsk() else { return Self.outcome(GoogleFailure.premium(service)) }
+        guard Premium.openOrAsk(builtIn: GmailKeychain.builtInClientId) else { return Self.outcome(GoogleFailure.premium(service)) }
         do {
             let token = try await GmailAuthSession.accessToken(for: service)
             switch action {
@@ -538,7 +706,7 @@ final class iOSAgentRunner: ObservableObject {
         guard case .success(.outlookSearch(let query)) = AgentToolsCore.validate(call) else {
             return .refused("invalid Outlook search query")
         }
-        guard Premium.openOrAsk() else { return .refused("Outlook is part of Premium. It works again once Premium is active") }
+        guard Premium.openOrAsk(builtIn: OutlookKeychain.builtInClientId) else { return .refused("Outlook is part of Premium. It works again once Premium is active") }
         do {
             let token = try await OutlookAuthSession.validAccessToken()
             let results = try await OutlookCore.searchMessages(accessToken: token, query: query)
@@ -570,7 +738,7 @@ final class iOSAgentRunner: ObservableObject {
         guard case .success(.outlookRead(let id)) = AgentToolsCore.validate(call) else {
             return .refused("the email id is empty")
         }
-        guard Premium.openOrAsk() else { return .refused("Outlook is part of Premium. It works again once Premium is active") }
+        guard Premium.openOrAsk(builtIn: OutlookKeychain.builtInClientId) else { return .refused("Outlook is part of Premium. It works again once Premium is active") }
         do {
             let token = try await OutlookAuthSession.validAccessToken()
             let detail = try await OutlookCore.readMessage(accessToken: token, id: id)
@@ -600,7 +768,7 @@ final class iOSAgentRunner: ObservableObject {
         guard case .success(.outlookCalendar(let days)) = AgentToolsCore.validate(call) else {
             return .refused("invalid calendar days")
         }
-        guard Premium.openOrAsk() else { return .refused("Outlook is part of Premium. It works again once Premium is active") }
+        guard Premium.openOrAsk(builtIn: OutlookKeychain.builtInClientId) else { return .refused("Outlook is part of Premium. It works again once Premium is active") }
         do {
             let token = try await OutlookAuthSession.validAccessToken()
             let events = try await OutlookCore.upcomingEvents(accessToken: token, days: days)
@@ -812,9 +980,15 @@ struct AgentToolSheets: ViewModifier {
                 ),
                 presenting: runner.pendingConfirm
             ) { req in
-                Button(req.confirmLabel) {
-                    runner.finishCurrent(id: req.id)
-                    req.onConfirm()
+                if req.callChoices.count > 1 {
+                    ForEach(Array(req.callChoices.enumerated()), id: \.offset) { _, e in
+                        Button(CallCore.label(e, in: req.callChoices)) { runner.callCurrent(e) }
+                    }
+                } else {
+                    Button(req.confirmLabel) {
+                        runner.finishCurrent(id: req.id)
+                        req.onConfirm()
+                    }
                 }
                 Button("Cancel", role: .cancel) {
                     runner.finishCurrent(id: req.id)
@@ -826,22 +1000,16 @@ struct AgentToolSheets: ViewModifier {
             .sheet(item: $runner.pendingSheet) { sheet in
                 switch sheet {
                 case .event(let draft):
+                    let notSaved = "📅 Not saved: \"\(draft.title)\" (the editor was closed without Add)"
                     CalendarEventEditorSheet(draft: draft) { saved in
-                        runner.finishCurrent(id: sheet.id)
-                        runner.onStatusNote?(saved ? "📅 Saved \"\(draft.title)\" to Calendar"
-                                                   : "📅 Not saved: \"\(draft.title)\" (the editor was closed without Add)")
+                        runner.sheetClosed(sheet.id, note: saved ? "📅 Saved \"\(draft.title)\" to Calendar" : notSaved)
                     }
                     .ignoresSafeArea()
-                    .onDisappear { runner.finishCurrent(id: sheet.id) }
+                    .onDisappear { runner.sheetClosed(sheet.id, note: notSaved) }
                 case .message(let draft):
-                    MessageComposerSheet(draft: draft) { result in
-                        runner.finishCurrent(id: sheet.id)
-                        if result == .sent {
-                            runner.onStatusNote?("💬 Message sent")
-                        }
-                    }
+                    MessageComposerSheet(draft: draft) { runner.sheetClosed(sheet.id, note: $0 == .sent ? "💬 Message sent" : "💬 Message not sent") }
                     .ignoresSafeArea()
-                    .onDisappear { runner.finishCurrent(id: sheet.id) }
+                    .onDisappear { runner.sheetClosed(sheet.id, note: "💬 Message not sent") }
                 }
             }
     }

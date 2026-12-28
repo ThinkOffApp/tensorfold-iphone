@@ -18,11 +18,18 @@ public enum VoiceConfirm {
         "safe", "safe it", "sent", "sent it", "saved", "save that", "send this", "add that", "add this", "store that",
         // "Add it" heard as "edit" on the Duo (20 Dec 2026), and its near forms.
         "edit", "edit it", "added", "added it",
+        // Finnish.
+        "kyllä", "joo", "juu", "jep", "kyllä joo", "joo joo", "selvä", "tee se", "kyllä tee se", "sopii", "ok sopii", "joo sopii",
+        "lähetä", "lähetä se", "lähetä viesti", "kyllä lähetä", "joo lähetä", "kyllä lähetä se", "joo lähetä se",
+        "lisää", "lisää se", "kyllä lisää", "joo lisää", "kyllä lisää se", "joo lisää se",
+        "tallenna", "tallenna se", "kyllä tallenna", "joo tallenna", "kyllä tallenna se", "joo tallenna se",
     ]
     private static let no: Set<String> = [
         "no", "nope", "cancel", "cancel it", "cancel that", "don't", "don't send", "don't send it", "do not send",
         "do not send it", "don't save", "don't save it", "don't store it", "stop", "never mind", "nevermind", "discard",
         "discard it", "no thanks", "no thank you", "drop it", "forget it",
+        "ei", "ei ei", "älä", "peru", "peru se", "peruuta", "peruuta se", "ei peru", "ei peruuta", "unohda", "unohda se",
+        "älä lähetä", "älä lähetä sitä", "ei lähetetä", "älä lisää", "älä lisää sitä", "älä tallenna", "älä tallenna sitä",
     ]
 
     /// The app's own spoken questions end in "Shall I?", which is in neither list, so the microphone catching the end
@@ -35,19 +42,28 @@ public enum VoiceConfirm {
             CharacterSet.letters.contains($0) || $0 == " " || $0 == "'"
         }))
         var words = kept.split(separator: " ").map(String.init)
-        while let last = words.last, ["please", "now", "thanks"].contains(last) { words.removeLast() }
+        while let last = words.last, ["please", "now", "thanks", "kiitos", "nyt"].contains(last) { words.removeLast() }
         let said = words.joined(separator: " ")
         if no.contains(said) { return .no }
-        // A number is more than a yes ("send 2" lost its digit and became "send": codexmb's replay).
+        func finnish(_ pattern: String) -> Bool { said.range(of: "^(?:" + pattern + ")$", options: .regularExpression) != nil }
+        // "älä lähetä viestiä", "joo peruuta", "ei vielä": a no comes before the button's own words below.
+        if finnish("(?:(?:ei|joo|kyllä|no|ok|okei)\\s+)*(?:(?:älä|ei|en)\\s+(?:lähetä|lähetetä|lisää|lisätä|tallenna|tallenneta)"
+                   + "|peru|peruuta|lopeta|unohda|keskeytä|en halua|ei tarvitse|ei tarvii|ei vielä)"
+                   + "(?:\\s+(?:se|sitä|tätä|viesti|viestiä|tapahtuma|tapahtumaa))?(?:\\s+vielä)?") { return .no }
+        // A number is more than a yes ("send 2" lost its digit and became "send": a reviewer's replay).
         if heard.contains(where: \.isNumber) { return .other }
         if let button = button?.lowercased() {
             // "sent" and "safe": what the recognizer often hears for "send" and "save".
-            let sends = ["send", "sent", "post"], saves = ["add", "save", "safe", "saved", "store", "put", "edit", "added"]
+            let sends = ["send", "sent", "post", "lähetä"]
+            let saves = ["add", "save", "safe", "saved", "store", "put", "edit", "added", "lisää", "tallenna"]
             let cardSends = sends.contains { button.contains($0) }, cardSaves = saves.contains { button.contains($0) }
             if !cardSends, words.contains(where: sends.contains) { return .other }
             if !cardSaves, words.contains(where: saves.contains), !words.contains("don't"), !words.contains("not") { return .other }
         }
         if yes.contains(said) { return .yes }
+        // "kyllä, lähetä viesti", "okei", "joo tee se"; "lähetä se huomenna" and "lähetä viesti Annalle" are new requests.
+        if finnish("(?:(?:kyllä|joo|juu|jep|ok|okei|selvä)\\s+)*(?:kyllä|joo|okei|(?:lähetä|lisää|tallenna|tee)(?:\\s+(?:se|viesti|tapahtuma))?"
+                   + "(?:\\s+(?:kalenteriin|slackiin))?)") { return .yes }
         // The same said in the user's own words, as the card itself puts it: "add to calendar" (the card asks "Add to
         // Calendar?"; it was not in the list and the card was dropped: Duo, 20 Dec 2026), "send it to the team",
         // "yes, save it to my calendar". Still the whole utterance, and the thing named is "it" or "the/my …", so
@@ -55,7 +71,7 @@ public enum VoiceConfirm {
         func whole(_ pattern: String) -> Bool { said.range(of: "^(?:" + pattern + ")$", options: .regularExpression) != nil }
         let lead = "(?:(?:yes|yep|yeah|ok|okay|sure|please|and|just|then|go ahead and)\\s+)*"
         // Only the card's own thing: any other noun or a word after it ("send that tomorrow", "send the invoice":
-        // codexmb's replay, 20 Dec 2026) is a new request.
+        // a reviewer's replay, 20 Dec 2026) is a new request.
         let thing = "(?:\\s+(?:it|that|this|them|message|event|(?:the|my)\\s+(?:message|event|flight|meeting|trip|reminder|timer|one)))?"
         let place = "(?:\\s+(?:to|on|in|into)\\s+(?:it|slack|(?:(?:the|my)\\s+)?(?:calendar|team|channel|slack)(?:\\s+(?:calendar|channel))?))?"
         if whole(lead + "(?:add|save|store|send|post|put|confirm|allow|do)" + thing + place) { return .yes }

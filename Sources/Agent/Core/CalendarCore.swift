@@ -79,10 +79,11 @@ public enum CalendarCore {
     }
 
     /// An event id from calendar_events: letters, digits, '_' and '-' (a repeating event's instance has
-    /// "_20261219T100000Z"), at most 128. Nil if none.
+    /// "_20261219T100000Z", an invitation from Outlook has about 180), at most 1024 as at Google. Nil if none or longer:
+    /// a cut id names no event.
     public static func eventId(_ raw: String) -> String? {
-        let t = String(raw.filter { ($0.isASCII && ($0.isLetter || $0.isNumber)) || $0 == "_" || $0 == "-" }.prefix(128))
-        return t.isEmpty ? nil : t
+        let t = String(raw.filter { ($0.isASCII && ($0.isLetter || $0.isNumber)) || $0 == "_" || $0 == "-" })
+        return t.isEmpty || t.count > 1024 ? nil : t
     }
 
     // MARK: - Days (YYYY-MM-DD, no time zone: the same on both phones)

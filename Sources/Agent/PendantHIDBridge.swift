@@ -1,5 +1,6 @@
 #if os(iOS)
 import CoreBluetooth
+import UIKit
 import Foundation
 
 /// Offline CoreBluetooth GATT client for the LocalFrontier ESP32-S3 HID pendant.
@@ -37,29 +38,45 @@ final class PendantHIDBridge: NSObject, ObservableObject {
     @Published private(set) var state: ConnectionState = .disconnected
     @Published private(set) var lastStatus: String = ""
     @Published private(set) var lastError: String?
+    /// iOS said that the board no longer knows this phone; the guide (RemoteSetupGuide) then says what to do.
+    var pairingLost = false
+    /// Links that ended without a goodbye: the board lost its power, or is out of range.
+    private(set) var silences = 0
 
-    /// Thread-safe snapshot checked by `TensorFoldEngine` when building the system prompt.
+    /// Thread-safe snapshot: commands can be sent now.
     nonisolated(unsafe) static var isAvailable: Bool = false
-    /// Called on the main actor when the pendant connects or disconnects so the chat can refresh its system prompt.
+    /// Thread-safe snapshot of what the chat was last told, checked by `TensorFoldEngine` when building the system prompt.
+    /// It stays true through the board's restarts, so a model loaded during one still gets phone_control.
+    nonisolated(unsafe) private(set) static var isTold: Bool = false
+    /// Called on the main actor when the pendant connects or stays away (PendantHIDCore.Presence) so the chat can refresh
+    /// its system prompt.
     var onAvailabilityChanged: ((Bool) -> Void)?
 
     private static let serviceCBUUID = CBUUID(string: PendantHIDCore.serviceUUID)
     private static let cmdCBUUID     = CBUUID(string: PendantHIDCore.cmdUUID)
     private static let replyCBUUID   = CBUUID(string: PendantHIDCore.replyUUID)
     private static let statusCBUUID  = CBUUID(string: PendantHIDCore.statusUUID)
+    nonisolated(unsafe) private static let videoCBUUID = CBUUID(string: PendantCameraCore.videoUUID)
 
     private var central: CBCentralManager?
     private var peripheral: CBPeripheral?
     private var cmdChar: CBCharacteristic?
     private var replyChar: CBCharacteristic?
     private var statusChar: CBCharacteristic?
+    private var videoChar: CBCharacteristic?
+    /// Gets the camera's chunks, in order, while the live view runs (PendantCameraView); nil otherwise.
+    private var onVideo: ((Data) -> Void)?
+    /// Goes up with every new connection: the live view waits for the next one while the board restarts.
+    private(set) var links = 0
+    private var retry: Task<Void, Never>?
+    private var presence = PendantHIDCore.Presence()
+    private var grace: Task<Void, Never>?
 
     private static let autoConnectKey = "tf.pendantAutoConnect"
     private var loggedStatusOnce = false
     private var wantScan = false
     private var nextId = 1
     private var pending: [Int: CheckedContinuation<PendantHIDCore.Reply, Error>] = [:]
-    private var replyBuffer = ""
 
     private override init() {
         super.init()
@@ -80,6 +97,13 @@ final class PendantHIDBridge: NSObject, ObservableObject {
         }
         guard let central else { return }
         handleCentralState(central.state)
+    }
+
+    /// Reads the board's status, which it gives only to a paired phone: iOS then asks to pair. The guide's "Pair now".
+    func askToPair() -> Bool {
+        guard state.isConnected, let p = peripheral, let c = statusChar else { return false }
+        p.readValue(for: c)
+        return true
     }
 
     func stop() {
@@ -107,9 +131,44 @@ final class PendantHIDBridge: NSObject, ObservableObject {
         cleanupLink(newState: .disconnected)
     }
 
+    /// The video characteristic is looked for and subscribed only between watchVideo and unwatchVideo.
+    func watchVideo(_ receive: @escaping (Data) -> Void) {
+        onVideo = receive
+        findVideo()
+    }
+
+    func unwatchVideo() {
+        onVideo = nil
+        if let p = peripheral, let c = videoChar { p.setNotifyValue(false, for: c) }
+    }
+
+    var videoReady: Bool { videoChar?.isNotifying == true }
+
+    private func findVideo() {
+        guard onVideo != nil, state.isConnected, let p = peripheral else { return }
+        if let c = videoChar {
+            p.setNotifyValue(true, for: c)
+        } else if let service = p.services?.first(where: { $0.uuid == Self.serviceCBUUID }) {
+            p.discoverCharacteristics([Self.videoCBUUID], for: service)
+        }
+    }
+
+    /// Back by itself after the link dropped. A board that restarts can be the iPhone's mouse again before this app finds
+    /// it, and then it no longer advertises: so look again every 2 s, and every 10 s when it stays away.
+    private func reconnect() {
+        retry?.cancel()
+        retry = Task {
+            for turn in 0... {
+                try? await Task.sleep(for: .seconds(turn == 0 ? 1 : turn < 15 ? 2 : 10))
+                guard !Task.isCancelled, UserDefaults.standard.bool(forKey: Self.autoConnectKey), peripheral == nil else { return }
+                connect()
+            }
+        }
+    }
+
     func send(_ command: String, timeout: TimeInterval = 5.0) async throws -> PendantHIDCore.Reply {
         guard state.isConnected, let p = peripheral, let c = cmdChar else {
-            throw PendantHIDCore.ValidationError("Pendant is not connected. Open Settings -> Pendant Remote to connect.")
+            throw PendantHIDCore.ValidationError("Pendant is not connected. Open Settings, Hardware, Remote.")
         }
         let id = allocId()
         let wire = PendantHIDCore.encodeRequest(id: id, command: command) + "\n"
@@ -125,18 +184,35 @@ final class PendantHIDBridge: NSObject, ObservableObject {
             Task { @MainActor [weak self] in
                 try? await Task.sleep(nanoseconds: UInt64(timeout * 1_000_000_000))
                 guard let self, let waiting = self.pending.removeValue(forKey: id) else { return }
-                waiting.resume(throwing: PendantHIDCore.ValidationError("Pendant timed out waiting for reply to '\(command)'."))
+                waiting.resume(throwing: PendantHIDCore.ValidationError("Pendant timed out waiting for reply to '\(command.prefix { $0 != " " })'."))
             }
         }
     }
 
-    func run(_ call: AgentToolsCore.Call) async -> AgentToolsCore.ToolOutcome {
+    /// `goOn` is asked before each piece of a typed text: a long one stops when the voice remote is switched off.
+    /// Only typing is cut, so a press or a drag is never left without its release.
+    func run(_ call: AgentToolsCore.Call, goOn: () -> Bool = { true }) async -> AgentToolsCore.ToolOutcome {
         switch PendantHIDCore.wireCommand(for: call) {
         case .failure(let err):
             return .refused(err.message)
         case .success(let cmd):
             do {
-                let reply = try await send(cmd.wire)
+                if cmd.wire == "key cmd+h" {
+                    try await goHome()
+                    return AgentToolsCore.ToolOutcome(forModel: "Done via offline HID pendant: went to the Home Screen.",
+                                                      shown: "🖱 Went to the Home Screen", needsAnswer: false)
+                }
+                if !cmd.wire.hasPrefix("media ") { homeAt = nil }   // still on the Home Screen after "volume up"
+                var reply = PendantHIDCore.Reply(id: 0, ok: false, detail: "nothing to send")
+                for piece in PendantHIDCore.strokes(cmd.wire).flatMap(PendantHIDCore.pieces) {
+                    if piece.hasPrefix("wait ") {
+                        try? await Task.sleep(for: .milliseconds(Int(piece.dropFirst(5)) ?? 0))
+                        continue
+                    }
+                    if piece.hasPrefix("type "), !goOn() { return .refused("switched off before all of it was typed") }
+                    reply = try await send(piece)
+                    if !reply.ok { break }
+                }
                 if reply.ok {
                     return AgentToolsCore.ToolOutcome(
                         forModel: "Done via offline HID pendant: \(cmd.summary).",
@@ -144,11 +220,11 @@ final class PendantHIDBridge: NSObject, ObservableObject {
                         needsAnswer: false
                     )
                 } else {
-                    return .refused("pendant returned: \(reply.detail)")
+                    return .refused(PendantHIDCore.problem(cmd.wire, "pendant returned: \(reply.detail)"))
                 }
             } catch {
                 let msg = (error as? PendantHIDCore.ValidationError)?.message ?? error.localizedDescription
-                return .refused(msg)
+                return .refused(PendantHIDCore.problem(cmd.wire, msg))
             }
         }
     }
@@ -167,16 +243,19 @@ final class PendantHIDBridge: NSObject, ObservableObject {
     }
 
     /// Launch any iOS app by name via Spotlight over the connected ESP32 HID keyboard
-    /// (`cmd+h` to Home Screen, `cmd+space` to open Spotlight, type app name, `enter`).
+    /// (home flick, `cmd+space` to open Spotlight, type app name, `enter`).
     func openViaSpotlight(_ appName: String) async -> String {
-        let clean = appName
-            .replacingOccurrences(of: "\r", with: " ")
-            .replacingOccurrences(of: "\n", with: " ")
-            .trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !clean.isEmpty else { return "No app name given." }
+        guard let clean = PendantHIDCore.typable(appName) else { return "The board cannot type this app's name." }
         do {
-            _ = try await send("key cmd+h")
-            try? await Task.sleep(nanoseconds: 450_000_000)
+            if let at = homeAt, Date().timeIntervalSince(at) < 60 {} else {
+                try await goHome()
+                try? await Task.sleep(nanoseconds: 700_000_000)
+            }
+            homeAt = nil
+            // Still in this app: the name would be typed into the chat.
+            guard UIApplication.shared.applicationState != .active else {
+                return "The board did not leave this app. Is AssistiveTouch on?"
+            }
             _ = try await send("key cmd+space")
             try? await Task.sleep(nanoseconds: 450_000_000)
             _ = try await send("type \(String(clean.prefix(40)))")
@@ -185,6 +264,24 @@ final class PendantHIDBridge: NSObject, ObservableObject {
             return r.ok ? "🖱 Opened \(clean) via Spotlight" : "Pendant error: \(r.detail)"
         } catch {
             return (error as? PendantHIDCore.ValidationError)?.message ?? error.localizedDescription
+        }
+    }
+
+    /// When the last command was a home flick. A second one from the Home Screen opens the App Switcher.
+    private var homeAt: Date?
+
+    /// The board's mouse needs AssistiveTouch, which only the owner turns on. iOS does not tell an app whether it is on
+    /// (UIAccessibility.isAssistiveTouchRunning is always false outside Guided Access), so the settings page says it.
+    private func goHome() async throws {
+        try await steps(PendantHIDCore.homeFlick)
+        homeAt = Date()
+        RemoteSetupGuide.shared.strokeHome()
+    }
+
+    private func steps(_ wires: [String]) async throws {
+        for step in wires {
+            let r = try await send(step)
+            if !r.ok { throw PendantHIDCore.ValidationError("Pendant error: \(r.detail)") }
         }
     }
 
@@ -227,12 +324,12 @@ final class PendantHIDBridge: NSObject, ObservableObject {
         cmdChar = nil
         replyChar = nil
         statusChar = nil
-        replyBuffer = ""
+        videoChar = nil
         loggedStatusOnce = false
         state = newState
-        let wasAvailable = Self.isAvailable
         Self.isAvailable = false
-        if wasAvailable { onAvailabilityChanged?(false) }
+        tell(presence.down(mayReturn: newState == .disconnected && UserDefaults.standard.bool(forKey: Self.autoConnectKey)))
+        waitForReturn()
         let dropped = pending
         pending.removeAll()
         for (_, cont) in dropped {
@@ -240,25 +337,28 @@ final class PendantHIDBridge: NSObject, ObservableObject {
         }
     }
 
-    private func consumeReplyChunk(_ data: Data) {
-        guard let text = String(data: data, encoding: .utf8) else { return }
-        replyBuffer.append(text)
-        let lines = replyBuffer.split(separator: "\n", omittingEmptySubsequences: false)
-        // `hid_bridge` sends one complete line per notify (often without trailing newline),
-        // so parse any complete lines immediately.
-        var remainder = ""
-        for (idx, seg) in lines.enumerated() {
-            let s = String(seg).trimmingCharacters(in: .whitespacesAndNewlines)
-            if s.isEmpty { continue }
-            if let parsed = PendantHIDCore.parseReply(s) {
-                if let cont = pending.removeValue(forKey: parsed.id) {
-                    cont.resume(returning: parsed)
-                }
-            } else if idx == lines.count - 1 && !text.hasSuffix("\n") {
-                remainder = s
+    private func tell(_ changed: Bool) {
+        Self.isTold = presence.told
+        if changed { onAvailabilityChanged?(presence.told) }
+    }
+
+    private func waitForReturn() {
+        grace?.cancel()
+        guard presence.waiting else { return }
+        grace = Task {
+            while presence.waiting {
+                try? await Task.sleep(for: .seconds(1))
+                guard !Task.isCancelled else { return }
+                tell(presence.second())
             }
         }
-        replyBuffer = remainder
+    }
+
+    private func consumeReplyChunk(_ data: Data) {
+        guard let text = String(data: data, encoding: .utf8) else { return }
+        for reply in PendantHIDCore.replies(text) {
+            pending.removeValue(forKey: reply.id)?.resume(returning: reply)
+        }
     }
 }
 
@@ -284,22 +384,24 @@ extension PendantHIDBridge: CBCentralManagerDelegate {
 
     nonisolated func centralManager(_ central: CBCentralManager, didFailToConnect peripheral: CBPeripheral, error: Error?) {
         let msg = error?.localizedDescription ?? "Connection failed"
+        let forgotten = (error as? CBError)?.code == .peerRemovedPairingInformation
         Task { @MainActor in
+            if forgotten { self.pairingLost = true }
             self.lastError = msg
             self.cleanupLink(newState: .disconnected)
+            self.reconnect()
         }
     }
 
     nonisolated func centralManager(_ central: CBCentralManager, didDisconnectPeripheral peripheral: CBPeripheral, error: Error?) {
+        let forgotten = (error as? CBError)?.code == .peerRemovedPairingInformation
+        let silent = (error as? CBError)?.code == .connectionTimeout
         Task { @MainActor in
+            if forgotten { self.pairingLost = true }
+            if silent { self.silences += 1 }
             if let error { self.lastError = error.localizedDescription }
             self.cleanupLink(newState: .disconnected)
-            if UserDefaults.standard.bool(forKey: Self.autoConnectKey) {
-                try? await Task.sleep(nanoseconds: 1_000_000_000)
-                if UserDefaults.standard.bool(forKey: Self.autoConnectKey), !self.state.isConnected {
-                    self.connect()
-                }
-            }
+            self.reconnect()
         }
     }
 }
@@ -321,6 +423,11 @@ extension PendantHIDBridge: CBPeripheralDelegate {
         let err = error?.localizedDescription
         Task { @MainActor in
             if let err { self.lastError = err; return }
+            if self.onVideo != nil, let c = chars.first(where: { $0.uuid == Self.videoCBUUID }) {
+                self.videoChar = c
+                peripheral.setNotifyValue(true, for: c)
+            }
+            guard !self.state.isConnected else { return }
             for c in chars {
                 switch c.uuid {
                 case Self.cmdCBUUID:    self.cmdChar = c
@@ -332,10 +439,11 @@ extension PendantHIDBridge: CBPeripheralDelegate {
             if self.cmdChar != nil && self.replyChar != nil {
                 let name = peripheral.name ?? "LocalFrontier"
                 self.state = .connected(name)
-                let wasAvailable = Self.isAvailable
+                self.links += 1
                 Self.isAvailable = true
                 self.lastError = nil
-                if !wasAvailable { self.onAvailabilityChanged?(true) }
+                self.tell(self.presence.up())
+                if self.videoChar == nil { self.findVideo() }
             }
         }
     }
@@ -343,6 +451,11 @@ extension PendantHIDBridge: CBPeripheralDelegate {
     nonisolated func peripheral(_ peripheral: CBPeripheral, didUpdateValueFor characteristic: CBCharacteristic, error: Error?) {
         guard error == nil, let data = characteristic.value else { return }
         let uuid = characteristic.uuid
+        if uuid == Self.videoCBUUID {
+            // The central's queue is the main one: straight through, so the chunks keep their order.
+            MainActor.assumeIsolated { self.onVideo?(data) }
+            return
+        }
         Task { @MainActor in
             if uuid == Self.replyCBUUID {
                 self.consumeReplyChunk(data)

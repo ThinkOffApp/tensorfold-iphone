@@ -32,7 +32,7 @@ public enum MarketQuoteCore {
         public var time: Date
     }
 
-    public enum Failure: Error, Equatable { case notFound, offline, unreadable }
+    public enum Failure: Error, Equatable { case notFound, offline, noAnswer, unreadable }
 
     /// The symbol for what was asked, or nil when it needs the data's own search.
     public static func symbol(for asked: String) -> String? {
@@ -42,7 +42,8 @@ public enum MarketQuoteCore {
         if let s = names[a] { return s }
         let raw = asked.trimmingCharacters(in: .whitespacesAndNewlines)
         if raw.range(of: #"^[\^A-Za-z0-9.=\-]{1,12}$"#, options: .regularExpression) != nil,
-           raw.range(of: #"^[a-z]{4,}$"#, options: .regularExpression) == nil {
+           // "apple" and "Apple" are names, "AAPL" is a symbol.
+           raw.range(of: #"^(?=.*[a-z])[A-Za-z]{4,}$"#, options: .regularExpression) == nil {
             return raw.uppercased()
         }
         return nil
@@ -108,26 +109,35 @@ public enum MarketQuoteCore {
         r.timeoutInterval = 10
         r.setValue("Mozilla/5.0", forHTTPHeaderField: "User-Agent")
         let (data, response): (Data, URLResponse)
-        do { (data, response) = try await session.data(for: r) } catch { throw Failure.offline }
+        do { (data, response) = try await session.data(for: r) } catch { throw NetCore.noConnection(error) ? Failure.offline : Failure.noAnswer }
         guard (response as? HTTPURLResponse)?.statusCode == 200 else { throw Failure.notFound }
         return data
     }
 
-    /// One lookup over the network.
-    public static func quote(_ asked: String, session: URLSession = .shared) async throws -> Quote {
-        var symbol = symbol(for: asked)
-        if symbol == nil {
-            var c = URLComponents(string: "https://query2.finance.yahoo.com/v1/finance/search")!
-            c.queryItems = [URLQueryItem(name: "quotesCount", value: "1"), URLQueryItem(name: "newsCount", value: "0"),
-                            URLQueryItem(name: "q", value: asked)]
-            let data = try await get(c.url!, session: session)
-            let json = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any]
-            symbol = ((json?["quotes"] as? [[String: Any]])?.first?["symbol"]) as? String
-        }
-        guard let symbol, let enc = symbol.addingPercentEncoding(withAllowedCharacters: .alphanumerics.union(.init(charactersIn: "-._"))),
+    /// The symbol of the best match in the data's own search, or nil.
+    private static func search(_ asked: String, session: URLSession) async throws -> String? {
+        var c = URLComponents(string: "https://query2.finance.yahoo.com/v1/finance/search")!
+        c.queryItems = [URLQueryItem(name: "quotesCount", value: "1"), URLQueryItem(name: "newsCount", value: "0"),
+                        URLQueryItem(name: "q", value: asked)]
+        let json = (try? JSONSerialization.jsonObject(with: try await get(c.url!, session: session))) as? [String: Any]
+        return ((json?["quotes"] as? [[String: Any]])?.first?["symbol"]) as? String
+    }
+
+    private static func chart(_ symbol: String, session: URLSession) async throws -> Quote {
+        guard let enc = symbol.addingPercentEncoding(withAllowedCharacters: .alphanumerics.union(.init(charactersIn: "-._"))),
               let url = URL(string: "https://query1.finance.yahoo.com/v8/finance/chart/\(enc)?range=1d&interval=5m") else {
             throw Failure.notFound
         }
         return try readChart(try await get(url, session: session))
+    }
+
+    /// One lookup over the network.
+    public static func quote(_ asked: String, session: URLSession = .shared) async throws -> Quote {
+        let guessed = symbol(for: asked)
+        if let guessed {
+            do { return try await chart(guessed, session: session) } catch Failure.notFound {}   // a name after all, such as "NOKIA"
+        }
+        guard let found = try await search(asked, session: session), found != guessed else { throw Failure.notFound }
+        return try await chart(found, session: session)
     }
 }

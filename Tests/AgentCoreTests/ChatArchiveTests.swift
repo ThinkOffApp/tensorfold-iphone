@@ -43,8 +43,9 @@ final class ChatArchiveTests: XCTestCase {
         XCTAssertFalse(r.contains("a note"))
         XCTAssertFalse(r.contains("aaaa"))
         XCTAssertNil(ChatArchive.recap([.init(role: "note", text: "x")]))
-        XCTAssertEqual(ChatArchive.tokens("日本語のテキスト"), 8)
+        XCTAssertEqual(ChatArchive.tokens("日本語のテキスト"), 5)
         XCTAssertEqual(ChatArchive.tokens("hello world!"), 4)
+        XCTAssertEqual(ChatArchive.tokens("2026-12-24,"), 11)
         let cjk = ChatArchive.recap([.init(role: "user", text: String(repeating: "語", count: 3000))], maxTokens: 500)!
         XCTAssertLessThanOrEqual(ChatArchive.tokens(cjk), 540)
     }

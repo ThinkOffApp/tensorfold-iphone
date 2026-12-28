@@ -5,7 +5,7 @@ import UIKit
 
 /// Opt-in, off by default: an OpenAI-compatible API on this iPhone's Wi-Fi, for other devices on the same network.
 /// GET /v1/models and POST /v1/chat/completions (streamed or not), each with `Authorization: Bearer <key>`.
-/// Only callers with a local address are answered (LocalAPICore.isLocal), cellular is never used, one request runs at
+/// Only callers with a local address are answered (LocalAPICore.mayCall), cellular is never used, one request runs at
 /// a time, and the app has to be open: iOS stops the listener when the app goes to the background.
 @MainActor
 final class LocalAPIServer: ObservableObject {
@@ -31,15 +31,17 @@ final class LocalAPIServer: ObservableObject {
     private var batteryObserver: NSObjectProtocol?
 
     weak var chat: ChatSession?
+    /// The name callers see: the model that answers.
+    var modelID: String {
+        let family = chat?.selectedModel ?? .qwen4
+        return family == .qwen4 ? "qwen4-35b-a3b" : family.rawValue
+    }
     var ownerBusy: (() -> Bool)?
-    private var ownerTypingUntil: Date = .distantPast
-    private static let typingHoldSeconds: TimeInterval = 5
-    private var stoppedDuringTurn = false
+    @Published private var owner = LocalAPICore.OwnerLine()
+    /// The owner's message waits for the end of another device's answer.
+    var ownerIsNext: Bool { owner.isNext }
     private var lastAPIFinish: Date = .distantPast
-    private var holdQueueUntil: Date = .distantPast
     private var pendingDrainTask: Task<Void, Never>?
-    private static let postTurnYield: TimeInterval = 0.15
-    private static let ownerStopHold: TimeInterval = 2.0
     private var listener: NWListener?
     private let net = DispatchQueue(label: "tensorfold.localapi")
     private var pendingQueue = LocalAPICore.RequestQueue<QueuedCall>(maxDepth: 8)
@@ -67,6 +69,7 @@ final class LocalAPIServer: ObservableObject {
 
     /// The thermal state at which the API stops answering until the phone cools down (3, critical: our iPhone rule).
     static var tooHot: Bool { ProcessInfo.processInfo.thermalState == .critical }
+    private static var hotMessage: String { "The \(ThisDevice.name) is too hot. Try again when it has cooled down." }
 
     private func watchBattery() {
         guard batteryObserver == nil else { return }
@@ -77,8 +80,13 @@ final class LocalAPIServer: ObservableObject {
         }
     }
 
+    /// The one that decides about the screen, for a view that needed it on for a while.
+    static weak var current: LocalAPIServer?
+
     /// Keeps the screen awake only while Server mode and the API are on, the app is in front and the phone charges.
-    private func updateIdleTimer() {
+    /// Also called by the pendant's live view when it no longer needs the screen.
+    func updateIdleTimer() {
+        Self.current = self
         watchBattery()
         let state = UIDevice.current.batteryState
         charging = state == .charging || state == .full
@@ -107,7 +115,14 @@ final class LocalAPIServer: ObservableObject {
 
     func start() {
         guard listener == nil else { return }
-        if key.isEmpty { newKey() }
+        if key.isEmpty {
+            // Started while the phone was locked, the app could not read its key: that one stays.
+            key = KeychainKey.load() ?? ""
+            if key.isEmpty {
+                guard KeychainKey.isMissing else { return }
+                newKey()
+            }
+        }
         bindReadyHook()
         problem = nil
         do {
@@ -139,30 +154,27 @@ final class LocalAPIServer: ObservableObject {
         }
     }
 
+    private static var now: TimeInterval { Date().timeIntervalSinceReferenceDate }
+
     func noteOwnerTyping(_ hasText: Bool) {
-        ownerTypingUntil = hasText ? Date().addingTimeInterval(Self.typingHoldSeconds) : .distantPast
-        if hasText && !pendingQueue.isEmpty { scheduleDrain(delay: Self.typingHoldSeconds) }
+        owner.typed(hasText: hasText, now: Self.now)
+        if hasText && !pendingQueue.isEmpty { scheduleDrain(delay: LocalAPICore.OwnerLine.typingHold) }
     }
 
-    private var ownerHolding: Bool {
-        ownerBusy?() == true || Date() < ownerTypingUntil || Date() < holdQueueUntil
-    }
+    /// Send was tapped while another device is answered. `ownerSent` when it was sent, or cannot be.
+    func ownerSendsNext() { owner.sendNext() }
+    func ownerSent() { owner.sentOrDropped() }
+
+    private var ownerHolding: Bool { owner.holds(now: Self.now, talking: ownerBusy?() == true) }
 
     private func bindReadyHook() {
         chat?.onLocalAPIReady = { [weak self] in
             guard let self else { return }
-            if self.stoppedDuringTurn {
-                self.stoppedDuringTurn = false
-                self.holdQueueUntil = Date().addingTimeInterval(Self.ownerStopHold)
-                self.scheduleDrain(delay: Self.ownerStopHold)
-            } else {
-                self.scheduleDrain(delay: Self.postTurnYield)
-            }
+            self.scheduleDrain(delay: self.owner.turnEnded(now: Self.now))
         }
         chat?.onLocalAPIStopped = { [weak self] in
-            self?.stoppedDuringTurn = true
-            self?.holdQueueUntil = Date().addingTimeInterval(Self.ownerStopHold)
-            self?.scheduleDrain(delay: Self.ownerStopHold)
+            guard let self else { return }
+            self.scheduleDrain(delay: self.owner.stopTapped(now: Self.now))
         }
     }
 
@@ -176,27 +188,21 @@ final class LocalAPIServer: ObservableObject {
     }
 
     private func drainQueue() {
-        guard let chat, !chat.phase.isFailure else {
+        switch LocalAPICore.lineStep(failed: chat?.phase.isFailure ?? true, ready: chat?.phase == .ready,
+                                     tooHot: Self.tooHot ? Self.hotMessage : nil, ownerHolds: ownerHolding) {
+        case .refuse(let why):
             for item in pendingQueue.drainAll() where !item.call.gone.isSet {
-                item.call.finish(LocalAPICore.error(status: 503, "The model is not ready yet (loading or stopped).",
-                                                    type: "server_error"))
+                item.call.finish(LocalAPICore.error(status: 503, why, type: "server_error"))
             }
             return
-        }
-        guard chat.phase == .ready else { return }
-        if Self.tooHot {
-            let msg = "The \(ThisDevice.name) is too hot. Try again when it has cooled down."
-            for item in pendingQueue.drainAll() where !item.call.gone.isSet {
-                item.call.finish(LocalAPICore.error(status: 503, msg, type: "server_error"))
-            }
-            return
-        }
-        if ownerHolding {
+        case .wait(let seconds):
             expireQueued()
-            if !pendingQueue.isEmpty { scheduleDrain(delay: 0.5) }
+            if !pendingQueue.isEmpty { scheduleDrain(delay: seconds) }
             return
+        case .answerNext: break
         }
-        let now = Date().timeIntervalSinceReferenceDate
+        guard let chat else { return }
+        let now = Self.now
         while let next = pendingQueue.popNext(
             now: now,
             maxWait: Self.queueTimeout,
@@ -208,13 +214,18 @@ final class LocalAPIServer: ObservableObject {
                 next.call.finish(LocalAPICore.error(status: 401, Self.keyChangedMessage, type: "authentication_error"))
                 continue
             }
+            // Asked again: a model that was loading when the request came is known only now.
+            if let problem = LocalAPICore.toolsProblem(next.parsed, blocked: chat.callerToolsBlocked) {
+                next.call.finish(LocalAPICore.error(status: 400, problem))
+                continue
+            }
             let refusal = startCompletion(next.parsed, next.call, created: next.created, chat: chat)
             if refusal == .busy {
                 next.call.inQueue = true
                 _ = pendingQueue.enqueue(next, now: now, isCancelled: { $0.call.gone.isSet })
                 break
             } else if refusal == .notReady {
-                next.call.finish(LocalAPICore.error(status: 503, "The model is not ready yet (loading or stopped).",
+                next.call.finish(LocalAPICore.error(status: 503, LocalAPICore.notReadyMessage,
                                                     type: "server_error"))
                 continue
             }
@@ -258,7 +269,7 @@ final class LocalAPIServer: ObservableObject {
         // A Tailscale caller only with Allow Tailscale on and Tailscale running on this phone: a carrier's 100.64
         // address on mobile data is not the user's own device.
         let tailnet = host.map { allowTailscale && LocalAPICore.isTailscale($0) && !TailscaleAddress.current().isEmpty } ?? false
-        guard let host, LocalAPICore.isLocal(host) || tailnet else {
+        guard let host, LocalAPICore.mayCall(host, tailnet: tailnet) else {
             EventLog.add("local API refused a caller that is not on the local network or Tailscale")
             conn.cancel()
             return
@@ -294,17 +305,12 @@ final class LocalAPIServer: ObservableObject {
         }
     }
 
-    private nonisolated func watchDisconnect(_ call: APICall) {
-        call.conn.receive(minimumIncompleteLength: 1, maximumLength: 1) { [weak self] _, _, isComplete, error in
-            if isComplete || error != nil {
-                guard call.inQueue else { return }
-                call.gone.set()
-                call.conn.cancel()
-                Task { @MainActor in self?.expireQueued() }
-            } else if call.inQueue && !call.gone.isSet {
-                self?.watchDisconnect(call)
-            }
-        }
+    /// Notices a caller that hangs up, waiting in the queue or while the answer is written. Not one that had already closed
+    /// its sending side with the request: it still reads the answer.
+    private func watch(_ call: APICall) {
+        guard !call.requestComplete, !call.watched else { return }
+        call.watched = true
+        call.watchForHangUp { [weak self] in Task { @MainActor in self?.expireQueued() } }
     }
 
     private func handle(_ req: LocalAPICore.Request, _ call: APICall) {
@@ -319,7 +325,8 @@ final class LocalAPIServer: ObservableObject {
         switch (req.method, req.path) {
         case ("GET", "/v1/models"):
             call.finish(LocalAPICore.response(status: 200, json: LocalAPICore.models(
-                created: created, contextWindow: chat?.activeContextTokens ?? ChatSession.contextTokens)))
+                created: created, model: modelID, contextWindow: chat?.activeContextTokens ?? ChatSession.contextTokens,
+                tools: chat?.callerToolsBlocked != true)))
         case ("POST", "/v1/chat/completions"):
             chatCompletion(req, call, created: created)
         case (_, "/v1/models"), (_, "/v1/chat/completions"):
@@ -337,22 +344,25 @@ final class LocalAPIServer: ObservableObject {
         }
         guard let chat else { return call.finish(LocalAPICore.error(status: 503, "The model is not loaded.", type: "server_error")) }
         bindReadyHook()
+        if let problem = LocalAPICore.toolsProblem(parsed, blocked: chat.callerToolsBlocked) {
+            return call.finish(LocalAPICore.error(status: 400, problem))
+        }
         if Self.tooHot {
-            return call.finish(LocalAPICore.error(status: 503, "The \(ThisDevice.name) is too hot. Try again when it has cooled down.",
-                                                  type: "server_error"))
+            return call.finish(LocalAPICore.error(status: 503, Self.hotMessage, type: "server_error"))
         }
         let now = Date().timeIntervalSinceReferenceDate
         let sinceLastFinish = Date().timeIntervalSince(lastAPIFinish)
-        let inYieldWindow = sinceLastFinish < Self.postTurnYield
+        let turnYield = LocalAPICore.OwnerLine.turnYield
+        let inYieldWindow = sinceLastFinish < turnYield
         if pendingQueue.isEmpty && !ownerHolding && !inYieldWindow {
             let refusal = startCompletion(parsed, call, created: created, chat: chat)
             guard let refusal else { return }
             if refusal == .notReady {
-                return call.finish(LocalAPICore.error(status: 503, "The model is not ready yet (loading or stopped).",
+                return call.finish(LocalAPICore.error(status: 503, LocalAPICore.notReadyMessage,
                                                type: "server_error"))
             }
         } else if chat.phase.isFailure {
-            return call.finish(LocalAPICore.error(status: 503, "The model is not ready yet (loading or stopped).",
+            return call.finish(LocalAPICore.error(status: 503, LocalAPICore.notReadyMessage,
                                            type: "server_error"))
         }
         call.inQueue = true
@@ -361,11 +371,13 @@ final class LocalAPIServer: ObservableObject {
             call.inQueue = false
             return call.finish(LocalAPICore.error(status: 503, Self.busyMessage, type: "server_error"))
         }
-        if !call.requestComplete { net.async { self.watchDisconnect(call) } }
+        watch(call)
         if ownerHolding {
             scheduleDrain(delay: 0.5)
         } else if inYieldWindow {
-            scheduleDrain(delay: max(0.01, Self.postTurnYield - sinceLastFinish))
+            scheduleDrain(delay: max(0.01, turnYield - sinceLastFinish))
+        } else {
+            scheduleDrain(delay: 1)   // the end of the running turn comes sooner; this is for the ends that say nothing
         }
         Task { @MainActor [weak self] in
             try? await Task.sleep(for: .seconds(Self.queueTimeout))
@@ -378,9 +390,9 @@ final class LocalAPIServer: ObservableObject {
         let id = "chatcmpl-" + UUID().uuidString.lowercased().replacingOccurrences(of: "-", with: "").prefix(24)
         let stream = parsed.stream
         let streamSender = StreamSender(call: call)
+        let model = modelID
         let roleSent = Latch()
         let stoppedForToolResult = Latch()
-        let text = Accumulator()
         let streamFilter = StreamFilterBox(tools: parsed.tools, toolChoice: parsed.toolChoice)
         let trackTools = !parsed.tools.isEmpty && parsed.toolChoice != .none
         let contextWindow = chat.activeContextTokens   // 16K when extended context is on
@@ -389,7 +401,6 @@ final class LocalAPIServer: ObservableObject {
             maxTokens: parsed.maxTokens,
             temperature: parsed.temperature,
             onPiece: { piece in
-                text.add(piece)
                 if stream || trackTools {
                     let events = streamFilter.push(piece)
                     if stream && events.isEmpty {
@@ -398,9 +409,9 @@ final class LocalAPIServer: ObservableObject {
                         var payload = Data()
                         if !roleSent.isSet {
                             roleSent.set()
-                            payload += LocalAPICore.event(LocalAPICore.roleChunk(id: String(id), created: created))
+                            payload += LocalAPICore.event(LocalAPICore.roleChunk(id: String(id), created: created, model: model))
                         }
-                        payload += LocalAPICore.sseData(for: events, id: String(id), created: created)
+                        payload += LocalAPICore.sseData(for: events, id: String(id), created: created, model: model)
                         streamSender.send(payload)
                     }
                     if streamFilter.shouldStopGeneration {
@@ -410,39 +421,49 @@ final class LocalAPIServer: ObservableObject {
                 }
                 return call.gone.isSet
             },
-            done: { stats, endedCleanly in
-                let finish = (stats.generatedTokens >= parsed.maxTokens
-                              || stats.contextTokens >= contextWindow) ? "length" : "stop"
-                let allowRepair = endedCleanly && !stoppedForToolResult.isSet && finish == "stop"
-                if stats.rc != 0 && text.value.isEmpty {
+            done: { stats, text, stopped in
+                Task { @MainActor [weak self] in self?.lastAPIFinish = Date() }
+                guard !call.gone.isSet else { return call.conn.cancel() }   // nobody is left to answer
+                switch LocalAPICore.ending(rc: stats.rc, stopped: stopped, tokens: stats.generatedTokens, maxTokens: parsed.maxTokens,
+                                            contextTokens: stats.contextTokens, contextWindow: contextWindow) {
+                case .failed:
                     let body = LocalAPICore.error(status: 500, "The model stopped with an error: \(stats.errorName)", type: "server_error")
                     if stream { streamSender.finish(LocalAPICore.event(["error": ["message": stats.errorName, "type": "server_error"]]) + LocalAPICore.doneEvent) }
                     else { call.finish(body) }
-                } else if stream {
-                    let tail = streamFilter.finish(defaultFinish: finish, allowRepair: allowRepair)
-                    var payload = Data()
-                    if !roleSent.isSet {
-                        roleSent.set()
-                        payload += LocalAPICore.event(LocalAPICore.roleChunk(id: String(id), created: created))
+                    return
+                case .cut:
+                    let message = "The answer was interrupted on the phone. Try again."
+                    if stream { streamSender.finish(LocalAPICore.event(["error": ["message": message, "type": "server_error"]]) + LocalAPICore.doneEvent) }
+                    else { call.finish(LocalAPICore.error(status: 503, message, type: "server_error")) }
+                    return
+                case .finished(let finish):
+                    let allowRepair = finish == "stop" && !stopped && !stoppedForToolResult.isSet   // a reply that was cut is not completed for the model
+                    if stream {
+                        let tail = streamFilter.finish(defaultFinish: finish, allowRepair: allowRepair)
+                        var payload = Data()
+                        if !roleSent.isSet {
+                            roleSent.set()
+                            payload += LocalAPICore.event(LocalAPICore.roleChunk(id: String(id), created: created, model: model))
+                        }
+                        payload += LocalAPICore.sseData(for: tail, id: String(id), created: created, model: model) + LocalAPICore.doneEvent
+                        streamSender.finish(payload)
+                    } else {
+                        let parsedReply = LocalAPICore.parseToolCalls(from: text, tools: parsed.tools,
+                                                                      toolChoice: parsed.toolChoice, allowRepair: allowRepair)
+                        call.finish(LocalAPICore.response(status: 200, json: LocalAPICore.completion(
+                            id: String(id), created: created, model: model, text: parsedReply.text, toolCalls: parsedReply.toolCalls,
+                            finish: finish, promptTokens: stats.promptTokens, completionTokens: stats.generatedTokens)))
                     }
-                    payload += LocalAPICore.sseData(for: tail, id: String(id), created: created) + LocalAPICore.doneEvent
-                    streamSender.finish(payload)
-                } else {
-                    let parsedReply = LocalAPICore.parseToolCalls(from: text.value, tools: parsed.tools,
-                                                                  toolChoice: parsed.toolChoice, allowRepair: allowRepair)
-                    call.finish(LocalAPICore.response(status: 200, json: LocalAPICore.completion(
-                        id: String(id), created: created, text: parsedReply.text, toolCalls: parsedReply.toolCalls,
-                        finish: finish, promptTokens: stats.promptTokens, completionTokens: stats.generatedTokens)))
                 }
                 Task { @MainActor [weak self] in
-                    self?.lastAPIFinish = Date()
                     self?.served += 1
                     self?.lastCaller = call.host
                     if stats.decodeTokPerSec > 0 { self?.lastTokensPerSecond = stats.decodeTokPerSec }
                 }
             })
-        if refusal == nil && stream {
-            streamSender.sendHeadIfNeeded()
+        if refusal == nil {
+            if stream { streamSender.sendHeadIfNeeded() }
+            watch(call)
         }
         return refusal
     }
@@ -508,6 +529,7 @@ private final class APICall: @unchecked Sendable {
     let gone = Latch()
     var started = false
     var requestComplete = false
+    var watched = false   // main actor only
     private let qLock = NSLock()
     private var _inQueue = false
     var inQueue: Bool {
@@ -525,6 +547,17 @@ private final class APICall: @unchecked Sendable {
         conn.send(content: data, completion: .contentProcessed { error in if error != nil { self.gone.set() } })
     }
 
+    /// Keeps reading while the caller waits and while the answer is written: a caller that hangs up shows only there, not
+    /// in the connection's state, and the phone would write the rest for nobody.
+    func watchForHangUp(_ left: @escaping @Sendable () -> Void) {
+        conn.receive(minimumIncompleteLength: 1, maximumLength: 64 * 1024) { _, _, isComplete, error in
+            guard isComplete || error != nil else { return self.watchForHangUp(left) }
+            self.gone.set()
+            if self.inQueue { self.conn.cancel() }   // else the end of its answer closes it
+            left()
+        }
+    }
+
     func finish(_ data: Data) {
         guard !gone.isSet else { return conn.cancel() }
         conn.send(content: data, isComplete: true, completion: .contentProcessed { _ in self.conn.cancel() })
@@ -536,13 +569,6 @@ private final class Latch: @unchecked Sendable {
     private var value = false
     var isSet: Bool { lock.lock(); defer { lock.unlock() }; return value }
     func set() { lock.lock(); value = true; lock.unlock() }
-}
-
-private final class Accumulator: @unchecked Sendable {
-    private let lock = NSLock()
-    private var text = ""
-    var value: String { lock.lock(); defer { lock.unlock() }; return text }
-    func add(_ s: String) { lock.lock(); text += s; lock.unlock() }
 }
 
 private final class StreamFilterBox: @unchecked Sendable {
@@ -584,6 +610,9 @@ private enum KeychainKey {
         guard SecItemCopyMatching(q as CFDictionary, &out) == errSecSuccess, let data = out as? Data else { return nil }
         return String(data: data, encoding: .utf8)
     }
+
+    /// There is no key at all. `load` also returns nil while the phone is locked.
+    static var isMissing: Bool { SecItemCopyMatching(query as CFDictionary, nil) == errSecItemNotFound }
 
     static func save(_ key: String) {
         SecItemDelete(query as CFDictionary)

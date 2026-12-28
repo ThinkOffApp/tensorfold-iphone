@@ -303,6 +303,16 @@ public enum GmailCore {
         "rdquo": "\u{201D}", "ldquo": "\u{201C}", "ndash": "\u{2013}", "mdash": "\u{2014}", "hellip": "\u{2026}",
         "euro": "\u{20AC}", "pound": "\u{00A3}", "copy": "\u{00A9}", "reg": "\u{00AE}", "trade": "\u{2122}",
         "middot": "\u{00B7}", "bull": "\u{2022}", "zwnj": "", "zwj": "", "shy": "", "amp": "&",
+        // Letters: "3. M&auml;rz" has to be a date. Upper and lower case are two names.
+        "Agrave": "À", "Aacute": "Á", "Acirc": "Â", "Atilde": "Ã", "Auml": "Ä", "Aring": "Å", "AElig": "Æ", "Ccedil": "Ç",
+        "Egrave": "È", "Eacute": "É", "Ecirc": "Ê", "Euml": "Ë", "Igrave": "Ì", "Iacute": "Í", "Icirc": "Î", "Iuml": "Ï",
+        "ETH": "Ð", "Ntilde": "Ñ", "Ograve": "Ò", "Oacute": "Ó", "Ocirc": "Ô", "Otilde": "Õ", "Ouml": "Ö", "Oslash": "Ø",
+        "Ugrave": "Ù", "Uacute": "Ú", "Ucirc": "Û", "Uuml": "Ü", "Yacute": "Ý", "THORN": "Þ", "szlig": "ß",
+        "agrave": "à", "aacute": "á", "acirc": "â", "atilde": "ã", "auml": "ä", "aring": "å", "aelig": "æ", "ccedil": "ç",
+        "egrave": "è", "eacute": "é", "ecirc": "ê", "euml": "ë", "igrave": "ì", "iacute": "í", "icirc": "î", "iuml": "ï",
+        "eth": "ð", "ntilde": "ñ", "ograve": "ò", "oacute": "ó", "ocirc": "ô", "otilde": "õ", "ouml": "ö", "oslash": "ø",
+        "ugrave": "ù", "uacute": "ú", "ucirc": "û", "uuml": "ü", "yacute": "ý", "thorn": "þ", "yuml": "ÿ",
+        "OElig": "Œ", "oelig": "œ", "Scaron": "Š", "scaron": "š", "Yuml": "Ÿ",
     ]
 
     /// HTML entities as text: the common named ones and every numeric one (&#8217; &#x2019;), then the invisible marks
@@ -364,7 +374,8 @@ public enum GmailCore {
 
     // MARK: - Formatting for Model & UI
 
-    public static func formatSearchForModel(query: String, results: [MessageSummary], now: Date = Date()) -> String {
+    /// `missed`: how many of the found emails could not be read.
+    public static func formatSearchForModel(query: String, results: [MessageSummary], missed: Int = 0, now: Date = Date()) -> String {
         let day = DateFormatter()
         day.locale = Locale(identifier: "en_US_POSIX")
         day.dateFormat = "EEEE d MMMM yyyy"
@@ -375,9 +386,15 @@ public enum GmailCore {
         for (i, m) in results.enumerated() {
             lines.append("\(i + 1). [id=\(m.id)] From: \(m.from) | Subject: \(m.subject) | Date: \(m.date)\n   Snippet: \(m.snippet)")
         }
+        if missed > 0 { lines.append("\(missed) more \(missed == 1 ? "email" : "emails") matched but could not be read. Say so in a few words.") }
         lines.append("Call gmail_read with an id to read the full email body.")
         lines.append("Answer only what the user asked, in one or two short sentences, not the list. Today is \(day.string(from: now)). \"Next\" means the earliest one still ahead of today: go by the dates written in the subjects and snippets, not by the order here or the Date of the email. If those dates are not there, call gmail_read.")
         return lines.joined(separator: "\n")
+    }
+
+    /// The chat's line for a search: how many emails came, and how many did not.
+    public static func searchShown(query: String, count: Int, missed: Int) -> String {
+        "✉️ Gmail search \"\(query)\" (\(count) \(count == 1 ? "email" : "emails")\(missed > 0 ? ", \(missed) could not be read" : ""))"
     }
 
     /// The date of an email's Date header ("Mon, 14 Dec 2026 18:40:00 +0100").
@@ -395,7 +412,8 @@ public enum GmailCore {
     /// For "my next …": the app has read the found emails and hands the model only the one that names the nearest day
     /// still ahead of today, with the part of it around that day. nil when no email names a day ahead (the caller
     /// then gives the plain result list). `withDates`: in how many emails a day ahead was found (for the log).
-    public static func formatNextForModel(query: String, results: [MessageSummary], bodies: [String], now: Date = Date(),
+    /// `missed`: how many of the emails could not be read.
+    public static func formatNextForModel(query: String, results: [MessageSummary], bodies: [String], missed: Int = 0, now: Date = Date(),
                                           calendar: Calendar = .current) -> (text: String, withDates: Int)? {
         guard !results.isEmpty, bodies.count == results.count else { return nil }
         let texts = zip(results, bodies).map { $0.subject + "\n" + ($1.isEmpty ? $0.snippet : $1) }
@@ -407,7 +425,7 @@ public enum GmailCore {
         day.timeZone = calendar.timeZone
         day.dateFormat = "EEEE d MMMM yyyy"
         let m = results[pick.index]
-        let lines = [
+        var lines = [
             "Gmail search \"\(query)\" found \(results.count) \(results.count == 1 ? "email" : "emails"). The app read them and compared the days written in them with today, \(day.string(from: now)).",
             "The one that names the nearest day still ahead is this email. It names \(day.string(from: pick.found.day)).",
             "[id=\(m.id)] From: \(m.from) | Subject: \(m.subject) | Date sent: \(m.date)",
@@ -415,6 +433,7 @@ public enum GmailCore {
             MailDates.excerpt(texts[pick.index], around: pick.found.offset),
             "Answer from this email only, in one or two short sentences: what it is and when. Do not list other emails.",
         ]
+        if missed > 0 { lines.append("The app could not read \(missed) of the emails that matched. Say so in a few words: a nearer date may be in there.") }
         return (lines.joined(separator: "\n"), pick.withDates)
     }
 
@@ -495,29 +514,63 @@ public enum GmailCore {
         return email
     }
 
-    public static func searchMessages(accessToken: String, query: String, limit: Int = maxSearchResults) async throws -> [MessageSummary] {
-        guard var comps = URLComponents(string: "\(apiBase)/messages") else { throw Failure.badResponse }
-        comps.queryItems = [
+    static func searchURL(_ query: String, limit: Int) -> URL? {
+        var comps = URLComponents(string: "\(apiBase)/messages")
+        comps?.queryItems = [
             URLQueryItem(name: "q", value: query),
             URLQueryItem(name: "maxResults", value: String(min(max(1, limit), 10))),
         ]
-        guard let url = comps.url else { throw Failure.badResponse }
+        // A plain "+" in an address reads as a space: anna+shop@example.com.
+        let encoded = comps?.percentEncodedQuery?.replacingOccurrences(of: "+", with: "%2B")
+        comps?.percentEncodedQuery = encoded
+        return comps?.url
+    }
+
+    /// The found emails, and how many of them could not be read.
+    public static func searchMessages(accessToken: String, query: String, limit: Int = maxSearchResults) async throws -> (found: [MessageSummary], missed: Int) {
+        guard let url = searchURL(query, limit: limit) else { throw Failure.badResponse }
         var req = URLRequest(url: url, timeoutInterval: 20)
         req.setValue("Bearer \(accessToken)", forHTTPHeaderField: "Authorization")
         let (data, resp) = try await perform(req)
         if resp.statusCode == 401 { throw Failure.unauthorized }
         guard (200..<300).contains(resp.statusCode) else { throw Failure.badResponse }
-        let ids = parseMessageListIds(data, limit: limit)
-        var out: [MessageSummary] = []
-        for id in ids {
-            if let summary = try? await fetchSummary(accessToken: accessToken, id: id) {
-                out.append(summary)
-            }
-        }
-        return out
+        return try await readEach(parseMessageListIds(data, limit: limit)) { try await fetchSummary(accessToken: accessToken, id: $0) }
     }
 
-    private static func fetchSummary(accessToken: String, id: String) async throws -> MessageSummary {
+    /// Reads the found emails one after the other, each at most twice. `fetch` gives nil for an email that is gone. An
+    /// ended sign-in throws, and so does a search of which no email could be read: neither is "nothing found". After two
+    /// emails in a row without a connection the rest is not tried: each try can take 15 seconds.
+    static func readEach(_ ids: [String], fetch: (String) async throws -> MessageSummary?) async throws -> (found: [MessageSummary], missed: Int) {
+        var found: [MessageSummary] = []
+        var missed = 0
+        var problem: Error?
+        var offline = 0
+        for (n, id) in ids.enumerated() {
+            for last in [false, true] {
+                do {
+                    if let summary = try await fetch(id) { found.append(summary) }
+                    offline = 0
+                    break
+                } catch Failure.unauthorized {
+                    throw Failure.unauthorized
+                } catch {
+                    guard last else { continue }
+                    missed += 1
+                    problem = error
+                    if case Failure.network = error { offline += 1 } else { offline = 0 }
+                }
+            }
+            if offline == 2 {
+                missed += ids.count - n - 1
+                break
+            }
+        }
+        if found.isEmpty, let problem { throw problem }
+        return (found, missed)
+    }
+
+    /// nil: the email was deleted meanwhile.
+    private static func fetchSummary(accessToken: String, id: String) async throws -> MessageSummary? {
         guard var comps = URLComponents(string: "\(apiBase)/messages/\(id)") else { throw Failure.badResponse }
         comps.queryItems = [
             URLQueryItem(name: "format", value: "metadata"),
@@ -530,6 +583,7 @@ public enum GmailCore {
         req.setValue("Bearer \(accessToken)", forHTTPHeaderField: "Authorization")
         let (data, resp) = try await perform(req)
         if resp.statusCode == 401 { throw Failure.unauthorized }
+        if resp.statusCode == 404 { return nil }
         guard (200..<300).contains(resp.statusCode), let s = parseMessageSummary(data) else {
             throw Failure.badResponse
         }

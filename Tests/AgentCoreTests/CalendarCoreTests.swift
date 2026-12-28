@@ -150,6 +150,9 @@ final class CalendarCoreTests: XCTestCase {
         XCTAssertEqual(AgentToolsCore.validate(AgentToolsCore.Call(name: "calendar_read", args: ["id": " ev1_20261219T090000Z "])),
                        .success(.calendarRead(id: "ev1_20261219T090000Z")))
         XCTAssertEqual(CalendarCore.eventId("ab/../c d"), "abcd")
+        let invitation = "_" + String(repeating: "6", count: 180)
+        XCTAssertEqual(CalendarCore.eventId(invitation), invitation)
+        XCTAssertNil(CalendarCore.eventId(String(repeating: "a", count: 1025)))
         if case .failure = AgentToolsCore.validate(AgentToolsCore.Call(name: "calendar_read", args: [:])) {} else { XCTFail() }
     }
 }

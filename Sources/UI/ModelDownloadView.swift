@@ -90,10 +90,18 @@ struct ModelDownloadView: View {
     let family: ModelFamily
     @ObservedObject var chat: ChatSession
     @ObservedObject var downloads: ModelDownloadCenter
+    /// Closes this page and opens Settings; nil where the page cannot do that.
+    var onOpenSettings: (() -> Void)? = nil
     @State private var allowCellular = false
+    /// The other models on the phone, for "Also on this iPhone".
+    @State private var others: [(family: ModelFamily, item: ModelStorage.Item)] = []
+    @State private var showWebSearch = false
+    @State private var showSlack = false
     @State private var space: SpaceDecision?
-    /// Bytes another model on the phone already has.
+    /// Bytes already on the phone, in this model's folder or another one's.
     @State private var shared: Int64 = 0
+    /// Bytes of an incomplete model in this model's folder.
+    @State private var leftover: Int64 = 0
     @State private var notice: String?
     @State private var confirmCancel = false
     @State private var showGame = false
@@ -128,19 +136,27 @@ struct ModelDownloadView: View {
         .onAppear {
             space = downloads.space(family)
             shared = downloads.shared(family)
+            leftover = downloads.leftoverBytes(family)
             allowCellular = downloads.snapshot(family).allowCellular
             aboutSummary = PersonalStore.summary
+            others = downloads.onPhone(except: family)
         }
+        .onChange(of: downloads.changes) { _, _ in
+            others = downloads.onPhone(except: family)
+            space = downloads.space(family)
+            shared = downloads.shared(family)
+            leftover = downloads.leftoverBytes(family)
+        }
+        .sheet(isPresented: $showWebSearch) { WebSearchView(chat: chat) }
+        .sheet(isPresented: $showSlack) { SlackView(chat: chat) }
         .sheet(isPresented: $showAbout, onDismiss: {
             // Swiped away counts as skipped: it is not shown again by itself.
             UserDefaults.standard.set(true, forKey: PersonalStore.shownKey)
-            aboutSummary = PersonalStore.summary
         }) {
-            PersonalStartSheet {
-                showAbout = false
-                aboutSummary = PersonalStore.summary
-                chat.personalChanged()
-            }
+            PersonalStartSheet { showAbout = false }
+        }
+        .onReceive(NotificationCenter.default.publisher(for: PersonalStore.changed)) { _ in
+            aboutSummary = PersonalStore.summary
         }
     }
 
@@ -166,10 +182,75 @@ struct ModelDownloadView: View {
         }
     }
 
+    /// Settings worth a minute of the wait (24 Dec 2026). Gmail is not among them: Google lets in only accounts
+    /// approved one by one until it has verified the app, and everyone else gets "Access blocked".
+    private var setUpWhileYouWait: some View {
+        let busy = chat.phase == .generating || chat.phase == .loading
+        return TFCard(title: "Set up while you wait") {
+            Toggle("Canvas: answers as pages and games", isOn: Binding(get: { chat.canvasMode }, set: { chat.setCanvasMode($0) }))
+                .tint(TFTheme.hotpink)
+            setUpRow(BuiltInSearchStore.offered ? "Web search" : "Web search, with your own key", chat.canSearch ? "On" : "Set up") { showWebSearch = true }
+                .disabled(busy)
+            setUpRow("Slack: find and send messages", chat.slackOn ? "On" : "Connect") { showSlack = true }
+                .disabled(busy)
+            if let onOpenSettings {
+                setUpRow("Voice, language and the rest", "Settings", action: onOpenSettings)
+            }
+        }
+        .font(.footnote)
+        .foregroundStyle(TFTheme.textSoft)
+    }
+
+    private func setUpRow(_ title: String, _ value: String, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            HStack {
+                Text(title).foregroundStyle(TFTheme.textSoft)
+                Spacer(minLength: 8)
+                Text(value).fontWeight(.semibold).foregroundStyle(TFTheme.hotpink)
+                Image(systemName: "chevron.right").font(.caption.weight(.semibold)).foregroundStyle(TFTheme.textDim)
+            }
+            .frame(minHeight: 32)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+    }
+
+    /// The other models, each with its size and its own page, where it can be deleted.
+    @ViewBuilder private var alsoHere: some View {
+        if !others.isEmpty {
+            TFCard(title: "Also on this \(ThisDevice.name)") {
+                ForEach(others, id: \.family) { other in
+                    NavigationLink {
+                        ModelDownloadView(family: other.family, chat: chat, downloads: downloads)
+                    } label: {
+                        HStack {
+                            Text(other.item.name).foregroundStyle(.white)
+                            Spacer(minLength: 8)
+                            Text(PlainFormat.bytes(other.item.bytes)).foregroundStyle(TFTheme.textSoft)
+                            Image(systemName: "chevron.right").font(.caption.weight(.semibold)).foregroundStyle(TFTheme.textDim)
+                        }
+                        .frame(minHeight: 32)
+                        .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                }
+                Text("They stay until you delete them. Open one to remove it.")
+                    .font(.caption)
+                    .foregroundStyle(TFTheme.textMuted)
+            }
+            .font(.footnote)
+        }
+    }
+
     @ViewBuilder private var content: some View {
         let snapshot = downloads.snapshot(family)
         if chat.availableModels.contains(family) || snapshot.phase == .installed {
+            // The model runs while its update downloads.
+            if snapshot.phase != .idle, snapshot.phase != .installed, let manifest = downloads.manifest(family) {
+                progress(manifest, snapshot)
+            }
             installed
+            alsoHere
             if let manifest = downloads.manifest(family) { ModelCreditsCard(manifest: manifest) }
         } else if let manifest = downloads.manifest(family) {
             switch snapshot.phase {
@@ -217,10 +298,11 @@ struct ModelDownloadView: View {
             case nil:
                 EmptyView()
             }
-            Text("Needed is the model plus 2 GB of working room.")
+            Text("Needed is what is still to download, plus 2 GB of working room.")
                 .font(.caption)
                 .foregroundStyle(TFTheme.textMuted)
         }
+        alsoHere
         ModelCreditsCard(manifest: manifest)
         TFCard(title: "Before you start") {
             Text("The download needs Wi-Fi and can take a long time, up to several hours on a slow line.")
@@ -243,6 +325,27 @@ struct ModelDownloadView: View {
                     .foregroundStyle(TFTheme.textSoft)
                     .fixedSize(horizontal: false, vertical: true)
             }
+        }
+        leftovers
+    }
+
+    /// A copy that stopped, or a cancelled download of missing files, leaves files that make no model.
+    @ViewBuilder private var leftovers: some View {
+        if leftover > 0 {
+            TFBigButton(title: "Delete the files already here (\(PlainFormat.bytes(leftover)))", filled: false) { confirmDelete = true }
+                .confirmationDialog("Delete the incomplete \(family.displayName) from this \(ThisDevice.name)?", isPresented: $confirmDelete, titleVisibility: .visible) {
+                    Button("Delete the files", role: .destructive) {
+                        Task { @MainActor in
+                            do {
+                                try await downloads.deleteLeftovers(family)
+                                notice = nil
+                            } catch {
+                                notice = "The files could not be deleted: \(error.localizedDescription)"
+                            }
+                        }
+                    }
+                    Button("Keep them", role: .cancel) {}
+                }
         }
     }
 
@@ -324,6 +427,7 @@ struct ModelDownloadView: View {
             EmptyView()
         }
         aboutYou
+        setUpWhileYouWait
         cellularSwitch
         TFBigButton(title: "Cancel download", filled: false) { confirmCancel = true }
             .confirmationDialog("Cancel the download and delete what was downloaded so far?", isPresented: $confirmCancel, titleVisibility: .visible) {
@@ -332,6 +436,7 @@ struct ModelDownloadView: View {
                         await downloads.cancel(family)
                         space = downloads.space(family)
                         shared = downloads.shared(family)
+                        leftover = downloads.leftoverBytes(family)
                     }
                 }
                 Button("Keep it", role: .cancel) {}
@@ -461,6 +566,11 @@ struct ModelsSheet: View {
                 TFTheme.bg.ignoresSafeArea()
                 ScrollView {
                     VStack(spacing: 12) {
+                        Text(downloads.storageSummary())
+                            .font(.footnote.weight(.semibold))
+                            .foregroundStyle(TFTheme.lavender)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                        let sizes = Dictionary(uniqueKeysWithValues: downloads.onPhone().map { ($0.family, $0.item.bytes) })
                         ForEach(ModelFamily.offered) { family in
                             NavigationLink {
                                 ModelDownloadView(family: family, chat: chat, downloads: downloads)
@@ -470,7 +580,7 @@ struct ModelsSheet: View {
                                         Text(family.displayName)
                                             .font(.subheadline.weight(.semibold))
                                             .foregroundStyle(.white)
-                                        Text(chat.availableModels.contains(family) ? "On this \(ThisDevice.name)" : "Not on this \(ThisDevice.name): \(downloads.pickerNote(family))")
+                                        Text(chat.availableModels.contains(family) ? "On this \(ThisDevice.name)" + (sizes[family].map { ", \(PlainFormat.bytes($0))" } ?? "") : "Not on this \(ThisDevice.name): \(downloads.pickerNote(family))")
                                             .font(.caption)
                                             .foregroundStyle(TFTheme.textMuted)
                                     }
@@ -511,11 +621,14 @@ struct ModelDownloadSheet: View {
     let family: ModelFamily
     @ObservedObject var chat: ChatSession
     @ObservedObject var downloads: ModelDownloadCenter
+    var onOpenSettings: (() -> Void)? = nil
     @Environment(\.dismiss) private var dismiss
 
     var body: some View {
         NavigationStack {
-            ModelDownloadView(family: family, chat: chat, downloads: downloads)
+            ModelDownloadView(family: family, chat: chat, downloads: downloads, onOpenSettings: onOpenSettings.map { open in
+                { dismiss(); open() }
+            })
                 .toolbar {
                     ToolbarItem(placement: .topBarTrailing) {
                         Button("Done") { dismiss() }.tint(TFTheme.hotpink)
@@ -530,6 +643,29 @@ extension ContentView {
     /// Whether the picker should open the download screen for this model.
     func offersDownload(_ family: ModelFamily) -> Bool {
         !chat.availableModels.contains(family) && downloads.manifest(family) != nil
+    }
+
+    /// A download finished while other models are on the phone: ask once whether they are still needed. The model's own
+    /// page lists them already, so nothing pops up over it.
+    func askAboutOldModels(_ ready: ModelFamily?) {
+        guard let ready else { return }
+        downloads.justReady = nil
+        guard downloadFamily == nil, !showModels, let text = ModelStorage.question(others: downloads.onPhone(except: ready).map(\.item)) else { return }
+        // An alert does not come up over a sheet: wait until the person is back in the chat.
+        let root = UIApplication.shared.connectedScenes.compactMap { ($0 as? UIWindowScene)?.keyWindow?.rootViewController }.first
+        if root?.presentedViewController != nil {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 3) { askAboutOldModels(ready) }
+            return
+        }
+        readyModel = ready
+        oldModels = text
+    }
+
+    /// A download finished while the chosen model is not on the phone, nor on its way: the chat uses the one that is here.
+    func useIfNoneLoads(_ ready: ModelFamily?) {
+        guard let ready, chat.phase.isFailure, !ModelDiscovery.availableFamilies().contains(chat.selectedModel),
+              downloads.snapshot(chat.selectedModel).phase == .idle else { return }
+        chat.switchModel(to: ready, keepChat: true)
     }
 
     /// A model folder appeared or went away: look again, and load or unload the selected model to match.
