@@ -659,7 +659,7 @@ public final class Qwen4Engine: TensorFoldEngine, @unchecked Sendable {
     /// Whether tf_qwen4_reset takes the system message (TF_QWEN4_SYSTEM) anew. The pinned library reads it only at
     /// tf_qwen4_open, so the plain message for a Local API caller is not used and the model still sees the phone tools.
     /// Set this to true together with ENGINE_PINS.json, when the engine is commit 4666154fd or a later one.
-    static let resetReadsSystemMessage = false
+    static let resetReadsSystemMessage = true
     private var openedWithPhoneTools = false
     private var held = HeldSystemMessage(readAgainAtReset: Qwen4Engine.resetReadsSystemMessage)
     public var callerToolsBlocked: Bool { openedWithPhoneTools && !Self.resetReadsSystemMessage }
