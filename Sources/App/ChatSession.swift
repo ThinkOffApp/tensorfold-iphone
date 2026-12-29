@@ -2633,7 +2633,6 @@ extension ChatSession {
             // Reset without re-priming phone tools so the cached API prefix snapshot stays warm for the next request.
             let resetOK = (try? eng.reset()) != nil
             let result = stats, text = mayThink ? Thoughts.answer(raw, finished: true) : raw
-            let endedCleanly = (result.rc == 0 && !stopped)
             DispatchQueue.main.async {
                 if !self.messages.isEmpty { self.pendingRecap = ChatArchive.recap(self.archivedMessages, maxTokens: 900) }
                 self.contextUsed = 0
