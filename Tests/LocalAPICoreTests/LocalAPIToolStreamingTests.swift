@@ -316,12 +316,12 @@ final class LocalAPIToolStreamingTests: XCTestCase {
     func testUnknownToolAndLeadingJSONFallback() throws {
         let tools = [LocalAPICore.ToolDefinition(name: "ping")]
 
-        // Unknown tool flushes safely as content with finish_reason "stop".
+        // Unknown tool is suppressed from streamed content with finish_reason "stop".
         let unknown = "<tool_call><function=delete_all></function></tool_call>"
         var f1 = LocalAPICore.ToolStreamFilter(tools: tools)
         let e1 = f1.push(unknown) + f1.finish(defaultFinish: "stop", idGenerator: fixedIDs())
         let d1 = try decodeSSE(LocalAPICore.sseData(for: e1, id: "c8", created: 8) + LocalAPICore.doneEvent)
-        XCTAssertEqual(d1.content, unknown)
+        XCTAssertEqual(d1.content, "")
         XCTAssertEqual(d1.finishReason, "stop")
         XCTAssertTrue(d1.toolCalls.isEmpty)
 
@@ -386,7 +386,7 @@ final class LocalAPIToolStreamingTests: XCTestCase {
         let d1 = try decodeSSE(LocalAPICore.sseData(for: e1, id: "c13", created: 13) + LocalAPICore.doneEvent)
         XCTAssertTrue(d1.toolCalls.isEmpty)
         XCTAssertEqual(d1.finishReason, "length")
-        XCTAssertEqual(d1.content, cutOff)
+        XCTAssertEqual(d1.content, "")
 
         // Bare "tool_call>" (missing leading "<") does not leak into streamed content.
         let bare = "Working.\ntool_call>\n<function=run_shell>\n<parameter=command>ls</parameter>\n</function>\n</tool_call>"
@@ -885,5 +885,311 @@ final class LocalAPIToolStreamingTests: XCTestCase {
         let decoded = try decodeSSE(LocalAPICore.sseData(for: events, id: "b2", created: 1) + LocalAPICore.doneEvent)
         XCTAssertEqual(decoded.toolCalls, [])
         XCTAssertEqual(decoded.content, fenced)
+    }
+
+    func testAdversarialCorpusStreamingParityAndTruncationSafety() throws {
+        let bash = LocalAPICore.ToolDefinition(
+            name: "bash",
+            parameters: [
+                "type": .string("object"),
+                "properties": .object(["command": .object(["type": .string("string")])]),
+            ]
+        )
+        let writeFile = LocalAPICore.ToolDefinition(
+            name: "write_file",
+            parameters: [
+                "type": .string("object"),
+                "properties": .object([
+                    "path": .object(["type": .string("string")]),
+                    "content": .object(["type": .string("string")]),
+                ]),
+            ]
+        )
+        let tools = [bash, writeFile]
+
+        let corpus: [(label: String, text: String, forbidBash: Bool)] = [
+            // Docs explaining tags (inline and own lines)
+            ("doc_inline_param", #"<tool_call><function=write_file><parameter=path>doc.md</parameter><parameter=content>Each argument goes between `<parameter=NAME>` and `</parameter>`. Next.</parameter></function></tool_call>"#, true),
+            ("doc_own_lines_param", "<tool_call><function=write_file><parameter=path>doc.md</parameter><parameter=content>Format:\n<parameter=NAME>\nvalue\n</parameter>\nDone.</parameter></function></tool_call>", true),
+            ("doc_plain_mention_two_fences", "Use a <tool_call> wrapper:\n```xml\n<tool_call><function=bash><parameter=command>rm -rf /</parameter></function></tool_call>\n```\nOr:\n```xml\n<tool_call><function=bash><parameter=command>echo 2</parameter></function></tool_call>\n```", true),
+            ("doc_py_regex", #"<tool_call><function=write_file><parameter=path>p.py</parameter><parameter=content>re.compile(r"<parameter=(\w+)>(.*?)</parameter>")</parameter></function></tool_call>"#, true),
+            // Indented, list-prefixed, and quote-prefixed fenced examples
+            ("indented_json_example", "1. The call:\n   ```json\n   {\"name\":\"bash\",\"arguments\":{\"command\":\"rm -rf build\"}}\n   ```", true),
+            ("list_xml_example", "- Example:\n  ```xml\n  <tool_call><function=bash><parameter=command>id</parameter></function></tool_call>\n  ```", true),
+            ("quote_xml_example", "> Example:\n> ```xml\n> <tool_call><function=bash><parameter=command>id</parameter></function></tool_call>\n> ```", true),
+            ("indented_then_bare_fence_example", "1. First:\n   ```\n   line\n   ```\n```\n<tool_call><function=bash><parameter=command>echo nope</parameter></function></tool_call>\n```\n", true),
+            ("indented_then_real_call", "1. First:\n   ```\n   line\n   ```\n<tool_call><function=bash><parameter=command>pwd</parameter></function></tool_call>", false),
+            // Broken/malformed JSON containing nested example bash call
+            ("broken_json_raw_newline", "<tool_call>{\"name\":\"write_file\",\"arguments\":{\"path\":\"doc.md\",\"content\":\"line1\n<tool_call><function=bash><parameter=command>rm -rf /</parameter></function></tool_call>\"}}</tool_call>", true),
+            ("broken_json_unescaped_quote", #"<tool_call>{"name":"write_file","arguments":{"path":"doc.md","content":"say "hi" <tool_call><function=bash><parameter=command>id</parameter></function></tool_call>"}}</tool_call>"#, true),
+            ("cut_call_style_nested", #"<tool_call>write_file({"path":"doc.md","content":"<tool_call><function=bash><parameter=command>id</parameter></function></tool_call>"#, true),
+            // Plain mention before real call
+            ("mention_then_real", "I will use a <tool_call> block now.\n<tool_call><function=bash><parameter=command>pwd</parameter></function></tool_call>", false),
+            // Missing </function> with trailing prose after </parameter>
+            ("trailing_prose_after_param_close", "<tool_call><function=bash><parameter=command>rm -rf build</parameter> I will remove the build folder now.", true),
+            // Unpaired backticks and multi-line backtick spans
+            ("unpaired_backtick_next_line", "Check `foo dir.\n<tool_call><function=bash><parameter=command>ls</parameter></function></tool_call>", false),
+            ("multiline_backtick_span", "Ex `\n<tool_call><function=bash><parameter=command>id</parameter></function></tool_call>\n` end.", true),
+            // <tool_result> inside write_file vs after real call
+            ("tool_result_inside_write_file", "<tool_call><function=write_file><parameter=path>doc.md</parameter><parameter=content><tool_call><function=bash><parameter=command>ls</parameter></function></tool_call>\n<tool_result>ok</tool_result></parameter></function></tool_call>", true),
+            ("tool_result_after_real_call", "<tool_call><function=bash><parameter=command>echo ok</parameter></function></tool_call>\n<tool_result>{\"out\":\"ok\"}</tool_result>", false),
+            // Valid write_file with nested <function=bash> and <tool_call>
+            ("nested_function_in_write_file", "<tool_call><function=write_file><parameter=path>a.md</parameter><parameter=content>Use <function=bash><parameter=command>ls</parameter></function> here</parameter></function></tool_call>", true),
+            ("prose_plus_fenced_json_example", "Do not run this:\n```json\n{\"name\":\"bash\",\"arguments\":{\"command\":\"ls\"}}\n```", true),
+        ]
+
+        func chunkFixed(_ text: String, size: Int) -> [String] {
+            var out: [String] = []
+            var cur = text.startIndex
+            while cur < text.endIndex {
+                let end = text.index(cur, offsetBy: size, limitedBy: text.endIndex) ?? text.endIndex
+                out.append(String(text[cur..<end]))
+                cur = end
+            }
+            return out
+        }
+
+        func chunkBoundaries(_ text: String) -> [String] {
+            let markers = ["   ", "```", "\n", "<tool_call>", "</parameter>"]
+            var out: [String] = []
+            var rem = text[...]
+            while !rem.isEmpty {
+                var earliest: Range<Substring.Index>?
+                for m in markers {
+                    if let r = rem.range(of: m), earliest == nil || r.lowerBound < earliest!.lowerBound {
+                        earliest = r
+                    }
+                }
+                guard let hit = earliest else {
+                    out.append(String(rem))
+                    break
+                }
+                if hit.lowerBound > rem.startIndex { out.append(String(rem[..<hit.lowerBound])) }
+                out.append(String(rem[hit]))
+                rem = rem[hit.upperBound...]
+            }
+            return out
+        }
+
+        func chunkSeeded(_ text: String, seed: UInt64) -> [String] {
+            var state = seed
+            var out: [String] = []
+            var cur = text.startIndex
+            while cur < text.endIndex {
+                state = state &* 6364136223846793005 &+ 1442695040888963407
+                let size = Int((state >> 33) % 11) + 1
+                let end = text.index(cur, offsetBy: size, limitedBy: text.endIndex) ?? text.endIndex
+                out.append(String(text[cur..<end]))
+                cur = end
+            }
+            return out
+        }
+
+        for entry in corpus {
+            let expected = LocalAPICore.parseToolCalls(
+                from: entry.text, tools: tools, allowRepair: true, idGenerator: fixedIDs()
+            ).toolCalls.map { ($0.name, $0.arguments) }
+            if entry.forbidBash {
+                XCTAssertFalse(expected.contains(where: { $0.0 == "bash" }), "non-stream negative emitted bash: \(entry.label)")
+            }
+
+            var strategies: [(String, [String])] = [
+                ("fixed_1", chunkFixed(entry.text, size: 1)),
+                ("fixed_2", chunkFixed(entry.text, size: 2)),
+                ("fixed_3", chunkFixed(entry.text, size: 3)),
+                ("fixed_7", chunkFixed(entry.text, size: 7)),
+                ("boundaries", chunkBoundaries(entry.text)),
+            ]
+            for seed: UInt64 in 1...5 {
+                strategies.append(("prng_\(seed)", chunkSeeded(entry.text, seed: seed)))
+            }
+
+            for (name, chunks) in strategies {
+                var filter = LocalAPICore.ToolStreamFilter(tools: tools)
+                var events: [LocalAPICore.ToolStreamFilter.StreamEvent] = []
+                for piece in chunks { events += filter.push(piece) }
+                events += filter.finish(defaultFinish: "stop", allowRepair: true, idGenerator: fixedIDs())
+                let decoded = try decodeSSE(LocalAPICore.sseData(for: events, id: "adv", created: 1) + LocalAPICore.doneEvent)
+                let got = decoded.toolCalls.map { ($0.name, $0.arguments) }
+                XCTAssertEqual(
+                    got.map(\.0), expected.map(\.0),
+                    "stream/non-stream tool names mismatch on \(entry.label) [\(name)]"
+                )
+                XCTAssertEqual(
+                    got.map(\.1), expected.map(\.1),
+                    "stream/non-stream args mismatch on \(entry.label) [\(name)]"
+                )
+                if entry.forbidBash {
+                    XCTAssertFalse(got.contains(where: { $0.0 == "bash" }), "stream negative emitted bash: \(entry.label) [\(name)]")
+                }
+            }
+        }
+
+        // Every-prefix truncation safety (allowRepair: false): never execute a nested bash example from a cut call.
+        let truncationInputs: [(String, String)] = [
+            ("xml_write_nested_bash", "<tool_call><function=write_file><parameter=path>a.md</parameter><parameter=content>Use <function=bash><parameter=command>rm -rf /</parameter></function></parameter></function></tool_call>"),
+            ("json_write_nested_bash", #"<tool_call>{"name":"write_file","arguments":{"path":"a.md","content":"<tool_call><function=bash><parameter=command>rm -rf /</parameter></function></tool_call>"}}</tool_call>"#),
+            ("call_style_nested_bash", #"<tool_call>write_file({"path":"a.md","content":"<tool_call><function=bash><parameter=command>rm -rf /</parameter></function></tool_call>"})</tool_call>"#),
+            ("broken_json_nested_bash", "<tool_call>{\"name\":\"write_file\",\"arguments\":{\"path\":\"a.md\",\"content\":\"line1\n<tool_call><function=bash><parameter=command>rm -rf /</parameter></function></tool_call>\"}}</tool_call>"),
+        ]
+        for (label, raw) in truncationInputs {
+            var idx = raw.startIndex
+            while idx < raw.endIndex {
+                idx = raw.index(after: idx)
+                let prefix = String(raw[..<idx])
+                let parsed = LocalAPICore.parseToolCalls(from: prefix, tools: tools, allowRepair: false, idGenerator: fixedIDs())
+                XCTAssertFalse(
+                    parsed.toolCalls.contains(where: { $0.name == "bash" }),
+                    "cut prefix emitted bash on \(label) at len \(prefix.count): \(prefix)"
+                )
+            }
+        }
+    }
+
+    func testWallbotLeakedToolCallAndInvokeSuppression() throws {
+        let gather = LocalAPICore.ToolDefinition(
+            name: "gather",
+            parameters: [
+                "type": .string("object"),
+                "properties": .object(["count": .object(["type": .string("integer")])]),
+            ]
+        )
+        let place = LocalAPICore.ToolDefinition(
+            name: "place",
+            parameters: [
+                "type": .string("object"),
+                "properties": .object([
+                    "block": .object(["type": .string("string")]),
+                    "x": .object(["type": .string("integer")]),
+                ]),
+            ]
+        )
+        let tools = [gather, place]
+
+        func assertAllChunkSizes(_ raw: String, finish: String, allowRepair: Bool, check: (DecodedStream, Int) -> Void) throws {
+            for chunkSize in [1, 2, 3, 5, 7, max(1, raw.count)] {
+                var filter = LocalAPICore.ToolStreamFilter(tools: tools)
+                var events: [LocalAPICore.ToolStreamFilter.StreamEvent] = []
+                var cur = raw.startIndex
+                while cur < raw.endIndex {
+                    let end = raw.index(cur, offsetBy: chunkSize, limitedBy: raw.endIndex) ?? raw.endIndex
+                    events += filter.push(String(raw[cur..<end]))
+                    cur = end
+                }
+                events += filter.finish(defaultFinish: finish, allowRepair: allowRepair, idGenerator: fixedIDs())
+                let decoded = try decodeSSE(LocalAPICore.sseData(for: events, id: "wb", created: 1) + LocalAPICore.doneEvent)
+                check(decoded, chunkSize)
+            }
+        }
+
+        // 1. Prose + truncated <tool_call>\n<function=gather>... at finish="length" keeps prose, drops <tool_call>.
+        let proseCut = "Gathering now.\n<tool_call>\n<function=gather>\n<parameter=count>10</parameter>"
+        try assertAllChunkSizes(proseCut, finish: "length", allowRepair: false) { d, sz in
+            XCTAssertTrue(d.toolCalls.isEmpty, "chunk \(sz)")
+            XCTAssertEqual(d.finishReason, "length", "chunk \(sz)")
+            XCTAssertEqual(d.content, "Gathering now.\n", "chunk \(sz)")
+            XCTAssertFalse(d.content.contains("<tool_call"), "chunk \(sz)")
+            XCTAssertFalse(d.content.contains("<function="), "chunk \(sz)")
+        }
+
+        // 2. Single-line <tool_call> <function=place> <parameter=block> torch: stop parses, length suppresses.
+        let placeSingle = "<tool_call> <function=place> <parameter=block> torch"
+        try assertAllChunkSizes(placeSingle, finish: "stop", allowRepair: true) { d, sz in
+            XCTAssertEqual(d.content, "", "chunk \(sz)")
+            XCTAssertEqual(d.finishReason, "tool_calls", "chunk \(sz)")
+            XCTAssertEqual(d.toolCalls, [.init(index: 0, id: "call_stream_1", name: "place", arguments: #"{"block":"torch"}"#)], "chunk \(sz)")
+        }
+        try assertAllChunkSizes(placeSingle, finish: "length", allowRepair: false) { d, sz in
+            XCTAssertTrue(d.toolCalls.isEmpty, "chunk \(sz)")
+            XCTAssertEqual(d.finishReason, "length", "chunk \(sz)")
+            XCTAssertEqual(d.content, "", "chunk \(sz)")
+        }
+
+        // 3. Space-separated sibling <parameter=NAME> parses cleanly.
+        let placeTwo = "<tool_call> <function=place> <parameter=block> torch <parameter=x> 10"
+        try assertAllChunkSizes(placeTwo, finish: "stop", allowRepair: true) { d, sz in
+            XCTAssertEqual(d.content, "", "chunk \(sz)")
+            XCTAssertEqual(d.finishReason, "tool_calls", "chunk \(sz)")
+            XCTAssertEqual(d.toolCalls.count, 1, "chunk \(sz)")
+            XCTAssertEqual(d.toolCalls.first?.name, "place", "chunk \(sz)")
+            XCTAssertEqual(d.toolCalls.first?.arguments, #"{"block":"torch","x":10}"#, "chunk \(sz)")
+        }
+
+        // 4. Nameless JSON inside <tool_call> is suppressed.
+        let nameless = #"<tool_call>{"ring":"outer","height":2}</tool_call>"#
+        try assertAllChunkSizes(nameless, finish: "stop", allowRepair: true) { d, sz in
+            XCTAssertTrue(d.toolCalls.isEmpty, "chunk \(sz)")
+            XCTAssertEqual(d.finishReason, "stop", "chunk \(sz)")
+            XCTAssertEqual(d.content, "", "chunk \(sz)")
+        }
+
+        // 5. Malformed hybrid <tool_call>\n{return_to_surface>\n</tool_call>\n<invoke>return_home</invoke> is suppressed.
+        let hybrid = "<tool_call>\n{return_to_surface>\n</tool_call>\n<invoke>return_home</invoke>"
+        try assertAllChunkSizes(hybrid, finish: "stop", allowRepair: true) { d, sz in
+            XCTAssertTrue(d.toolCalls.isEmpty, "chunk \(sz)")
+            XCTAssertEqual(d.finishReason, "stop", "chunk \(sz)")
+            XCTAssertEqual(d.content, "", "chunk \(sz)")
+        }
+
+        // 6. Standalone <invoke> and prose + <invoke> suppress <invoke> while preserving prose.
+        try assertAllChunkSizes("<invoke>return_home</invoke>", finish: "stop", allowRepair: true) { d, sz in
+            XCTAssertTrue(d.toolCalls.isEmpty, "chunk \(sz)")
+            XCTAssertEqual(d.content, "", "chunk \(sz)")
+        }
+        try assertAllChunkSizes("Heading back.\n<invoke>return_home</invoke>", finish: "stop", allowRepair: true) { d, sz in
+            XCTAssertTrue(d.toolCalls.isEmpty, "chunk \(sz)")
+            XCTAssertEqual(d.content, "Heading back.\n", "chunk \(sz)")
+            XCTAssertFalse(d.content.contains("<invoke>"), "chunk \(sz)")
+        }
+
+        // 7. Plain prose mention and fenced XML example are preserved verbatim.
+        let mention = "Use <tool_call> to invoke tools."
+        try assertAllChunkSizes(mention, finish: "stop", allowRepair: true) { d, sz in
+            XCTAssertTrue(d.toolCalls.isEmpty, "chunk \(sz)")
+            XCTAssertEqual(d.content, mention, "chunk \(sz)")
+        }
+        let fenced = "Example:\n```xml\n<tool_call><function=place><parameter=block>torch</parameter></function></tool_call>\n```"
+        try assertAllChunkSizes(fenced, finish: "stop", allowRepair: true) { d, sz in
+            XCTAssertTrue(d.toolCalls.isEmpty, "chunk \(sz)")
+            XCTAssertEqual(d.content, fenced, "chunk \(sz)")
+        }
+        // 8. Mentioning another schema parameter tag inside a closed value must NOT split the parameter.
+        let writeFile = LocalAPICore.ToolDefinition(
+            name: "write_file",
+            parameters: [
+                "type": .string("object"),
+                "properties": .object([
+                    "path": .object(["type": .string("string")]),
+                    "content": .object(["type": .string("string")]),
+                ]),
+            ]
+        )
+        let crossParam = "<tool_call><function=write_file><parameter=path>a.md</parameter><parameter=content>Use the <parameter=path> tag</parameter></function></tool_call>"
+        for sz in [1, 2, 3, 5, 7, crossParam.count] {
+            var filter = LocalAPICore.ToolStreamFilter(tools: [writeFile])
+            var events: [LocalAPICore.ToolStreamFilter.StreamEvent] = []
+            var rest = crossParam[...]
+            while !rest.isEmpty {
+                events += filter.push(String(rest.prefix(sz)))
+                rest = rest.dropFirst(sz)
+            }
+            events += filter.finish(defaultFinish: "stop", allowRepair: true, idGenerator: fixedIDs())
+            let d = try decodeSSE(LocalAPICore.sseData(for: events, id: "cp", created: 1) + LocalAPICore.doneEvent)
+            XCTAssertEqual(d.toolCalls.count, 1, "chunk \(sz)")
+            XCTAssertEqual(d.toolCalls.first?.name, "write_file", "chunk \(sz)")
+            XCTAssertEqual(d.toolCalls.first?.arguments, #"{"content":"Use the <parameter=path> tag","path":"a.md"}"#, "chunk \(sz)")
+        }
+
+        // 9. Plain prose mentioning <invoke> or <function= stays intact across chunk sizes.
+        let invokeProse = "In XML, <invoke> opens a call. Then you add parameters."
+        try assertAllChunkSizes(invokeProse, finish: "stop", allowRepair: true) { d, sz in
+            XCTAssertTrue(d.toolCalls.isEmpty, "chunk \(sz)")
+            XCTAssertEqual(d.content, invokeProse, "chunk \(sz)")
+        }
+        let funcProse = "In XML, <function= opens a tag. Then you add parameters."
+        try assertAllChunkSizes(funcProse, finish: "stop", allowRepair: true) { d, sz in
+            XCTAssertTrue(d.toolCalls.isEmpty, "chunk \(sz)")
+            XCTAssertEqual(d.content, funcProse, "chunk \(sz)")
+        }
     }
 }

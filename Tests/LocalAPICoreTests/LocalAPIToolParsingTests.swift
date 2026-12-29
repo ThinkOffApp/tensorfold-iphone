@@ -1581,4 +1581,61 @@ final class LocalAPIToolParsingTests: XCTestCase {
             XCTAssertEqual(LocalAPICore.JSONValue(any: value.toFoundation()), value)
         }
     }
+
+    func testSpaceSeparatedParametersAndStripLeakedToolMarkup() {
+        let place = LocalAPICore.ToolDefinition(
+            name: "place",
+            parameters: [
+                "type": .string("object"),
+                "properties": .object([
+                    "block": .object(["type": .string("string")]),
+                    "x": .object(["type": .string("integer")]),
+                ]),
+            ]
+        )
+        let writeFile = LocalAPICore.ToolDefinition(
+            name: "write_file",
+            parameters: [
+                "type": .string("object"),
+                "properties": .object([
+                    "path": .object(["type": .string("string")]),
+                    "content": .object(["type": .string("string")]),
+                ]),
+            ]
+        )
+        let tools = [place, writeFile]
+
+        let singleLine = "<tool_call> <function=place> <parameter=block> torch <parameter=x> 10"
+        let p1 = LocalAPICore.parseToolCalls(from: singleLine, tools: tools, allowRepair: true, idGenerator: fixedIDs())
+        XCTAssertEqual(p1.text, "")
+        XCTAssertEqual(p1.toolCalls, [.init(id: "call_test_1", name: "place", arguments: #"{"block":"torch","x":10}"#)])
+
+        // Nested doc string containing matching <parameter=content>...</parameter> stays inside content.
+        let docNested = "<tool_call><function=write_file><parameter=path>a.md</parameter><parameter=content>Use <parameter=content>val</parameter> here</parameter></function></tool_call>"
+        let pDoc = LocalAPICore.parseToolCalls(from: docNested, tools: tools, allowRepair: true, idGenerator: fixedIDs())
+        XCTAssertEqual(pDoc.toolCalls.count, 1)
+        XCTAssertEqual(pDoc.toolCalls[0].name, "write_file")
+        XCTAssertTrue(pDoc.toolCalls[0].arguments.contains("Use <parameter=content>val</parameter> here"))
+
+        // Review regression: mentioning another schema parameter tag inside a closed value must NOT split the parameter.
+        let crossParam = "<tool_call><function=write_file><parameter=path>a.md</parameter><parameter=content>Use the <parameter=path> tag</parameter></function></tool_call>"
+        let pCross = LocalAPICore.parseToolCalls(from: crossParam, tools: tools, allowRepair: true, idGenerator: fixedIDs())
+        XCTAssertEqual(pCross.toolCalls.count, 1)
+        XCTAssertEqual(pCross.toolCalls[0].name, "write_file")
+        XCTAssertEqual(pCross.toolCalls[0].arguments, #"{"content":"Use the <parameter=path> tag","path":"a.md"}"#)
+
+        // Non-streaming stripLeakedToolMarkup parity.
+        XCTAssertEqual(LocalAPICore.stripLeakedToolMarkup(#"<tool_call>{"ring":"outer","height":2}</tool_call>"#), "")
+        XCTAssertEqual(LocalAPICore.stripLeakedToolMarkup("<tool_call>\n{return_to_surface>\n</tool_call>\n<invoke>return_home</invoke>"), "")
+        XCTAssertEqual(LocalAPICore.stripLeakedToolMarkup("Intro.\n<invoke>return_home</invoke>"), "Intro.")
+        XCTAssertEqual(LocalAPICore.stripLeakedToolMarkup("Intro.\n<tool_call>\n<function=gather>\n<parameter=count>10</parameter>"), "Intro.")
+        XCTAssertEqual(LocalAPICore.stripLeakedToolMarkup("Use <tool_call> to invoke tools."), "Use <tool_call> to invoke tools.")
+        // Review regression: plain prose mentioning <invoke> or <function= without a call stays intact.
+        let invokeProse = "In XML, <invoke> opens a call. Then you add parameters."
+        XCTAssertEqual(LocalAPICore.stripLeakedToolMarkup(invokeProse), invokeProse)
+        let funcProse = "In XML, <function= opens a tag. Then you add parameters."
+        XCTAssertEqual(LocalAPICore.stripLeakedToolMarkup(funcProse), funcProse)
+        let fenced = "Example:\n```xml\n<tool_call><function=place><parameter=block>torch</parameter></function></tool_call>\n```"
+        XCTAssertEqual(LocalAPICore.stripLeakedToolMarkup(fenced), fenced)
+    }
 }

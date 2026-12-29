@@ -450,8 +450,11 @@ final class LocalAPIServer: ObservableObject {
                     } else {
                         let parsedReply = LocalAPICore.parseToolCalls(from: text, tools: parsed.tools,
                                                                       toolChoice: parsed.toolChoice, allowRepair: allowRepair)
+                        let safeText = (trackTools && parsedReply.toolCalls.isEmpty)
+                            ? LocalAPICore.stripLeakedToolMarkup(parsedReply.text)
+                            : parsedReply.text
                         call.finish(LocalAPICore.response(status: 200, json: LocalAPICore.completion(
-                            id: String(id), created: created, model: model, text: parsedReply.text, toolCalls: parsedReply.toolCalls,
+                            id: String(id), created: created, model: model, text: safeText, toolCalls: parsedReply.toolCalls,
                             finish: finish, promptTokens: stats.promptTokens, completionTokens: stats.generatedTokens)))
                     }
                 }
