@@ -50,10 +50,15 @@ final class LocalAPIServer: ObservableObject {
     private static let keyChangedMessage = "The API key changed. Send the new key from LocalFrontier > Connect."
 
     func setEnabled(_ on: Bool) {
+        let changed = enabled != on
         enabled = on
         UserDefaults.standard.set(on, forKey: Self.enabledKey)
         if on { start() } else { stop() }
         updateIdleTimer()
+        if changed, PrefixCache.isSupported, let chat,
+           chat.selectedModel.isQwen4, chat.phase == .ready, chat.messages.isEmpty {
+            chat.reload()
+        }
     }
 
     func setAllowTailscale(_ on: Bool) {
@@ -105,7 +110,12 @@ final class LocalAPIServer: ObservableObject {
     /// Called when the app becomes active or goes to the background.
     func sceneActive(_ active: Bool) {
         self.active = active
-        if active && enabled { start() } else if !active { stop() }
+        if active && enabled {
+            start()
+        } else if !active {
+            chat?.cancelIdleReprime()
+            stop()
+        }
         updateIdleTimer()
     }
 
@@ -396,8 +406,12 @@ final class LocalAPIServer: ObservableObject {
         let streamFilter = StreamFilterBox(tools: parsed.tools, toolChoice: parsed.toolChoice)
         let trackTools = !parsed.tools.isEmpty && parsed.toolChoice != .none
         let contextWindow = chat.activeContextTokens   // 16K when extended context is on
+        let split = LocalAPICore.splitPrompt(for: parsed.messages, tools: parsed.tools, toolChoice: parsed.toolChoice)
+        let fallback = LocalAPICore.prompt(for: parsed.messages, tools: parsed.tools, toolChoice: parsed.toolChoice)
         let refusal = chat.serveAPI(
-            prompt: LocalAPICore.prompt(for: parsed.messages, tools: parsed.tools, toolChoice: parsed.toolChoice),
+            prompt: split.userPrompt,
+            systemPrompt: split.systemPrefix,
+            fallbackPrompt: fallback,
             maxTokens: parsed.maxTokens,
             temperature: parsed.temperature,
             onPiece: { piece in

@@ -282,10 +282,12 @@ public protocol TensorFoldEngine: AnyObject, Sendable {
     func prime() -> TurnStats
     /// True when a Local API caller cannot use tools of its own now: the model would mix them up with the phone's.
     var callerToolsBlocked: Bool { get }
+    var supportsSystemPrompt: Bool { get }
 }
 
 public extension TensorFoldEngine {
     var callerToolsBlocked: Bool { false }
+    var supportsSystemPrompt: Bool { false }
     func prime() -> TurnStats { TurnStats(rc: 0) }
     func generateWithImage(prompt: String, imageRowsBF16: [UInt16], gridH: UInt32, gridW: UInt32, maxTokens: Int, temperature: Float, onToken: @escaping (String) -> Bool) -> TurnStats {
         TurnStats(rc: -1, errorName: "VisionUnsupported")
@@ -299,6 +301,26 @@ public enum ExtendedContext {
     public static let minPhysicalBytes: UInt64 = 10 * 1024 * 1024 * 1024
     public static var isOn: Bool { UserDefaults.standard.bool(forKey: key) }
     public static var supportedOnThisDevice: Bool { ProcessInfo.processInfo.physicalMemory >= minPhysicalBytes }
+}
+
+/// Single-slot KV + GDN prefix snapshot cache for Local API turns on 10+ GiB RAM devices.
+/// Cost: ~75 MiB fixed GDN/conv state + ~23.2 MiB per 1K prefix tokens.
+/// - < 10 GiB (8 GB iPhone): disabled (0 MB)
+/// - 10–14 GiB (12 GB iPhone): 352 MB (~11.9K prefix tokens)
+/// - >= 15 GiB (16 GB iPad Pro): 448 MB (~15K–16K prefix tokens)
+public enum PrefixCache {
+    public static let localAPIEnabledKey = "tf.localAPI.enabled"
+    public static let minPhysicalMemoryBytes: UInt64 = 10 * 1024 * 1024 * 1024
+    public static let highMemoryBytes: UInt64 = 15 * 1024 * 1024 * 1024
+    public static func budgetMB(forPhysicalMemory bytes: UInt64) -> Int {
+        if bytes >= highMemoryBytes { return 448 }
+        if bytes >= minPhysicalMemoryBytes { return 352 }
+        return 0
+    }
+    public static var budgetMB: Int { budgetMB(forPhysicalMemory: ProcessInfo.processInfo.physicalMemory) }
+    public static var isSupported: Bool { budgetMB > 0 }
+    public static var isEnabled: Bool { isSupported && UserDefaults.standard.bool(forKey: localAPIEnabledKey) }
+    public static var activeBudgetMB: Int { isEnabled ? budgetMB : 0 }
 }
 
 /// Qwen4 fast mode: the always-loaded weights as 4-bit codes instead of 8-bit ones (1.2 GB instead of 2.3 GB), and
@@ -467,13 +489,17 @@ public enum EngineMemory {
         ChatMemory.extraMB(qwen4: family.isQwen4, contextTokens: contextTokens)
     }
 
+    public static func prefixCacheReserveMB(for family: ModelFamily) -> Int {
+        family.isQwen4 ? PrefixCache.activeBudgetMB : 0
+    }
+
     public static func effectiveCacheMB(for family: ModelFamily, requestedMB: Int? = nil, contextTokens: Int = 4096) -> Int {
         var availableMB = Int(availableBytes() / 1048576)
         if family == .inkling2Exl3 {
             let gpuMB = Int((MTLCreateSystemDefaultDevice()?.recommendedMaxWorkingSetSize ?? 0) / 1048576)
             availableMB = SmallPhone.inklingRoomMB(availableMB: availableMB, gpuMB: gpuMB, small: SmallPhone.isThis)
         }
-        let needMB = family.engineNeedMB + extraKVMB(for: family, contextTokens: contextTokens)
+        let needMB = family.engineNeedMB + extraKVMB(for: family, contextTokens: contextTokens) + prefixCacheReserveMB(for: family)
         let voiceToCome = voiceInstalled && !voiceLoaded && !voiceStaysOut(family)
         return ChatMemory.cacheMB(wantedMB: requestedMB ?? wantedCacheMB(for: family), availableMB: availableMB,
                                   needMB: needMB, voiceToComeMB: voiceToCome ? voiceNeedMB : 0, voiceIsComing: voiceLoading)
@@ -484,14 +510,14 @@ public enum EngineMemory {
     public static func fitsBesideLoadedVoice(_ family: ModelFamily, contextTokens: Int = 4096) -> Bool {
         if voiceStaysOut(family) { return false }
         let free = Int(availableBytes() / 1048576)
-        let need = family.engineNeedMB + extraKVMB(for: family, contextTokens: contextTokens)
+        let need = family.engineNeedMB + extraKVMB(for: family, contextTokens: contextTokens) + prefixCacheReserveMB(for: family)
         return ChatMemory.fitsBesideVoice(wantedMB: wantedCacheMB(for: family), availableMB: free, needMB: need)
     }
 
     /// Call just before a chat model loads.
     public static func willLoad(_ family: ModelFamily, cacheMB: Int) {
         noRoomForVoice = voiceStaysOut(family)
-        expectedMB = Int(footprint().now / 1048576) + cacheMB + family.engineNeedMB
+        expectedMB = Int(footprint().now / 1048576) + cacheMB + family.engineNeedMB + prefixCacheReserveMB(for: family)
     }
 
     /// Whether the voice fits beside the chat model with its cache full. Until 17 Dec 2026 only the free memory of the
@@ -619,6 +645,7 @@ private func cErrorString<T>(_ tuple: T) -> String {
 // MARK: - Qwen4 Backend (libtfqwen4.a)
 
 public final class Qwen4Engine: TensorFoldEngine, @unchecked Sendable {
+    public var supportsSystemPrompt: Bool { true }
     /// The prompt as the engine's C call reads it: up to the first NUL, so none may be inside.
     static func withoutNUL(_ text: String) -> String {
         text.contains("\u{0}") ? text.replacingOccurrences(of: "\u{0}", with: "") : text
@@ -632,7 +659,7 @@ public final class Qwen4Engine: TensorFoldEngine, @unchecked Sendable {
     /// Whether tf_qwen4_reset takes the system message (TF_QWEN4_SYSTEM) anew. The pinned library reads it only at
     /// tf_qwen4_open, so the plain message for a Local API caller is not used and the model still sees the phone tools.
     /// Set this to true together with ENGINE_PINS.json, when the engine is commit 4666154fd or a later one.
-    static let resetReadsSystemMessage = false
+    static let resetReadsSystemMessage = true
     private var openedWithPhoneTools = false
     private var held = HeldSystemMessage(readAgainAtReset: Qwen4Engine.resetReadsSystemMessage)
     public var callerToolsBlocked: Bool { openedWithPhoneTools && !Self.resetReadsSystemMessage }
@@ -772,6 +799,7 @@ public final class Qwen4Engine: TensorFoldEngine, @unchecked Sendable {
         // Set at every load (a launch value still wins), so switching modes changes it at the next load.
         Self.put("TF_QWEN4_EXPERT_FORECAST", String(fourBit ? FastMode.forecastExperts : config.forecastExperts))
         Self.put("TF_QWEN4_EXPERT_FORECAST_SRC", fourBit ? FastMode.forecastSource : "1")
+        Self.put("TF_QWEN4_PREFIX_CACHE_MB", PrefixCache.activeBudgetMB > 0 ? String(PrefixCache.activeBudgetMB) : nil)
         setenv("TF_QWEN4_EXPERT_CACHE_MB", String(config.cacheMB), 1)
     }
 
@@ -916,12 +944,21 @@ public final class Qwen4Engine: TensorFoldEngine, @unchecked Sendable {
     /// True while the model's memory is a room's or Group mode's: it is told of web search only with the user's own key. Set
     /// on the engine queue at each clean start, read by the next turn.
     nonisolated(unsafe) static var roomSystemPrompt = false
+    /// Optional caller-supplied static prefix (system + tools) for a Local API request; never includes phone tools.
+    nonisolated(unsafe) public static var apiSystemPrompt: String? = nil
 
     /// Writes the system message for the engine. Returns whether it has the Canvas rule.
     private func refreshSystemEnv() -> Bool {
         var canvas = false
         let env = ProcessInfo.processInfo.environment
         if env["TF_VOICE_TEST"] != nil || (env["TF_QWEN4_AUTOCHAT"] == nil && env["TF_AUTOCHAT"] == nil), Self.launchSystemMessage == nil {
+            if Self.plainSystemPrompt, let custom = Self.apiSystemPrompt, !custom.isEmpty {
+                CanvasCore.ruleGiven = false
+                let sys = (family == .qwen4Listed ? ListedModel.manifest?.instructions : nil)
+                    .flatMap { $0.isEmpty ? nil : $0 + "\n\n" + custom } ?? custom
+                setenv("TF_QWEN4_SYSTEM", Self.withoutNUL(sys), 1)
+                return false
+            }
             // A small model does not know its own name, and gets no tools or page rule: long instructions confuse it.
             var sys = (family.isPlain ? "You are \(family.displayName). " : "") + Self.systemMessage
             if family == .qwen4Listed, let own = ListedModel.manifest?.instructions, !own.isEmpty { sys += " " + own }

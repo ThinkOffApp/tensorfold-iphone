@@ -255,6 +255,7 @@ final class ChatSession: ObservableObject {
     @Published var status = ""
     /// True while answering a network Local API request so the UI keeps its layout steady instead of flashing.
     @Published private(set) var servingLocalAPI = false
+    private var reprimeTask: Task<Void, Never>?
     /// The last reply's measured decode speed (tokens a second), for the stats line's plain-words part; nil until a
     /// reply has been written since the model loaded.
     @Published private(set) var lastDecodeTokPerSec: Double?
@@ -887,6 +888,8 @@ final class ChatSession: ObservableObject {
 
     func reload() {
         guard phase != .generating, phase != .loading else { return }
+        reprimeTask?.cancel()
+        reprimeTask = nil
         let old = engine
         #if VOICE_REMOTE
         // Also behind another app, or left in a moment: the first words to the model, still queued, would hold up the
@@ -1077,7 +1080,7 @@ final class ChatSession: ObservableObject {
                     self.reload()
                 }
             }
-            guard stats.rc != 0 || stats.promptTokens > 0 else { return }
+            guard stats.rc != 0 || stats.promptTokens > 0 || stats.contextTokens > 0 else { return }
             if stats.rc == 0 {
                 let held = stats.contextTokens
                 DispatchQueue.main.async { self.contextUsed = held }
@@ -1448,6 +1451,8 @@ final class ChatSession: ObservableObject {
             onAssistantDone?()   // nothing to say: a spoken conversation listens on
             return true
         }
+        reprimeTask?.cancel()
+        reprimeTask = nil
         attachedImage = nil
         Premium.shared.newQuestion()
         let effectivePrompt = text.isEmpty ? "Describe what is in this photo concisely." : text
@@ -1635,6 +1640,7 @@ final class ChatSession: ObservableObject {
         if !hiddenUserTurn, depth == 0, roomPlace == nil { messageTo = nil }
         // Not for a turn that goes on with a question: after the app's own search, or the same words a second time.
         if !hiddenUserTurn, depth == 0, !appRanTool, !contextRetry { Premium.shared.newQuestion() }
+        cancelIdleReprime()
         // Notes from memory (the save_note tool's notes.json): the ones that match this question go in front of it,
         // quoted, under NotesMemory.capTokens. Only for a question the user typed, with tools on; not with a document,
         // whose room was measured without them.
@@ -2486,14 +2492,22 @@ final class ChatSession: ObservableObject {
         newChatEngineReset()
     }
 
+    func cancelIdleReprime() {
+        reprimeTask?.cancel()
+        reprimeTask = nil
+    }
+
     func newChat() {
         guard phase == .ready, engine != nil else { return }
+        reprimeTask?.cancel()
+        reprimeTask = nil
         startFreshChat()
         newChatEngineReset()
     }
 
     private func newChatEngineReset() {
         guard let eng = engine else { return }
+        cancelIdleReprime()
         contextUsed = 0
         queue.async {
             do {
@@ -2555,17 +2569,22 @@ extension ChatSession {
     /// conversation is not the one on screen). The chat on screen stays as it is and is given back to the model, as with
     /// a long chat, with the next chat message. `onPiece` returns true to stop (the caller went away); Stop in the app
     /// also stops it. `done` gets the answer and whether it was stopped on this phone, and runs on the main thread, once the next request can start.
-    func serveAPI(prompt: String, maxTokens: Int, temperature: Float,
+    func serveAPI(prompt: String, systemPrompt: String? = nil, fallbackPrompt: String? = nil,
+                  maxTokens: Int, temperature: Float,
                   onPiece: @escaping (String) -> Bool,
                   done: @escaping (TurnStats, String, Bool) -> Void) -> APIRefusal? {
         guard let eng = engine, phase == .ready else { return phase == .generating ? .busy : .notReady }
+        reprimeTask?.cancel()
+        reprimeTask = nil
         servingLocalAPI = true
         phase = .generating
         let shownBefore = status
         status = "answering a local API request..."
         let flag = StopFlag()
         stopFlag = flag
-        EventLog.add("local API request, \(prompt.count) chars, max \(maxTokens) tok")
+        let useSystemPrompt = eng.supportsSystemPrompt
+        let effectivePrompt = useSystemPrompt ? prompt : (fallbackPrompt ?? prompt)
+        EventLog.add("local API request, \(effectivePrompt.count) chars, max \(maxTokens) tok")
         let mayThink = selectedModel.isPlain   // see Thoughts
         queue.async {
             self.waitUntilBack()
@@ -2573,21 +2592,46 @@ extension ChatSession {
             var raw = "", growth = Thoughts.Growth()
             var stats: TurnStats
             do {
-                Qwen4Engine.plainSystemPrompt = true   // no phone tools for a caller on the network
-                try eng.reset()
-                Qwen4Engine.plainSystemPrompt = false
-                stats = eng.generate(prompt: prompt, maxTokens: maxTokens, temperature: temperature) { piece in
-                    raw += piece
-                    return onPiece(mayThink ? growth.add(piece) : piece) || flag.isStopped
+                if useSystemPrompt {
+                    Qwen4Engine.plainSystemPrompt = true   // no phone tools for a caller on the network
+                    Qwen4Engine.apiSystemPrompt = systemPrompt
+                    try eng.reset()
+                    let primeStats = eng.prime()
+                    Qwen4Engine.apiSystemPrompt = nil
+                    Qwen4Engine.plainSystemPrompt = false
+                    stats = eng.generate(prompt: effectivePrompt, maxTokens: maxTokens, temperature: temperature) { piece in
+                        raw += piece
+                        return onPiece(mayThink ? growth.add(piece) : piece) || flag.isStopped
+                    }
+                    if mayThink { _ = onPiece(growth.end()) }
+                    if primeStats.rc == 0 && primeStats.contextTokens > 0 {
+                        stats = TurnStats(
+                            rc: stats.rc, loadSeconds: stats.loadSeconds,
+                            prefillSeconds: primeStats.prefillSeconds + stats.prefillSeconds,
+                            decodeSeconds: stats.decodeSeconds,
+                            prefillTokPerSec: stats.prefillTokPerSec, decodeTokPerSec: stats.decodeTokPerSec,
+                            promptTokens: primeStats.contextTokens + stats.promptTokens,
+                            generatedTokens: stats.generatedTokens, contextTokens: stats.contextTokens,
+                            peakFootprintBytes: stats.peakFootprintBytes,
+                            currentFootprintBytes: stats.currentFootprintBytes, errorName: stats.errorName
+                        )
+                    }
+                } else {
+                    try eng.reset()
+                    stats = eng.generate(prompt: effectivePrompt, maxTokens: maxTokens, temperature: temperature) { piece in
+                        raw += piece
+                        return onPiece(mayThink ? growth.add(piece) : piece) || flag.isStopped
+                    }
+                    if mayThink { _ = onPiece(growth.end()) }
                 }
-                if mayThink { _ = onPiece(growth.end()) }
             } catch {
+                Qwen4Engine.apiSystemPrompt = nil
                 Qwen4Engine.plainSystemPrompt = false
                 stats = TurnStats(rc: -1, errorName: error.localizedDescription)
             }
             let stopped = flag.isStopped
+            // Reset without re-priming phone tools so the cached API prefix snapshot stays warm for the next request.
             let resetOK = (try? eng.reset()) != nil
-            if resetOK { self.primeNow(eng) }
             let result = stats, text = mayThink ? Thoughts.answer(raw, finished: true) : raw
             DispatchQueue.main.async {
                 if !self.messages.isEmpty { self.pendingRecap = ChatArchive.recap(self.archivedMessages, maxTokens: 900) }
@@ -2600,6 +2644,13 @@ extension ChatSession {
                     + String(format: " %.1f tok/s", result.decodeTokPerSec))
                 done(result, text, stopped)
                 self.onLocalAPIReady?()
+                if resetOK && useSystemPrompt {
+                    self.reprimeTask = Task { @MainActor [weak self] in
+                        try? await Task.sleep(for: .seconds(60))
+                        guard !Task.isCancelled, let self, self.phase == .ready, let eng = self.engine else { return }
+                        self.queue.async { if (try? eng.reset()) != nil { self.primeNow(eng) } }
+                    }
+                }
             }
         }
         return nil
