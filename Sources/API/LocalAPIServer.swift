@@ -517,8 +517,8 @@ final class LocalAPIServer: ObservableObject {
                 }
                 return call.gone.isSet
             },
-            done: { stats, text, stopped in
-                Task { @MainActor [weak self] in self?.lastAPIFinish = Date() }
+            done: { [weak self] stats, text, stopped in
+                Task { @MainActor in self?.lastAPIFinish = Date() }
                 guard !call.gone.isSet else {
                     metrics.recordRequest(
                         outcome: .cancelled,
@@ -584,7 +584,7 @@ final class LocalAPIServer: ObservableObject {
                             finish: finish, promptTokens: stats.promptTokens, completionTokens: stats.generatedTokens)))
                     }
                 }
-                Task { @MainActor [weak self] in
+                Task { @MainActor in
                     self?.served += 1
                     self?.lastCaller = call.host
                     if stats.decodeTokPerSec.isFinite && stats.decodeTokPerSec > 0 { self?.lastTokensPerSecond = stats.decodeTokPerSec }
