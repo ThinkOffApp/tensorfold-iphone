@@ -820,4 +820,177 @@ final class LocalAPICoreTests: XCTestCase {
         XCTAssertNil(noSysNone.systemPrefix)
         XCTAssertEqual(noSysNone.userPrompt, "Hi")
     }
+
+    // MARK: Prometheus /metrics
+
+    private func splitHTTP(_ data: Data) -> (head: String, body: String) {
+        let raw = String(decoding: data, as: UTF8.self)
+        let parts = raw.components(separatedBy: "\r\n\r\n")
+        XCTAssertEqual(parts.count, 2, "Expected HTTP head and body separated by CRLFCRLF")
+        return (parts[0], parts[1])
+    }
+
+    func testMetricsGetHeadersQueryAndMethods() {
+        var calls = 0
+        for target in ["/metrics", "/metrics?foo=bar&format=prometheus", "/metrics?"] {
+            let reqBytes = Data("get \(target) HTTP/1.1\r\nHost: phone.local:8080\r\n\r\n".utf8)
+            guard case .request(let req) = LocalAPICore.parse(reqBytes) else {
+                return XCTFail("Failed to parse GET \(target)")
+            }
+            XCTAssertEqual(req.method, "GET")
+            XCTAssertEqual(req.path, "/metrics")
+            let res = LocalAPICore.metricsResponse(method: req.method) {
+                calls += 1
+                return LocalAPICore.MetricsSnapshot(
+                    modelID: "qwen4-35b-a3b",
+                    modelLoaded: true,
+                    requestsRunning: 1,
+                    requestsWaiting: 2,
+                    requestsOK: 3,
+                    requestsError: 1,
+                    requestsCancelled: 4,
+                    promptTokensTotal: 500,
+                    generationTokensTotal: 250,
+                    lastDecodeTokensPerSecond: 14.256,
+                    lastPrefillTokensPerSecond: 120.5,
+                    uptimeSeconds: 42.1,
+                    deviceMemoryBytes: 4_000_000_000,
+                    deviceMemoryPeakBytes: 4_500_000_000,
+                    memoryAvailableBytes: 1_500_000_000,
+                    thermalState: 0
+                )
+            }
+            let (head, body) = splitHTTP(res)
+            XCTAssertTrue(head.hasPrefix("HTTP/1.1 200 OK\r\n"))
+            XCTAssertTrue(head.contains("Content-Type: text/plain; version=0.0.4; charset=utf-8\r\n"))
+            XCTAssertTrue(head.contains("Cache-Control: no-store\r\n"))
+            XCTAssertTrue(head.contains("X-Content-Type-Options: nosniff\r\n"))
+            XCTAssertTrue(head.contains("Content-Length: \(body.utf8.count)\r\n"))
+            XCTAssertTrue(head.hasSuffix("\r\nConnection: close"))
+            XCTAssertTrue(body.hasSuffix("\n"))
+            XCTAssertTrue(body.contains("tensorfold:up 1\n"))
+            XCTAssertTrue(body.contains("tensorfold:model_loaded 1\n"))
+            XCTAssertTrue(body.contains("tensorfold:model_info{model=\"qwen4-35b-a3b\",backend=\"localfrontier-ios\"} 1\n"))
+            XCTAssertTrue(body.contains("tensorfold:lanes 1\n"))
+            XCTAssertTrue(body.contains("tensorfold:requests_running 1\n"))
+            XCTAssertTrue(body.contains("tensorfold:requests_waiting 2\n"))
+            XCTAssertTrue(body.contains("tensorfold:requests_total{outcome=\"ok\"} 3\n"))
+            XCTAssertTrue(body.contains("tensorfold:requests_total{outcome=\"error\"} 1\n"))
+            XCTAssertTrue(body.contains("tensorfold:requests_total{outcome=\"cancelled\"} 4\n"))
+            XCTAssertTrue(body.contains("tensorfold:prompt_tokens_total 500\n"))
+            XCTAssertTrue(body.contains("tensorfold:generation_tokens_total 250\n"))
+            XCTAssertFalse(body.contains("tensorfold:prompt_tokens_cached_total"))
+            XCTAssertTrue(body.contains("tensorfold:last_decode_tokens_per_second 14.26\n"))
+            XCTAssertTrue(body.contains("tensorfold:last_prefill_tokens_per_second 120.50\n"))
+            XCTAssertTrue(body.contains("tensorfold:uptime_seconds 42.10\n"))
+            XCTAssertTrue(body.contains("tensorfold:device_memory_bytes 4000000000\n"))
+            XCTAssertTrue(body.contains("tensorfold:device_memory_peak_bytes 4500000000\n"))
+            XCTAssertTrue(body.contains("tensorfold:memory_available_bytes 1500000000\n"))
+            XCTAssertTrue(body.contains("tensorfold:thermal_state 0\n"))
+        }
+        XCTAssertEqual(calls, 3)
+
+        // Non-GET methods return 405 with Allow: GET and do not invoke snapshot closure.
+        for method in ["POST", "PUT", "DELETE", "PATCH", "OPTIONS", "HEAD"] {
+            let res = LocalAPICore.metricsResponse(method: method) {
+                calls += 1
+                return LocalAPICore.MetricsSnapshot()
+            }
+            let (head, body) = splitHTTP(res)
+            XCTAssertTrue(head.hasPrefix("HTTP/1.1 405 Method Not Allowed\r\n"), method)
+            XCTAssertTrue(head.contains("Allow: GET\r\n"), method)
+            XCTAssertTrue(body.contains("Method not allowed."), method)
+        }
+        XCTAssertEqual(calls, 3)
+    }
+
+    func testMetricsAdversarialPathsDoNotMatch() {
+        for bad in ["/metrics/", "/metrics/extra", "/METRICS", "//metrics", "/./metrics",
+                    "/metrics/../v1/models", "/metrics;v=1", "/metrics#frag", "/%6metrics"] {
+            let reqBytes = Data("GET \(bad) HTTP/1.1\r\nHost: x\r\n\r\n".utf8)
+            guard case .request(let req) = LocalAPICore.parse(reqBytes) else {
+                return XCTFail("Failed to parse \(bad)")
+            }
+            XCTAssertNotEqual(req.path, "/metrics", "Adversarial path must not match: \(bad)")
+        }
+    }
+
+    func testMetricsEscapingSanitizationAndUTF8Length() {
+        let evil = "m\"\\x\r\n# HELP fake\t\u{0001}é"
+        XCTAssertEqual(LocalAPICore.escapePromLabel(evil), "m\\\"\\\\x\\n# HELP fake  é")
+        let res = LocalAPICore.metricsResponse(method: "GET") {
+            LocalAPICore.MetricsSnapshot(
+                modelID: evil,
+                modelLoaded: false,
+                lanes: -1,
+                requestsRunning: -2,
+                requestsWaiting: -3,
+                lastDecodeTokensPerSecond: .nan,
+                lastPrefillTokensPerSecond: .infinity,
+                uptimeSeconds: -.infinity,
+                deviceMemoryBytes: 0,
+                deviceMemoryPeakBytes: nil,
+                memoryAvailableBytes: nil,
+                thermalState: -1
+            )
+        }
+        let (head, body) = splitHTTP(res)
+        XCTAssertTrue(head.contains("Content-Length: \(body.utf8.count)\r\n"))
+        XCTAssertNotEqual(body.utf8.count, body.count)
+        XCTAssertTrue(body.contains("tensorfold:model_loaded 0\n"))
+        XCTAssertTrue(body.contains("tensorfold:model_info{model=\"m\\\"\\\\x\\n# HELP fake  é\",backend=\"localfrontier-ios\"} 1\n"))
+        XCTAssertFalse(body.contains("\n# HELP fake"))
+        XCTAssertTrue(body.contains("tensorfold:lanes 0\n"))
+        XCTAssertTrue(body.contains("tensorfold:requests_running 0\n"))
+        XCTAssertTrue(body.contains("tensorfold:requests_waiting 0\n"))
+        XCTAssertTrue(body.contains("tensorfold:uptime_seconds 0.00\n"))
+        XCTAssertFalse(body.contains("NaN"))
+        XCTAssertFalse(body.contains("Inf"))
+        XCTAssertFalse(body.contains("last_decode_tokens_per_second"))
+        XCTAssertFalse(body.contains("last_prefill_tokens_per_second"))
+        XCTAssertFalse(body.contains("device_memory_bytes"))
+        XCTAssertFalse(body.contains("device_memory_peak_bytes"))
+        XCTAssertFalse(body.contains("memory_available_bytes"))
+        XCTAssertFalse(body.contains("thermal_state"))
+    }
+
+    func testMetricsCountersMonotonicAndThreadSafe() {
+        let counters = LocalAPICore.MetricsCounters(startedAtUptime: 100)
+        counters.recordRequest(outcome: .ok, promptTokens: -5, generatedTokens: -2, decodeTokPerSec: .nan, prefillTokPerSec: .infinity)
+        counters.recordRequest(outcome: .error, promptTokens: 40, generatedTokens: 10)
+        counters.recordRequest(outcome: .cancelled, promptTokens: 20, generatedTokens: 5, decodeTokPerSec: 9.5, prefillTokPerSec: 88.25)
+
+        let snap0 = counters.snapshot(modelID: nil, modelLoaded: false, requestsRunning: 0, requestsWaiting: 0, uptimeNow: 90)
+        XCTAssertEqual(snap0.requestsOK, 1)
+        XCTAssertEqual(snap0.requestsError, 1)
+        XCTAssertEqual(snap0.requestsCancelled, 1)
+        XCTAssertEqual(snap0.promptTokensTotal, 60)
+        XCTAssertEqual(snap0.generationTokensTotal, 15)
+        XCTAssertEqual(snap0.lastDecodeTokensPerSecond, 9.5)
+        XCTAssertEqual(snap0.lastPrefillTokensPerSecond, 88.25)
+        XCTAssertEqual(snap0.uptimeSeconds, 0)
+        XCTAssertFalse(LocalAPICore.prometheusMetrics(snap0).contains("model_info"))
+
+        let group = DispatchGroup()
+        let q = DispatchQueue.global(qos: .userInitiated)
+        for _ in 0..<8 {
+            group.enter()
+            q.async {
+                for _ in 0..<250 {
+                    counters.recordRequest(outcome: .ok, promptTokens: 3, generatedTokens: 2, decodeTokPerSec: 12.0)
+                    _ = counters.snapshot(modelID: "m", modelLoaded: true, requestsRunning: 1, requestsWaiting: 0, uptimeNow: 150)
+                }
+                group.leave()
+            }
+        }
+        group.wait()
+
+        let final = counters.snapshot(modelID: "m", modelLoaded: true, requestsRunning: 0, requestsWaiting: 0, uptimeNow: 155)
+        XCTAssertEqual(final.requestsOK, 2001)
+        XCTAssertEqual(final.requestsError, 1)
+        XCTAssertEqual(final.requestsCancelled, 1)
+        XCTAssertEqual(final.promptTokensTotal, 6060)
+        XCTAssertEqual(final.generationTokensTotal, 4015)
+        XCTAssertEqual(final.uptimeSeconds, 55)
+    }
 }

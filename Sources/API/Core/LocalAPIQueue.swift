@@ -19,25 +19,48 @@ extension LocalAPICore {
         public var count: Int { entries.count }
         public var isEmpty: Bool { entries.isEmpty }
 
+        /// Counts entries that are not cancelled without mutating the queue.
+        public func liveCount(isCancelled: (Item) -> Bool) -> Int {
+            entries.reduce(0) { $0 + (isCancelled($1.item) ? 0 : 1) }
+        }
+
         /// Prunes cancelled entries, then appends `item` if capacity allows.
         @discardableResult
-        public mutating func enqueue(_ item: Item, now: TimeInterval, isCancelled: (Item) -> Bool) -> Bool {
-            entries.removeAll { isCancelled($0.item) }
+        public mutating func enqueue(
+            _ item: Item,
+            now: TimeInterval,
+            isCancelled: (Item) -> Bool,
+            onCancelled: ((Item) -> Void)? = nil
+        ) -> Bool {
+            var kept: [Entry] = []
+            kept.reserveCapacity(entries.count)
+            for entry in entries {
+                if isCancelled(entry.item) {
+                    onCancelled?(entry.item)
+                } else {
+                    kept.append(entry)
+                }
+            }
+            entries = kept
             guard entries.count < maxDepth else { return false }
             entries.append(Entry(item: item, enqueuedAt: now))
             return true
         }
 
-        /// Returns the oldest live, non-expired item, silently skipping cancelled entries and reporting expired ones.
+        /// Returns the oldest live, non-expired item, skipping cancelled entries and reporting expired ones.
         public mutating func popNext(
             now: TimeInterval,
             maxWait: TimeInterval,
             isCancelled: (Item) -> Bool,
-            onExpired: (Item) -> Void
+            onExpired: (Item) -> Void,
+            onCancelled: ((Item) -> Void)? = nil
         ) -> Item? {
             while !entries.isEmpty {
                 let entry = entries.removeFirst()
-                if isCancelled(entry.item) { continue }
+                if isCancelled(entry.item) {
+                    onCancelled?(entry.item)
+                    continue
+                }
                 if now - entry.enqueuedAt >= maxWait {
                     onExpired(entry.item)
                     continue
@@ -52,12 +75,16 @@ extension LocalAPICore {
             now: TimeInterval,
             maxWait: TimeInterval,
             isCancelled: (Item) -> Bool,
-            onExpired: (Item) -> Void
+            onExpired: (Item) -> Void,
+            onCancelled: ((Item) -> Void)? = nil
         ) {
             var kept: [Entry] = []
             kept.reserveCapacity(entries.count)
             for entry in entries {
-                if isCancelled(entry.item) { continue }
+                if isCancelled(entry.item) {
+                    onCancelled?(entry.item)
+                    continue
+                }
                 if now - entry.enqueuedAt >= maxWait {
                     onExpired(entry.item)
                 } else {

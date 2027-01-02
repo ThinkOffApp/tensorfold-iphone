@@ -54,6 +54,8 @@ public enum LocalAPICore {
         return .request(Request(method: String(first[0]).uppercased(), path: path, headers: headers, body: Data(body)))
     }
 
+    public static let metricsContentType = "text/plain; version=0.0.4; charset=utf-8"
+
     public static func response(status: Int, json: Any) -> Data {
         let body = (try? JSONSerialization.data(withJSONObject: json, options: [.sortedKeys])) ?? Data("{}".utf8)
         var head = "HTTP/1.1 \(status) \(reason(status))\r\n"
@@ -61,8 +63,287 @@ public enum LocalAPICore {
         return Data(head.utf8) + body
     }
 
-    public static func error(status: Int, _ message: String, type: String = "invalid_request_error") -> Data {
-        response(status: status, json: ["error": ["message": message, "type": type]])
+    public static func textResponse(status: Int, contentType: String, body: String) -> Data {
+        let payload = Data(body.utf8)
+        var head = "HTTP/1.1 \(status) \(reason(status))\r\n"
+        head += "Content-Type: \(contentType)\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\n"
+        head += "Content-Length: \(payload.count)\r\nConnection: close\r\n\r\n"
+        return Data(head.utf8) + payload
+    }
+
+    public static func error(status: Int, _ message: String, type: String = "invalid_request_error",
+                             headers: [String: String] = [:]) -> Data {
+        let body = (try? JSONSerialization.data(withJSONObject: ["error": ["message": message, "type": type]],
+                                                options: [.sortedKeys])) ?? Data("{}".utf8)
+        var head = "HTTP/1.1 \(status) \(reason(status))\r\n"
+        head += "Content-Type: application/json\r\n"
+        for name in headers.keys.sorted() {
+            if let value = headers[name] { head += "\(name): \(value)\r\n" }
+        }
+        head += "Content-Length: \(body.count)\r\nConnection: close\r\n\r\n"
+        return Data(head.utf8) + body
+    }
+
+    // MARK: Prometheus metrics
+
+    public enum RequestOutcome: Sendable {
+        case ok
+        case error
+        case cancelled
+    }
+
+    public struct MetricsSnapshot: Equatable, Sendable {
+        public var modelID: String?
+        public var backend: String
+        public var modelLoaded: Bool
+        public var lanes: Int
+        public var requestsRunning: Int
+        public var requestsWaiting: Int
+        public var requestsOK: UInt64
+        public var requestsError: UInt64
+        public var requestsCancelled: UInt64
+        public var promptTokensTotal: UInt64
+        public var generationTokensTotal: UInt64
+        public var lastDecodeTokensPerSecond: Double?
+        public var lastPrefillTokensPerSecond: Double?
+        public var uptimeSeconds: Double
+        public var deviceMemoryBytes: UInt64?
+        public var deviceMemoryPeakBytes: UInt64?
+        public var memoryAvailableBytes: UInt64?
+        public var thermalState: Int?
+
+        public init(
+            modelID: String? = nil,
+            backend: String = "localfrontier-ios",
+            modelLoaded: Bool = false,
+            lanes: Int = 1,
+            requestsRunning: Int = 0,
+            requestsWaiting: Int = 0,
+            requestsOK: UInt64 = 0,
+            requestsError: UInt64 = 0,
+            requestsCancelled: UInt64 = 0,
+            promptTokensTotal: UInt64 = 0,
+            generationTokensTotal: UInt64 = 0,
+            lastDecodeTokensPerSecond: Double? = nil,
+            lastPrefillTokensPerSecond: Double? = nil,
+            uptimeSeconds: Double = 0,
+            deviceMemoryBytes: UInt64? = nil,
+            deviceMemoryPeakBytes: UInt64? = nil,
+            memoryAvailableBytes: UInt64? = nil,
+            thermalState: Int? = nil
+        ) {
+            self.modelID = modelID
+            self.backend = backend
+            self.modelLoaded = modelLoaded
+            self.lanes = lanes
+            self.requestsRunning = requestsRunning
+            self.requestsWaiting = requestsWaiting
+            self.requestsOK = requestsOK
+            self.requestsError = requestsError
+            self.requestsCancelled = requestsCancelled
+            self.promptTokensTotal = promptTokensTotal
+            self.generationTokensTotal = generationTokensTotal
+            self.lastDecodeTokensPerSecond = lastDecodeTokensPerSecond
+            self.lastPrefillTokensPerSecond = lastPrefillTokensPerSecond
+            self.uptimeSeconds = uptimeSeconds
+            self.deviceMemoryBytes = deviceMemoryBytes
+            self.deviceMemoryPeakBytes = deviceMemoryPeakBytes
+            self.memoryAvailableBytes = memoryAvailableBytes
+            self.thermalState = thermalState
+        }
+    }
+
+    public final class MetricsCounters: @unchecked Sendable {
+        private let lock = NSLock()
+        private let startedAtUptime: Double
+        private var requestsOK: UInt64 = 0
+        private var requestsError: UInt64 = 0
+        private var requestsCancelled: UInt64 = 0
+        private var promptTokensTotal: UInt64 = 0
+        private var generationTokensTotal: UInt64 = 0
+        private var lastDecodeTokensPerSecond: Double?
+        private var lastPrefillTokensPerSecond: Double?
+
+        public init(startedAtUptime: Double = ProcessInfo.processInfo.systemUptime) {
+            self.startedAtUptime = startedAtUptime.isFinite ? startedAtUptime : 0
+        }
+
+        public func recordRequest(
+            outcome: RequestOutcome,
+            promptTokens: Int = 0,
+            generatedTokens: Int = 0,
+            decodeTokPerSec: Double = 0,
+            prefillTokPerSec: Double = 0
+        ) {
+            lock.lock()
+            defer { lock.unlock() }
+            switch outcome {
+            case .ok: requestsOK &+= 1
+            case .error: requestsError &+= 1
+            case .cancelled: requestsCancelled &+= 1
+            }
+            if promptTokens > 0 { promptTokensTotal &+= UInt64(promptTokens) }
+            if generatedTokens > 0 { generationTokensTotal &+= UInt64(generatedTokens) }
+            if decodeTokPerSec.isFinite && decodeTokPerSec > 0 { lastDecodeTokensPerSecond = decodeTokPerSec }
+            if prefillTokPerSec.isFinite && prefillTokPerSec > 0 { lastPrefillTokensPerSecond = prefillTokPerSec }
+        }
+
+        public func snapshot(
+            modelID: String?,
+            backend: String = "localfrontier-ios",
+            modelLoaded: Bool,
+            lanes: Int = 1,
+            requestsRunning: Int,
+            requestsWaiting: Int,
+            uptimeNow: Double = ProcessInfo.processInfo.systemUptime,
+            deviceMemoryBytes: UInt64? = nil,
+            deviceMemoryPeakBytes: UInt64? = nil,
+            memoryAvailableBytes: UInt64? = nil,
+            thermalState: Int? = nil
+        ) -> MetricsSnapshot {
+            lock.lock()
+            defer { lock.unlock() }
+            let uptime = uptimeNow.isFinite ? max(0, uptimeNow - startedAtUptime) : 0
+            return MetricsSnapshot(
+                modelID: modelID,
+                backend: backend,
+                modelLoaded: modelLoaded,
+                lanes: lanes,
+                requestsRunning: requestsRunning,
+                requestsWaiting: requestsWaiting,
+                requestsOK: requestsOK,
+                requestsError: requestsError,
+                requestsCancelled: requestsCancelled,
+                promptTokensTotal: promptTokensTotal,
+                generationTokensTotal: generationTokensTotal,
+                lastDecodeTokensPerSecond: lastDecodeTokensPerSecond,
+                lastPrefillTokensPerSecond: lastPrefillTokensPerSecond,
+                uptimeSeconds: uptime,
+                deviceMemoryBytes: deviceMemoryBytes,
+                deviceMemoryPeakBytes: deviceMemoryPeakBytes,
+                memoryAvailableBytes: memoryAvailableBytes,
+                thermalState: thermalState
+            )
+        }
+    }
+
+    /// Escapes a Prometheus 0.0.4 label value (`\`, `"`, `\n`); strips `\r` and replaces other ASCII control chars.
+    public static func escapePromLabel(_ value: String) -> String {
+        var out = ""
+        out.reserveCapacity(value.count)
+        for scalar in value.unicodeScalars {
+            switch scalar.value {
+            case 0x5C: out += "\\\\"
+            case 0x22: out += "\\\""
+            case 0x0A: out += "\\n"
+            case 0x0D: continue
+            case 0x00..<0x20, 0x7F: out += " "
+            default: out.unicodeScalars.append(scalar)
+            }
+        }
+        return out
+    }
+
+    private static let posixLocale = Locale(identifier: "en_US_POSIX")
+
+    private static func formatPromFloat(_ value: Double) -> String {
+        String(format: "%.2f", locale: posixLocale, value)
+    }
+
+    /// Renders read-only aggregate telemetry in Prometheus 0.0.4 text format (zero prompts, PII, or client IPs).
+    public static func prometheusMetrics(_ s: MetricsSnapshot) -> String {
+        var lines: [String] = []
+        lines.reserveCapacity(48)
+
+        lines.append("# HELP tensorfold:up Whether the LocalFrontier API server is responding.")
+        lines.append("# TYPE tensorfold:up gauge")
+        lines.append("tensorfold:up 1")
+
+        lines.append("# HELP tensorfold:model_loaded Whether a model is currently loaded and ready to serve.")
+        lines.append("# TYPE tensorfold:model_loaded gauge")
+        lines.append("tensorfold:model_loaded \(s.modelLoaded ? 1 : 0)")
+
+        if let modelID = s.modelID, !modelID.isEmpty {
+            lines.append("# HELP tensorfold:model_info Selected model metadata.")
+            lines.append("# TYPE tensorfold:model_info gauge")
+            lines.append("tensorfold:model_info{model=\"\(escapePromLabel(modelID))\",backend=\"\(escapePromLabel(s.backend))\"} 1")
+        }
+
+        lines.append("# HELP tensorfold:lanes Maximum concurrent inference slots.")
+        lines.append("# TYPE tensorfold:lanes gauge")
+        lines.append("tensorfold:lanes \(max(0, s.lanes))")
+
+        lines.append("# HELP tensorfold:requests_running Requests currently executing on the engine.")
+        lines.append("# TYPE tensorfold:requests_running gauge")
+        lines.append("tensorfold:requests_running \(max(0, s.requestsRunning))")
+
+        lines.append("# HELP tensorfold:requests_waiting Local API requests waiting in the queue.")
+        lines.append("# TYPE tensorfold:requests_waiting gauge")
+        lines.append("tensorfold:requests_waiting \(max(0, s.requestsWaiting))")
+
+        lines.append("# HELP tensorfold:requests_total Cumulative Local API completion requests by outcome.")
+        lines.append("# TYPE tensorfold:requests_total counter")
+        lines.append("tensorfold:requests_total{outcome=\"ok\"} \(s.requestsOK)")
+        lines.append("tensorfold:requests_total{outcome=\"error\"} \(s.requestsError)")
+        lines.append("tensorfold:requests_total{outcome=\"cancelled\"} \(s.requestsCancelled)")
+
+        lines.append("# HELP tensorfold:prompt_tokens_total Cumulative prompt tokens processed by Local API turns (includes all prompt tokens; cached tokens are not reported separately by the engine).")
+        lines.append("# TYPE tensorfold:prompt_tokens_total counter")
+        lines.append("tensorfold:prompt_tokens_total \(s.promptTokensTotal)")
+
+        lines.append("# HELP tensorfold:generation_tokens_total Cumulative output tokens generated by Local API turns.")
+        lines.append("# TYPE tensorfold:generation_tokens_total counter")
+        lines.append("tensorfold:generation_tokens_total \(s.generationTokensTotal)")
+
+        if let decodeTPS = s.lastDecodeTokensPerSecond, decodeTPS.isFinite, decodeTPS > 0 {
+            lines.append("# HELP tensorfold:last_decode_tokens_per_second Decode throughput of the most recent Local API turn.")
+            lines.append("# TYPE tensorfold:last_decode_tokens_per_second gauge")
+            lines.append("tensorfold:last_decode_tokens_per_second \(formatPromFloat(decodeTPS))")
+        }
+
+        if let prefillTPS = s.lastPrefillTokensPerSecond, prefillTPS.isFinite, prefillTPS > 0 {
+            lines.append("# HELP tensorfold:last_prefill_tokens_per_second Prefill throughput of the most recent Local API turn.")
+            lines.append("# TYPE tensorfold:last_prefill_tokens_per_second gauge")
+            lines.append("tensorfold:last_prefill_tokens_per_second \(formatPromFloat(prefillTPS))")
+        }
+
+        let uptime = s.uptimeSeconds.isFinite && s.uptimeSeconds >= 0 ? s.uptimeSeconds : 0
+        lines.append("# HELP tensorfold:uptime_seconds Monotonic uptime of the Local API server in seconds.")
+        lines.append("# TYPE tensorfold:uptime_seconds gauge")
+        lines.append("tensorfold:uptime_seconds \(formatPromFloat(uptime))")
+
+        if let mem = s.deviceMemoryBytes, mem > 0 {
+            lines.append("# HELP tensorfold:device_memory_bytes Current process physical memory footprint in bytes.")
+            lines.append("# TYPE tensorfold:device_memory_bytes gauge")
+            lines.append("tensorfold:device_memory_bytes \(mem)")
+        }
+
+        if let peak = s.deviceMemoryPeakBytes, peak > 0 {
+            lines.append("# HELP tensorfold:device_memory_peak_bytes Peak process physical memory footprint in bytes.")
+            lines.append("# TYPE tensorfold:device_memory_peak_bytes gauge")
+            lines.append("tensorfold:device_memory_peak_bytes \(peak)")
+        }
+
+        if let avail = s.memoryAvailableBytes, avail > 0 {
+            lines.append("# HELP tensorfold:memory_available_bytes Remaining process memory budget in bytes.")
+            lines.append("# TYPE tensorfold:memory_available_bytes gauge")
+            lines.append("tensorfold:memory_available_bytes \(avail)")
+        }
+
+        if let thermal = s.thermalState, thermal >= 0 {
+            lines.append("# HELP tensorfold:thermal_state Device thermal state (0=nominal, 1=fair, 2=serious, 3=critical).")
+            lines.append("# TYPE tensorfold:thermal_state gauge")
+            lines.append("tensorfold:thermal_state \(thermal)")
+        }
+
+        return lines.joined(separator: "\n") + "\n"
+    }
+
+    public static func metricsResponse(method: String, snapshot: () -> MetricsSnapshot) -> Data {
+        guard method == "GET" else {
+            return error(status: 405, "Method not allowed.", headers: ["Allow": "GET"])
+        }
+        return textResponse(status: 200, contentType: metricsContentType, body: prometheusMetrics(snapshot()))
     }
 
     /// Headers of a server-sent-events stream; the connection closes after `data: [DONE]`.
