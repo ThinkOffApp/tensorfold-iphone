@@ -45,6 +45,7 @@ final class LocalAPIServer: ObservableObject {
     private var listener: NWListener?
     private let net = DispatchQueue(label: "tensorfold.localapi")
     private var pendingQueue = LocalAPICore.RequestQueue<QueuedCall>(maxDepth: 8)
+    private let metrics = LocalAPICore.MetricsCounters(startedAtUptime: ProcessInfo.processInfo.systemUptime)
     private static let queueTimeout: TimeInterval = 60
     private static let busyMessage = "The model is answering another question. Try again in a moment."
     private static let keyChangedMessage = "The API key changed. Send the new key from LocalFrontier > Connect."
@@ -102,8 +103,13 @@ final class LocalAPIServer: ObservableObject {
     func newKey() {
         key = LocalAPICore.newKey()
         KeychainKey.save(key)
-        for item in pendingQueue.drainAll() where !item.call.gone.isSet {
-            item.call.finish(LocalAPICore.error(status: 401, Self.keyChangedMessage, type: "authentication_error"))
+        for item in pendingQueue.drainAll() {
+            if item.call.gone.isSet {
+                metrics.recordRequest(outcome: .cancelled)
+            } else {
+                metrics.recordRequest(outcome: .error)
+                item.call.finish(LocalAPICore.error(status: 401, Self.keyChangedMessage, type: "authentication_error"))
+            }
         }
     }
 
@@ -159,8 +165,13 @@ final class LocalAPIServer: ObservableObject {
         listener?.cancel()
         listener = nil
         listening = false
-        for item in pendingQueue.drainAll() where !item.call.gone.isSet {
-            item.call.finish(LocalAPICore.error(status: 503, "The Local API stopped.", type: "server_error"))
+        for item in pendingQueue.drainAll() {
+            if item.call.gone.isSet {
+                metrics.recordRequest(outcome: .cancelled)
+            } else {
+                metrics.recordRequest(outcome: .error)
+                item.call.finish(LocalAPICore.error(status: 503, "The Local API stopped.", type: "server_error"))
+            }
         }
     }
 
@@ -201,8 +212,13 @@ final class LocalAPIServer: ObservableObject {
         switch LocalAPICore.lineStep(failed: chat?.phase.isFailure ?? true, ready: chat?.phase == .ready,
                                      tooHot: Self.tooHot ? Self.hotMessage : nil, ownerHolds: ownerHolding) {
         case .refuse(let why):
-            for item in pendingQueue.drainAll() where !item.call.gone.isSet {
-                item.call.finish(LocalAPICore.error(status: 503, why, type: "server_error"))
+            for item in pendingQueue.drainAll() {
+                if item.call.gone.isSet {
+                    metrics.recordRequest(outcome: .cancelled)
+                } else {
+                    metrics.recordRequest(outcome: .error)
+                    item.call.finish(LocalAPICore.error(status: 503, why, type: "server_error"))
+                }
             }
             return
         case .wait(let seconds):
@@ -217,24 +233,47 @@ final class LocalAPIServer: ObservableObject {
             now: now,
             maxWait: Self.queueTimeout,
             isCancelled: { $0.call.gone.isSet },
-            onExpired: { $0.call.inQueue = false; $0.call.finish(LocalAPICore.error(status: 503, Self.busyMessage, type: "server_error")) }
+            onExpired: {
+                $0.call.inQueue = false
+                self.metrics.recordRequest(outcome: .error)
+                $0.call.finish(LocalAPICore.error(status: 503, Self.busyMessage, type: "server_error"))
+            },
+            onCancelled: {
+                $0.call.inQueue = false
+                self.metrics.recordRequest(outcome: .cancelled)
+            }
         ) {
             next.call.inQueue = false
             if next.authKey != key {
+                metrics.recordRequest(outcome: .error)
                 next.call.finish(LocalAPICore.error(status: 401, Self.keyChangedMessage, type: "authentication_error"))
                 continue
             }
             // Asked again: a model that was loading when the request came is known only now.
             if let problem = LocalAPICore.toolsProblem(next.parsed, blocked: chat.callerToolsBlocked) {
+                metrics.recordRequest(outcome: .error)
                 next.call.finish(LocalAPICore.error(status: 400, problem))
                 continue
             }
             let refusal = startCompletion(next.parsed, next.call, created: next.created, chat: chat)
             if refusal == .busy {
                 next.call.inQueue = true
-                _ = pendingQueue.enqueue(next, now: now, isCancelled: { $0.call.gone.isSet })
+                if !pendingQueue.enqueue(
+                    next,
+                    now: now,
+                    isCancelled: { $0.call.gone.isSet },
+                    onCancelled: {
+                        $0.call.inQueue = false
+                        self.metrics.recordRequest(outcome: .cancelled)
+                    }
+                ) {
+                    next.call.inQueue = false
+                    metrics.recordRequest(outcome: .error)
+                    next.call.finish(LocalAPICore.error(status: 503, Self.busyMessage, type: "server_error"))
+                }
                 break
             } else if refusal == .notReady {
+                metrics.recordRequest(outcome: .error)
                 next.call.finish(LocalAPICore.error(status: 503, LocalAPICore.notReadyMessage,
                                                     type: "server_error"))
                 continue
@@ -248,7 +287,15 @@ final class LocalAPIServer: ObservableObject {
             now: Date().timeIntervalSinceReferenceDate,
             maxWait: Self.queueTimeout,
             isCancelled: { $0.call.gone.isSet },
-            onExpired: { $0.call.finish(LocalAPICore.error(status: 503, Self.busyMessage, type: "server_error")) }
+            onExpired: {
+                $0.call.inQueue = false
+                self.metrics.recordRequest(outcome: .error)
+                $0.call.finish(LocalAPICore.error(status: 503, Self.busyMessage, type: "server_error"))
+            },
+            onCancelled: {
+                $0.call.inQueue = false
+                self.metrics.recordRequest(outcome: .cancelled)
+            }
         )
     }
 
@@ -327,6 +374,26 @@ final class LocalAPIServer: ObservableObject {
         if req.path == "/" || req.path == "/health" {
             return call.finish(LocalAPICore.response(status: 200, json: ["status": "ok"]))
         }
+        if req.path == "/metrics" {
+            return call.finish(LocalAPICore.metricsResponse(method: req.method) {
+                let fp = EngineMemory.footprint()
+                let avail = EngineMemory.availableBytes()
+                let phase = chat?.phase
+                let loaded = phase == .ready || phase == .generating
+                let running = phase == .generating ? 1 : 0
+                return metrics.snapshot(
+                    modelID: chat == nil ? nil : modelID,
+                    modelLoaded: loaded,
+                    requestsRunning: running,
+                    requestsWaiting: pendingQueue.liveCount(isCancelled: { $0.call.gone.isSet }),
+                    uptimeNow: ProcessInfo.processInfo.systemUptime,
+                    deviceMemoryBytes: fp.now > 0 ? fp.now : nil,
+                    deviceMemoryPeakBytes: fp.peak > 0 ? fp.peak : nil,
+                    memoryAvailableBytes: avail > 0 ? avail : nil,
+                    thermalState: ProcessInfo.processInfo.thermalState.rawValue
+                )
+            })
+        }
         guard LocalAPICore.authorized(req, key: key) else {
             return call.finish(LocalAPICore.error(status: 401, "Send the key from LocalFrontier > Connect as Authorization: Bearer <key>.",
                                                   type: "authentication_error"))
@@ -352,12 +419,16 @@ final class LocalAPIServer: ObservableObject {
         case .failure(let e): return call.finish(LocalAPICore.error(status: 400, e.message))
         case .success(let r): parsed = r
         }
-        guard let chat else { return call.finish(LocalAPICore.error(status: 503, "The model is not loaded.", type: "server_error")) }
+        guard let chat else {
+            metrics.recordRequest(outcome: .error)
+            return call.finish(LocalAPICore.error(status: 503, "The model is not loaded.", type: "server_error"))
+        }
         bindReadyHook()
         if let problem = LocalAPICore.toolsProblem(parsed, blocked: chat.callerToolsBlocked) {
             return call.finish(LocalAPICore.error(status: 400, problem))
         }
         if Self.tooHot {
+            metrics.recordRequest(outcome: .error)
             return call.finish(LocalAPICore.error(status: 503, Self.hotMessage, type: "server_error"))
         }
         let now = Date().timeIntervalSinceReferenceDate
@@ -368,17 +439,27 @@ final class LocalAPIServer: ObservableObject {
             let refusal = startCompletion(parsed, call, created: created, chat: chat)
             guard let refusal else { return }
             if refusal == .notReady {
+                metrics.recordRequest(outcome: .error)
                 return call.finish(LocalAPICore.error(status: 503, LocalAPICore.notReadyMessage,
                                                type: "server_error"))
             }
         } else if chat.phase.isFailure {
+            metrics.recordRequest(outcome: .error)
             return call.finish(LocalAPICore.error(status: 503, LocalAPICore.notReadyMessage,
                                            type: "server_error"))
         }
         call.inQueue = true
-        guard pendingQueue.enqueue(QueuedCall(parsed: parsed, call: call, created: created, authKey: key),
-                                   now: now, isCancelled: { $0.call.gone.isSet }) else {
+        guard pendingQueue.enqueue(
+            QueuedCall(parsed: parsed, call: call, created: created, authKey: key),
+            now: now,
+            isCancelled: { $0.call.gone.isSet },
+            onCancelled: {
+                $0.call.inQueue = false
+                self.metrics.recordRequest(outcome: .cancelled)
+            }
+        ) else {
             call.inQueue = false
+            metrics.recordRequest(outcome: .error)
             return call.finish(LocalAPICore.error(status: 503, Self.busyMessage, type: "server_error"))
         }
         watch(call)
@@ -408,6 +489,7 @@ final class LocalAPIServer: ObservableObject {
         let contextWindow = chat.activeContextTokens   // 16K when extended context is on
         let split = LocalAPICore.splitPrompt(for: parsed.messages, tools: parsed.tools, toolChoice: parsed.toolChoice)
         let fallback = LocalAPICore.prompt(for: parsed.messages, tools: parsed.tools, toolChoice: parsed.toolChoice)
+        let metrics = self.metrics
         let refusal = chat.serveAPI(
             prompt: split.userPrompt,
             systemPrompt: split.systemPrefix,
@@ -437,20 +519,50 @@ final class LocalAPIServer: ObservableObject {
             },
             done: { stats, text, stopped in
                 Task { @MainActor [weak self] in self?.lastAPIFinish = Date() }
-                guard !call.gone.isSet else { return call.conn.cancel() }   // nobody is left to answer
+                guard !call.gone.isSet else {
+                    metrics.recordRequest(
+                        outcome: .cancelled,
+                        promptTokens: stats.promptTokens,
+                        generatedTokens: stats.generatedTokens,
+                        decodeTokPerSec: stats.decodeTokPerSec,
+                        prefillTokPerSec: stats.prefillTokPerSec
+                    )
+                    return call.conn.cancel()   // nobody is left to answer
+                }
                 switch LocalAPICore.ending(rc: stats.rc, stopped: stopped, tokens: stats.generatedTokens, maxTokens: parsed.maxTokens,
                                             contextTokens: stats.contextTokens, contextWindow: contextWindow) {
                 case .failed:
+                    metrics.recordRequest(
+                        outcome: .error,
+                        promptTokens: stats.promptTokens,
+                        generatedTokens: stats.generatedTokens,
+                        decodeTokPerSec: stats.decodeTokPerSec,
+                        prefillTokPerSec: stats.prefillTokPerSec
+                    )
                     let body = LocalAPICore.error(status: 500, "The model stopped with an error: \(stats.errorName)", type: "server_error")
                     if stream { streamSender.finish(LocalAPICore.event(["error": ["message": stats.errorName, "type": "server_error"]]) + LocalAPICore.doneEvent) }
                     else { call.finish(body) }
                     return
                 case .cut:
+                    metrics.recordRequest(
+                        outcome: .cancelled,
+                        promptTokens: stats.promptTokens,
+                        generatedTokens: stats.generatedTokens,
+                        decodeTokPerSec: stats.decodeTokPerSec,
+                        prefillTokPerSec: stats.prefillTokPerSec
+                    )
                     let message = "The answer was interrupted on the phone. Try again."
                     if stream { streamSender.finish(LocalAPICore.event(["error": ["message": message, "type": "server_error"]]) + LocalAPICore.doneEvent) }
                     else { call.finish(LocalAPICore.error(status: 503, message, type: "server_error")) }
                     return
                 case .finished(let finish):
+                    metrics.recordRequest(
+                        outcome: .ok,
+                        promptTokens: stats.promptTokens,
+                        generatedTokens: stats.generatedTokens,
+                        decodeTokPerSec: stats.decodeTokPerSec,
+                        prefillTokPerSec: stats.prefillTokPerSec
+                    )
                     let allowRepair = finish == "stop" && !stopped && !stoppedForToolResult.isSet   // a reply that was cut is not completed for the model
                     if stream {
                         let tail = streamFilter.finish(defaultFinish: finish, allowRepair: allowRepair)
@@ -475,7 +587,7 @@ final class LocalAPIServer: ObservableObject {
                 Task { @MainActor [weak self] in
                     self?.served += 1
                     self?.lastCaller = call.host
-                    if stats.decodeTokPerSec > 0 { self?.lastTokensPerSecond = stats.decodeTokPerSec }
+                    if stats.decodeTokPerSec.isFinite && stats.decodeTokPerSec > 0 { self?.lastTokensPerSecond = stats.decodeTokPerSec }
                 }
             })
         if refusal == nil {

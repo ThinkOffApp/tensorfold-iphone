@@ -81,4 +81,28 @@ final class LocalAPIQueueTests: XCTestCase {
         XCTAssertEqual(expired, ["a", "c"])
         XCTAssertEqual(queue.count, 0)
     }
+
+    func testOnCancelledAndLiveCount() {
+        var queue = LocalAPICore.RequestQueue<MockItem>(maxDepth: 2)
+        let a = MockItem("a"), b = MockItem("b"), c = MockItem("c")
+        var cancelled: [String] = []
+        XCTAssertTrue(queue.enqueue(a, now: 0, isCancelled: { $0.cancelled }, onCancelled: { cancelled.append($0.id) }))
+        XCTAssertTrue(queue.enqueue(b, now: 0, isCancelled: { $0.cancelled }, onCancelled: { cancelled.append($0.id) }))
+        a.cancelled = true
+        XCTAssertEqual(queue.liveCount(isCancelled: { $0.cancelled }), 1)
+        XCTAssertEqual(queue.count, 2) // read-only
+        XCTAssertTrue(queue.enqueue(c, now: 1, isCancelled: { $0.cancelled }, onCancelled: { cancelled.append($0.id) }))
+        XCTAssertEqual(cancelled, ["a"])
+
+        b.cancelled = true
+        let popped = queue.popNext(
+            now: 2,
+            maxWait: 60,
+            isCancelled: { $0.cancelled },
+            onExpired: { _ in XCTFail("Should not expire") },
+            onCancelled: { cancelled.append($0.id) }
+        )
+        XCTAssertEqual(popped?.id, "c")
+        XCTAssertEqual(cancelled, ["a", "b"])
+    }
 }
