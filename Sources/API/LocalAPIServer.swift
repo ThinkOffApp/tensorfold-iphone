@@ -374,6 +374,10 @@ final class LocalAPIServer: ObservableObject {
         if req.path == "/" || req.path == "/health" {
             return call.finish(LocalAPICore.response(status: 200, json: ["status": "ok"]))
         }
+        guard LocalAPICore.authorized(req, key: key) else {
+            return call.finish(LocalAPICore.error(status: 401, "Send the key from LocalFrontier > Connect as Authorization: Bearer <key>.",
+                                                  type: "authentication_error"))
+        }
         if req.path == "/metrics" {
             return call.finish(LocalAPICore.metricsResponse(method: req.method) {
                 let fp = EngineMemory.footprint()
@@ -393,10 +397,6 @@ final class LocalAPIServer: ObservableObject {
                     thermalState: ProcessInfo.processInfo.thermalState.rawValue
                 )
             })
-        }
-        guard LocalAPICore.authorized(req, key: key) else {
-            return call.finish(LocalAPICore.error(status: 401, "Send the key from LocalFrontier > Connect as Authorization: Bearer <key>.",
-                                                  type: "authentication_error"))
         }
         let created = Int(Date().timeIntervalSince1970)
         switch (req.method, req.path) {
